@@ -1,0 +1,114 @@
+import { z } from 'zod';
+
+/**
+ * Semantic Graph IR (Intermediate Representation) for qbotdraw.
+ *
+ * Bridges raw Draw.io mxGraph XML with compact, LLM-friendly semantic models
+ * including `<object>` custom metadata (`code_ref`, `status`, `spec`),
+ * review layers, draft proposals, and Selection-as-Context subgraphs.
+ */
+
+export const NodeStatusSchema = z.enum(['confirmed', 'draft', 'review', 'deprecated']);
+export type NodeStatus = z.infer<typeof NodeStatusSchema>;
+
+export const NodeMetadataSchema = z.object({
+  code_ref: z.string().optional(),
+  status: NodeStatusSchema.optional(),
+  spec: z.string().optional(),
+  owner: z.string().optional(),
+  agent: z.string().optional(),
+  proposal_id: z.string().optional(),
+  proposal_summary: z.string().optional(),
+  severity: z.enum(['info', 'suggestion', 'warning', 'blocker']).optional(),
+  target_id: z.string().optional(),
+  tags: z.array(z.string()).optional(),
+  /** Arbitrary non-standard `<object>` attributes preserved verbatim across round-trips. */
+  extra: z.record(z.string(), z.string()).optional(),
+});
+export type NodeMetadata = z.infer<typeof NodeMetadataSchema>;
+
+export const GeometrySchema = z.object({
+  x: z.number(),
+  y: z.number(),
+  width: z.number(),
+  height: z.number(),
+});
+export type Geometry = z.infer<typeof GeometrySchema>;
+
+export const LayerKindSchema = z.enum(['base', 'review', 'proposal', 'custom']);
+export type LayerKind = z.infer<typeof LayerKindSchema>;
+
+export const GraphLayerSchema = z.object({
+  id: z.string().min(1),
+  name: z.string(),
+  visible: z.boolean().default(true),
+  locked: z.boolean().optional(),
+  kind: LayerKindSchema.default('base'),
+  agent: z.string().optional(),
+  color: z.string().optional(),
+});
+export type GraphLayer = z.infer<typeof GraphLayerSchema>;
+
+export const GraphNodeSchema = z.object({
+  id: z.string().min(1),
+  label: z.string(),
+  kind: z.string().default('generic'),
+  layerId: z.string().min(1).default('1'),
+  parentId: z.string().min(1).default('1'),
+  geometry: GeometrySchema.optional(),
+  style: z.string().optional(),
+  isProposal: z.boolean().optional(),
+  isReviewNote: z.boolean().optional(),
+  metadata: NodeMetadataSchema.default({}),
+});
+export type GraphNode = z.infer<typeof GraphNodeSchema>;
+
+export const GraphEdgeSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().optional(),
+  source: z.string().min(1),
+  target: z.string().min(1),
+  layerId: z.string().min(1).default('1'),
+  parentId: z.string().min(1).default('1'),
+  style: z.string().optional(),
+  isProposal: z.boolean().optional(),
+  isReviewConnector: z.boolean().optional(),
+  metadata: NodeMetadataSchema.default({}),
+});
+export type GraphEdge = z.infer<typeof GraphEdgeSchema>;
+
+export const GraphPageSchema = z.object({
+  id: z.string().min(1),
+  name: z.string(),
+  layers: z.array(GraphLayerSchema),
+  nodes: z.array(GraphNodeSchema),
+  edges: z.array(GraphEdgeSchema),
+  pageMeta: z.record(z.string(), z.string()).optional(),
+});
+export type GraphPage = z.infer<typeof GraphPageSchema>;
+
+export const CanvasSnapshotSchema = z.object({
+  schemaVersion: z.literal('1.0').default('1.0'),
+  docId: z.string().optional(),
+  docTitle: z.string().optional(),
+  activePageId: z.string().min(1),
+  pages: z.array(GraphPageSchema).min(1),
+  selectedIds: z.array(z.string()).default([]),
+  capturedAt: z.string().optional(),
+  revision: z.number().int().nonnegative().optional(),
+});
+export type CanvasSnapshot = z.infer<typeof CanvasSnapshotSchema>;
+
+export const SelectionContextSchema = z.object({
+  pageId: z.string().min(1),
+  pageName: z.string(),
+  selectedNodeIds: z.array(z.string()),
+  selectedEdgeIds: z.array(z.string()),
+  primaryNodes: z.array(GraphNodeSchema),
+  primaryEdges: z.array(GraphEdgeSchema),
+  neighborNodes: z.array(GraphNodeSchema),
+  connectingEdges: z.array(GraphEdgeSchema),
+  layers: z.array(GraphLayerSchema),
+  summary: z.string(),
+});
+export type SelectionContext = z.infer<typeof SelectionContextSchema>;

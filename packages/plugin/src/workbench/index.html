@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>qbotdraw — 双向 AI 架构白板</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div id="qbotdraw-app" class="app-shell">
+      <!-- 左侧：全高 Draw.io 嵌入画布 + 离线/演示兜底画布 -->
+      <main class="canvas-pane" id="canvas-pane">
+        <iframe
+          id="drawio-frame"
+          class="drawio-frame"
+          title="Draw.io 画布"
+          allow="clipboard-read; clipboard-write"
+        ></iframe>
+
+        <div id="offline-canvas" class="offline-canvas hidden" aria-label="离线演示画布">
+          <div class="offline-toolbar">
+            <div class="offline-badge">
+              <span class="dot dot-warn"></span>
+              <strong>离线 / 演示画布</strong>
+              <span id="offline-reason" class="muted-text"></span>
+            </div>
+            <div class="offline-actions">
+              <button type="button" class="btn btn-sm" id="btn-load-demo">加载示例架构图</button>
+              <button type="button" class="btn btn-sm btn-primary" id="btn-retry-embed">重试连接 Draw.io</button>
+            </div>
+          </div>
+          <div id="offline-svg-host" class="offline-svg-host"></div>
+        </div>
+
+        <button
+          type="button"
+          id="btn-expand-sidebar"
+          class="floating-expand-btn hidden"
+          title="展开 AI 协同侧边栏"
+        >
+          ◀ AI
+        </button>
+      </main>
+
+      <!-- 右侧：可折叠 AI 协同侧边栏 -->
+      <aside class="sidebar" id="ai-sidebar" aria-label="qbotdraw AI 协同侧边栏">
+        <!-- 连接与宿主操作栏 -->
+        <header class="sidebar-header">
+          <div class="brand-row">
+            <div class="brand-title">
+              <span class="brand-mark">◆</span>
+              <span>qbotdraw</span>
+              <span id="ws-status-badge" class="status-badge status-disconnected" title="Bridge WebSocket 连接状态">
+                <span class="dot"></span>
+                <span id="ws-status-text">未连接</span>
+              </span>
+            </div>
+            <div class="header-icon-actions">
+              <button type="button" class="icon-btn" id="btn-theme-toggle" title="切换深色 / 浅色主题">◐</button>
+              <button type="button" class="icon-btn" id="btn-collapse-sidebar" title="收起侧边栏">▶</button>
+            </div>
+          </div>
+
+          <div class="doc-bar">
+            <span id="doc-title" class="doc-title" title="当前 Draw.io 文档">未命名.drawio</span>
+            <select id="page-select" class="select-compact" aria-label="当前页面"></select>
+          </div>
+
+          <div class="host-actions">
+            <button type="button" class="btn btn-sm" id="btn-undo-patch" title="撤销上一次 AI 补丁">
+              ↶ 撤销补丁 <span id="undo-count" class="pill-count">0</span>
+            </button>
+            <button type="button" class="btn btn-sm" id="btn-copy-mcp" title="复制适用于 Antigravity、Claude Code 或 qbot 的 MCP 配置">
+              ⧉ MCP 配置
+            </button>
+            <button type="button" class="btn btn-sm" id="btn-export-png" title="从 Draw.io 导出 PNG 快照">
+              ⤓ 导出 PNG
+            </button>
+            <button type="button" class="btn btn-sm" id="btn-toggle-offline" title="在 Draw.io 嵌入画布与离线画布之间切换">
+              离线画布
+            </button>
+          </div>
+          <div id="banner-notice" class="banner-notice hidden"></div>
+        </header>
+
+        <div class="sidebar-scroll">
+          <!-- qbot 审批横幅 -->
+          <section id="approval-section" class="card approval-card hidden">
+            <div class="section-header">
+              <h2>qbot 待审批操作</h2>
+              <span id="approval-count" class="pill-count pill-warn">0</span>
+            </div>
+            <div id="approval-list" class="stack-sm"></div>
+          </section>
+
+          <!-- 选区即上下文选择器 -->
+          <section class="card">
+            <div class="section-header">
+              <h2>选区上下文</h2>
+              <div class="inline-controls">
+                <select id="context-mode-select" class="select-compact" aria-label="上下文范围">
+                  <option value="selection">选区 + 一跳邻居</option>
+                  <option value="page">当前页</option>
+                  <option value="full">全部页面</option>
+                </select>
+                <button type="button" class="btn-link" id="btn-clear-selection">清空</button>
+              </div>
+            </div>
+            <div id="agent-selection-banner" class="agent-sync-banner empty">已同步给 Agent：暂无选中节点</div>
+            <div id="selection-sync-note" class="selection-hint-note"></div>
+            <div id="selection-chips" class="chip-group"></div>
+            <div id="selection-meta-detail" class="meta-detail hidden"></div>
+            <details class="picker-details" open>
+              <summary class="picker-summary">
+                <span>从画布选择节点 / 连线</span>
+                <span id="picker-mode-hint" class="muted-text"></span>
+              </summary>
+              <div id="node-picker-list" class="picker-list"></div>
+            </details>
+          </section>
+
+          <!-- 草稿提案收件箱 -->
+          <section class="card" id="proposals-section">
+            <div class="section-header">
+              <h2>草稿提案</h2>
+              <span id="proposal-count" class="pill-count">0</span>
+            </div>
+            <div id="proposal-list" class="stack-sm"></div>
+          </section>
+
+          <!-- 评审图层开关 -->
+          <section class="card" id="review-layers-section">
+            <div class="section-header">
+              <h2>评审图层</h2>
+              <span id="review-layer-count" class="pill-count">0</span>
+            </div>
+            <div id="review-layer-list" class="stack-sm"></div>
+          </section>
+
+          <!-- 工作流模式与代理选择 -->
+          <section class="card">
+            <div class="section-header">
+              <h2>AI 协同工作流</h2>
+              <button type="button" class="btn-link" id="btn-refresh-agents" title="刷新 /api/agents">↻ 刷新代理</button>
+            </div>
+
+            <div class="mode-tabs" role="tablist" aria-label="协同模式">
+              <button type="button" class="mode-tab active" data-mode="chat_patch" role="tab">对话 / 改图</button>
+              <button type="button" class="mode-tab" data-mode="parallel_review" role="tab">并行评审</button>
+              <button type="button" class="mode-tab" data-mode="roundtable" role="tab">方案对比</button>
+              <button type="button" class="mode-tab" data-mode="dry_run" role="tab">流程推演</button>
+            </div>
+
+            <!-- 单代理选择器（对话/改图、方案对比、流程推演共用） -->
+            <div id="single-agent-bar" class="field-row">
+              <label for="agent-select" class="field-label">选择代理</label>
+              <select id="agent-select" class="select-full"></select>
+            </div>
+
+            <!-- 模式 1：对话 / 改图 -->
+            <div id="panel-chat-patch" class="mode-panel">
+              <div class="submode-row">
+                <label class="radio-pill">
+                  <input type="radio" name="chat-submode" value="propose" checked />
+                  <span>生成草稿补丁</span>
+                </label>
+                <label class="radio-pill">
+                  <input type="radio" name="chat-submode" value="ask" />
+                  <span>仅提问不改图</span>
+                </label>
+              </div>
+              <textarea
+                id="chat-prompt-input"
+                class="textarea"
+                rows="3"
+                placeholder="描述你的需求、遗漏组件或架构优化想法…"
+              ></textarea>
+              <div class="action-row">
+                <button type="button" class="btn btn-primary btn-full" id="btn-send-chat">发送给代理</button>
+              </div>
+            </div>
+
+            <!-- 模式 2：并行评审 -->
+            <div id="panel-parallel-review" class="mode-panel hidden">
+              <div class="field-label">评审代理（每个代理写入独立颜色的批注图层）</div>
+              <div id="multi-agent-grid" class="agent-check-grid"></div>
+              <textarea
+                id="review-focus-input"
+                class="textarea"
+                rows="2"
+                placeholder="可选评审侧重点（例如：故障降级、鉴权边界、延迟瓶颈）…"
+              ></textarea>
+              <div class="action-row">
+                <button type="button" class="btn btn-primary btn-full" id="btn-run-review">发起并行评审</button>
+              </div>
+              <div id="review-progress-list" class="stack-xs"></div>
+            </div>
+
+            <!-- 模式 3：方案对比（多页对照） -->
+            <div id="panel-roundtable" class="mode-panel hidden">
+              <div class="clone-row">
+                <input
+                  type="text"
+                  id="clone-page-name"
+                  class="input-text"
+                  placeholder="方案 B（事件驱动）"
+                />
+                <button type="button" class="btn btn-sm" id="btn-clone-page">克隆当前页</button>
+              </div>
+              <div class="compare-grid">
+                <div>
+                  <label for="compare-page-a" class="field-label">方案页 A</label>
+                  <select id="compare-page-a" class="select-full"></select>
+                </div>
+                <div>
+                  <label for="compare-page-b" class="field-label">方案页 B</label>
+                  <select id="compare-page-b" class="select-full"></select>
+                </div>
+              </div>
+              <textarea
+                id="compare-criteria-input"
+                class="textarea"
+                rows="2"
+                placeholder="对比维度（例如：容灾能力、运维复杂度、P99 延迟）…"
+              ></textarea>
+              <div class="action-row">
+                <button type="button" class="btn btn-primary btn-full" id="btn-compare-pages">对比两个方案</button>
+              </div>
+            </div>
+
+            <!-- 模式 4：流程推演 -->
+            <div id="panel-dry-run" class="mode-panel hidden">
+              <div class="field-row">
+                <label for="dryrun-entry-select" class="field-label">入口节点</label>
+                <select id="dryrun-entry-select" class="select-full"></select>
+              </div>
+              <textarea
+                id="dryrun-scenario-input"
+                class="textarea"
+                rows="2"
+                placeholder="输入推演场景（例如：支付回调重复到达且订单库超时）…"
+              ></textarea>
+              <div class="action-row">
+                <button type="button" class="btn btn-primary btn-full" id="btn-start-dryrun">开始流程推演</button>
+              </div>
+              <div id="dryrun-player" class="dryrun-player hidden">
+                <div class="dryrun-controls">
+                  <button type="button" class="btn btn-sm" id="btn-dryrun-prev">◀ 上一步</button>
+                  <span id="dryrun-step-counter" class="muted-text">0 / 0</span>
+                  <button type="button" class="btn btn-sm" id="btn-dryrun-next">下一步 ▶</button>
+                  <button type="button" class="btn btn-sm btn-danger-ghost" id="btn-dryrun-stop">停止</button>
+                </div>
+                <div id="dryrun-step-card" class="dryrun-step-card"></div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 动态与对话记录 -->
+          <section class="card">
+            <div class="section-header">
+              <h2>动态与对话记录</h2>
+              <span id="chat-count" class="pill-count">0</span>
+            </div>
+            <div id="chat-log" class="chat-log"></div>
+          </section>
+        </div>
+      </aside>
+    </div>
+
+    <!-- MCP 配置弹窗 -->
+    <div id="mcp-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="mcp-modal-title">
+      <div class="modal-dialog">
+        <div class="section-header">
+          <h2 id="mcp-modal-title">通过 MCP 接入外部 Agent</h2>
+          <button type="button" class="icon-btn" id="btn-close-mcp-modal" aria-label="关闭">✕</button>
+        </div>
+        <p class="muted-text">
+          Streamable HTTP 端点：<code id="mcp-url-display">http://127.0.0.1:17734/mcp</code>
+        </p>
+        <div class="mcp-snippet-block">
+          <div class="section-header">
+            <strong>Antigravity / Claude Code（JSON）</strong>
+            <button type="button" class="btn btn-sm" id="btn-copy-mcp-json">复制 JSON</button>
+          </div>
+          <pre id="mcp-json-pre" class="code-pre"></pre>
+        </div>
+        <div class="mcp-snippet-block">
+          <div class="section-header">
+            <strong>qbot-node（<code>node.toml</code>）</strong>
+            <button type="button" class="btn btn-sm" id="btn-copy-mcp-toml">复制 TOML</button>
+          </div>
+          <pre id="mcp-toml-pre" class="code-pre"></pre>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

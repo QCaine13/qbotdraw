@@ -1,0 +1,1364 @@
+import {
+  AgentTarget,
+  applyGraphPatchToXml,
+  BridgeStatusEventSchema,
+  CanvasApplyPatchParamsSchema,
+  CanvasHighlightParams,
+  CanvasHighlightParamsSchema,
+  CanvasSelectionChangedParamsSchema,
+  CanvasSelectParamsSchema,
+  CanvasSetLayerVisibilityParamsSchema,
+  CanvasSnapshot,
+  CanvasSyncParamsSchema,
+  ChatActionMode,
+  ChatCompleteEventSchema,
+  ChatDeltaEventSchema,
+  ChatErrorEventSchema,
+  ContextMode,
+  createEmptyMxFileXml,
+  DryRunStep,
+  extractSelectionContext,
+  GraphPatch,
+  parseMxGraphXml,
+  ProposalDecisionParamsSchema,
+  ProviderInfo,
+  ProviderInfoSchema,
+  QbotApprovalDecisionParams,
+  QbotApprovalDecisionParamsSchema,
+  QbotApprovalRequestEvent,
+  QbotApprovalRequestEventSchema,
+  ReviewProgressEvent,
+  ReviewProgressEventSchema,
+  RPC_METHODS,
+  SelectionContext,
+  WelcomeResult,
+} from '@qbotdraw/protocol';
+import { BridgeWsClient, ConnectionStatus } from '../shared/ws-client.js';
+import {
+  clearReviewLayerInXml,
+  createDemoArchitectureXml,
+  DraftProposalGroup,
+  getActivePage,
+  injectProposalSpotlightInXml,
+  listPendingProposals,
+  listReviewLayers,
+  ReviewLayerSummary,
+  setLayerVisibilityInXml,
+  stripTransientSpotlightFromXml,
+} from '../shared/xml-helpers.js';
+
+export type WorkflowMode = 'chat_patch' | 'parallel_review' | 'roundtable' | 'dry_run';
+export type ThemeMode = 'dark' | 'light';
+
+export interface ChatMessageEntry {
+  id: string;
+  requestId?: string;
+  role: 'user' | 'assistant' | 'system' | 'error';
+  agent?: string;
+  text: string;
+  streaming?: boolean;
+  timestamp: number;
+}
+
+export interface WorkbenchState {
+  connectionStatus: ConnectionStatus;
+  connectionDetail?: string;
+  bridgeHttpUrl: string;
+  mcpEndpoint: string;
+  docTitle: string;
+  activePageId: string;
+  revision: number;
+  xml: string;
+  snapshot: CanvasSnapshot | null;
+  selectedIds: string[];
+  selectionContext: SelectionContext | null;
+  providers: ProviderInfo[];
+  selectedAgentId: string;
+  multiReviewAgentIds: string[];
+  workflowMode: WorkflowMode;
+  chatSubMode: Extract<ChatActionMode, 'propose' | 'ask'>;
+  contextMode: ContextMode;
+  reviewLayers: ReviewLayerSummary[];
+  reviewProgress: Record<string, ReviewProgressEvent>;
+  pendingProposals: DraftProposalGroup[];
+  inspectedProposalId: string | null;
+  pendingApprovals: QbotApprovalRequestEvent[];
+  dryRunSteps: DryRunStep[];
+  dryRunActiveIndex: number;
+  activeHighlight: CanvasHighlightParams | null;
+  undoStackDepth: number;
+  chatMessages: ChatMessageEntry[];
+  sidebarCollapsed: boolean;
+  theme: ThemeMode;
+  offlineFallback: boolean;
+  nativePluginActive: boolean;
+  lastExportPreview: string | null;
+  bannerNotice: string | null;
+}
+
+export interface CanvasSyncBridge {
+  loadXml: (xml: string) => void;
+  showTemporaryXml?: (xml: string) => void;
+  highlightCells?: (params: CanvasHighlightParams) => void;
+  selectCells?: (ids: string[], center?: boolean) => void;
+  setLayerVisibility?: (layerId: string, visible: boolean) => void;
+  requestExport?: (format?: 'png' | 'svg') => Promise<string>;
+}
+
+export interface WorkbenchControllerOptions {
+  bridgeHttpUrl?: string;
+  initialXml?: string;
+  docTitle?: string;
+  wsClient?: BridgeWsClient | null;
+  canvasBridge?: CanvasSyncBridge | null;
+  fetchFn?: typeof fetch;
+  maxUndoHistory?: number;
+}
+
+const DEFAULT_FALLBACK_PROVIDERS: ProviderInfo[] = [
+  { id: 'anthropic', provider: 'llm', vendor: 'anthropic', label: 'Claude', models: ['claude-sonnet-4-5'], available: false, reason: '尚未从 Bridge 拉取' },
+  { id: 'openai', provider: 'llm', vendor: 'openai', label: 'ChatGPT', models: ['gpt-4.1'], available: false },
+  { id: 'deepseek', provider: 'llm', vendor: 'deepseek', label: 'DeepSeek', models: ['deepseek-reasoner'], available: false },
+  { id: 'kimi', provider: 'llm', vendor: 'kimi', label: 'Kimi', models: ['kimi-k2'], available: false },
+  { id: 'glm', provider: 'llm', vendor: 'glm', label: 'GLM', models: ['glm-4.5'], available: false },
+  { id: 'qbot', provider: 'qbot', label: 'qbot', models: [], available: false },
+  { id: 'acp', provider: 'acp', label: 'ACP 代理', models: [], available: false },
+];
+
+type StateListener = (state: Readonly<WorkbenchState>) => void;
+
+function hasCanvasContent(snapshot: CanvasSnapshot | null): boolean {
+  if (!snapshot) return false;
+  if (snapshot.pages.length > 1) return true;
+  return snapshot.pages.some(
+    (p) => p.nodes.length > 0 || p.edges.length > 0 || p.layers.length > 1,
+  );
+}
+
+function makeId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
+  }
+  return `${prefix}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/**
+ * Pure, framework-free reactive state controller for the Local Embed Workbench.
+ * Owns canvas snapshots, selection-as-context, multi-agent review layers,
+ * draft proposal accept/reject, Roundtable page comparison, Dry-Run playback,
+ * undo history, and qbot approval banners.
+ */
+export class WorkbenchStateController {
+  private state: WorkbenchState;
+  private readonly listeners = new Set<StateListener>();
+  private readonly wsClient: BridgeWsClient | null;
+  private readonly canvasBridge: CanvasSyncBridge | null;
+  private readonly fetchFn: typeof fetch | null;
+  private readonly maxUndoHistory: number;
+  private readonly undoStack: string[] = [];
+  private readonly cleanups: Array<() => void> = [];
+  private hasHydratedFromBridge = false;
+
+  constructor(options: WorkbenchControllerOptions = {}) {
+    const bridgeHttpUrl = (options.bridgeHttpUrl ?? 'http://127.0.0.1:17734').replace(/\/+$/, '');
+    const initialXml = options.initialXml ?? createEmptyMxFileXml('Page-1', 'page-1');
+    const docTitle = options.docTitle ?? '未命名.drawio';
+
+    this.wsClient = options.wsClient ?? null;
+    this.canvasBridge = options.canvasBridge ?? null;
+    this.fetchFn = options.fetchFn ?? (typeof fetch !== 'undefined' ? fetch.bind(globalThis) : null);
+    this.maxUndoHistory = options.maxUndoHistory ?? 30;
+
+    let initialSnapshot: CanvasSnapshot | null = null;
+    try {
+      initialSnapshot = parseMxGraphXml(initialXml, { docTitle, revision: 0 });
+    } catch {
+      initialSnapshot = null;
+    }
+
+    const activePageId = initialSnapshot?.activePageId ?? 'page-1';
+
+    this.state = {
+      connectionStatus: 'disconnected',
+      bridgeHttpUrl,
+      mcpEndpoint: `${bridgeHttpUrl}/mcp`,
+      docTitle,
+      activePageId,
+      revision: 0,
+      xml: initialXml,
+      snapshot: initialSnapshot,
+      selectedIds: [],
+      selectionContext: initialSnapshot ? extractSelectionContext(initialSnapshot, []) : null,
+      providers: DEFAULT_FALLBACK_PROVIDERS,
+      selectedAgentId: 'anthropic',
+      multiReviewAgentIds: ['anthropic', 'openai', 'deepseek'],
+      workflowMode: 'chat_patch',
+      chatSubMode: 'propose',
+      contextMode: 'selection',
+      reviewLayers: listReviewLayers(initialSnapshot, activePageId),
+      reviewProgress: {},
+      pendingProposals: listPendingProposals(initialSnapshot, activePageId),
+      inspectedProposalId: null,
+      pendingApprovals: [],
+      dryRunSteps: [],
+      dryRunActiveIndex: -1,
+      activeHighlight: null,
+      undoStackDepth: 0,
+      chatMessages: [],
+      sidebarCollapsed: false,
+      theme: 'dark',
+      offlineFallback: false,
+      nativePluginActive: false,
+      lastExportPreview: null,
+      bannerNotice: null,
+    };
+
+    if (this.wsClient) {
+      this.bindWsClient(this.wsClient);
+    }
+  }
+
+  destroy(): void {
+    for (const fn of this.cleanups) fn();
+    this.cleanups.length = 0;
+    this.listeners.clear();
+  }
+
+  getState(): Readonly<WorkbenchState> {
+    return this.state;
+  }
+
+  subscribe(listener: StateListener): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  // -------------------------------------------------------------------------
+  // UI Preferences & Mode Controls
+  // -------------------------------------------------------------------------
+
+  setWorkflowMode(mode: WorkflowMode): void {
+    this.patchState({ workflowMode: mode });
+  }
+
+  setChatSubMode(subMode: Extract<ChatActionMode, 'propose' | 'ask'>): void {
+    this.patchState({ chatSubMode: subMode });
+  }
+
+  setContextMode(mode: ContextMode): void {
+    this.patchState({ contextMode: mode });
+  }
+
+  setTheme(theme: ThemeMode): void {
+    this.patchState({ theme });
+  }
+
+  toggleTheme(): void {
+    this.patchState({ theme: this.state.theme === 'dark' ? 'light' : 'dark' });
+  }
+
+  toggleSidebar(force?: boolean): void {
+    this.patchState({ sidebarCollapsed: force ?? !this.state.sidebarCollapsed });
+  }
+
+  setOfflineFallback(offline: boolean, notice?: string): void {
+    this.patchState({
+      offlineFallback: offline,
+      bannerNotice: notice ?? this.state.bannerNotice,
+    });
+  }
+
+  setNativePluginActive(active: boolean): void {
+    this.patchState({ nativePluginActive: active });
+  }
+
+  setBannerNotice(notice: string | null): void {
+    this.patchState({ bannerNotice: notice });
+  }
+
+  setActivePage(pageId: string): void {
+    if (!this.state.snapshot) return;
+    if (!this.state.snapshot.pages.some((p) => p.id === pageId)) return;
+    const nextSnapshot: CanvasSnapshot = {
+      ...this.state.snapshot,
+      activePageId: pageId,
+    };
+    this.patchState({
+      activePageId: pageId,
+      snapshot: nextSnapshot,
+      selectedIds: [],
+      selectionContext: extractSelectionContext(nextSnapshot, [], { pageId }),
+      reviewLayers: listReviewLayers(nextSnapshot, pageId),
+      pendingProposals: listPendingProposals(nextSnapshot, pageId),
+    });
+  }
+
+  loadDemoDiagram(): void {
+    const demoXml = createDemoArchitectureXml();
+    this.updateCanvasXml(demoXml, {
+      pushUndo: true,
+      syncToBridge: true,
+      pushToCanvas: true,
+      docTitle: 'qbotdraw-demo.drawio',
+    });
+    this.setBannerNotice('已加载示例架构图');
+  }
+
+  // -------------------------------------------------------------------------
+  // Agent Discovery & Selection
+  // -------------------------------------------------------------------------
+
+  async refreshAgents(): Promise<ProviderInfo[]> {
+    if (!this.fetchFn) return this.state.providers;
+    try {
+      const res = await this.fetchFn(`${this.state.bridgeHttpUrl}/api/agents`, {
+        headers: { Accept: 'application/json' },
+      });
+      if (!res.ok) return this.state.providers;
+      const body: unknown = await res.json();
+      const rawList = Array.isArray(body)
+        ? body
+        : typeof body === 'object' && body !== null && 'agents' in body && Array.isArray((body as { agents: unknown }).agents)
+          ? (body as { agents: unknown[] }).agents
+          : typeof body === 'object' && body !== null && 'providers' in body && Array.isArray((body as { providers: unknown }).providers)
+            ? (body as { providers: unknown[] }).providers
+            : [];
+
+      const parsed: ProviderInfo[] = [];
+      for (const item of rawList) {
+        const check = ProviderInfoSchema.safeParse(item);
+        if (check.success) parsed.push(check.data);
+      }
+
+      if (parsed.length > 0) {
+        this.applyProviders(parsed);
+        return parsed;
+      }
+    } catch {
+      // Offline or bridge not started yet; keep current fallback list.
+    }
+    return this.state.providers;
+  }
+
+  setSelectedAgent(agentId: string): void {
+    this.patchState({ selectedAgentId: agentId });
+  }
+
+  toggleMultiReviewAgent(agentId: string): void {
+    const current = new Set(this.state.multiReviewAgentIds);
+    if (current.has(agentId)) {
+      if (current.size > 1) current.delete(agentId);
+    } else {
+      current.add(agentId);
+    }
+    this.patchState({ multiReviewAgentIds: Array.from(current) });
+  }
+
+  buildAgentTarget(agentId = this.state.selectedAgentId): AgentTarget {
+    const info = this.state.providers.find((p) => p.id === agentId);
+    if (!info) {
+      return {
+        provider: 'llm',
+        vendor: agentId,
+        label: agentId,
+      };
+    }
+    const qbotBotId =
+      info.provider === 'qbot'
+        ? (info.models[0] ?? (info.id !== 'qbot' ? info.id : undefined))
+        : undefined;
+    return {
+      provider: info.provider,
+      ...(info.vendor ? { vendor: info.vendor } : {}),
+      ...(info.provider !== 'qbot' && info.models[0] ? { model: info.models[0] } : {}),
+      ...(qbotBotId ? { botId: qbotBotId } : {}),
+      ...(info.provider === 'acp' ? { agentId: info.id } : {}),
+      label: info.label,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Canvas XML & Selection-as-Context
+  // -------------------------------------------------------------------------
+
+  /**
+   * Updates local XML snapshot (from Draw.io `autosave`/`save`, remote patch, or local edit).
+   */
+  updateCanvasXml(
+    xml: string,
+    options: {
+      pushUndo?: boolean;
+      syncToBridge?: boolean;
+      pushToCanvas?: boolean;
+      revision?: number;
+      docTitle?: string;
+      activePageId?: string;
+      selectedIds?: string[];
+    } = {},
+  ): void {
+    const cleanXml = stripTransientSpotlightFromXml(xml);
+    const prevRevision = this.state.revision;
+    if (options.pushUndo && this.state.xml && this.state.xml !== cleanXml) {
+      this.undoStack.push(this.state.xml);
+      if (this.undoStack.length > this.maxUndoHistory) {
+        this.undoStack.shift();
+      }
+    }
+
+    const nextRevision = options.revision ?? this.state.revision + 1;
+    const docTitle = options.docTitle ?? this.state.docTitle;
+    const desiredPageId = options.activePageId ?? this.state.activePageId;
+    const desiredSelection = options.selectedIds ?? this.state.selectedIds;
+
+    let snapshot: CanvasSnapshot | null = null;
+    try {
+      snapshot = parseMxGraphXml(cleanXml, {
+        selectedIds: desiredSelection,
+        activePageId: desiredPageId,
+        docTitle,
+        revision: nextRevision,
+      });
+    } catch {
+      snapshot = this.state.snapshot;
+    }
+
+    const activePageId = snapshot?.activePageId ?? desiredPageId;
+    const activePage = getActivePage(snapshot, activePageId);
+    const validIds = new Set<string>([
+      ...(activePage?.nodes.map((n) => n.id) ?? []),
+      ...(activePage?.edges.map((e) => e.id) ?? []),
+    ]);
+    const filteredSelection = desiredSelection.filter((id) => validIds.has(id));
+
+    const selectionContext = snapshot
+      ? extractSelectionContext(snapshot, filteredSelection, { pageId: activePageId })
+      : null;
+
+    const nextProposals = listPendingProposals(snapshot, activePageId);
+    const keepInspected =
+      this.state.inspectedProposalId !== null &&
+      nextProposals.some((p) => p.proposalId === this.state.inspectedProposalId);
+
+    this.patchState({
+      xml: cleanXml,
+      docTitle,
+      revision: nextRevision,
+      snapshot,
+      activePageId,
+      selectedIds: filteredSelection,
+      selectionContext,
+      reviewLayers: listReviewLayers(snapshot, activePageId),
+      pendingProposals: nextProposals,
+      ...(keepInspected ? {} : { inspectedProposalId: null }),
+      undoStackDepth: this.undoStack.length,
+    });
+
+    if (options.pushToCanvas) {
+      this.canvasBridge?.loadXml(cleanXml);
+    }
+
+    const shouldDeferEmptySync = !this.hasHydratedFromBridge && !hasCanvasContent(snapshot);
+    if (options.syncToBridge && this.wsClient?.isConnected() && !shouldDeferEmptySync) {
+      this.wsClient.notify(RPC_METHODS.CANVAS_SYNC, {
+        docTitle,
+        xml: cleanXml,
+        activePageId,
+        selectedIds: filteredSelection,
+        revision: nextRevision,
+        baseRevision: prevRevision,
+      });
+    }
+  }
+
+  setSelection(selectedIds: string[], options: { notifyBridge?: boolean; pushToCanvas?: boolean } = {}): void {
+    const deduped = Array.from(new Set(selectedIds));
+    const snapshot = this.state.snapshot;
+    const selectionContext = snapshot
+      ? extractSelectionContext(snapshot, deduped, { pageId: this.state.activePageId })
+      : null;
+
+    this.patchState({
+      selectedIds: deduped,
+      selectionContext,
+    });
+
+    if (options.pushToCanvas) {
+      this.canvasBridge?.selectCells?.(deduped, true);
+    }
+
+    if ((options.notifyBridge ?? true) && this.wsClient?.isConnected()) {
+      this.wsClient.notify(RPC_METHODS.CANVAS_SELECTION_CHANGED, {
+        pageId: this.state.activePageId,
+        selectedIds: deduped,
+        revision: this.state.revision,
+      });
+    }
+  }
+
+  toggleSelectionId(cellId: string): void {
+    const set = new Set(this.state.selectedIds);
+    if (set.has(cellId)) {
+      set.delete(cellId);
+    } else {
+      set.add(cellId);
+    }
+    this.setSelection(Array.from(set), { notifyBridge: true, pushToCanvas: this.state.nativePluginActive });
+  }
+
+  clearSelection(): void {
+    this.clearProposalInspection();
+    this.setSelection([], { notifyBridge: true, pushToCanvas: this.state.nativePluginActive });
+  }
+
+  // -------------------------------------------------------------------------
+  // Review Layers (Toggle Visibility & Clear)
+  // -------------------------------------------------------------------------
+
+  toggleReviewLayerVisibility(
+    layerId: string,
+    explicitVisible?: boolean,
+    options: { syncToBridge?: boolean } = {},
+  ): void {
+    const target = this.state.reviewLayers.find((l) => l.id === layerId);
+    const nextVisible = explicitVisible ?? !(target?.visible ?? true);
+
+    const { xml, changed } = setLayerVisibilityInXml(
+      this.state.xml,
+      layerId,
+      nextVisible,
+      this.state.activePageId,
+    );
+
+    if (this.state.nativePluginActive) {
+      this.canvasBridge?.setLayerVisibility?.(layerId, nextVisible);
+    }
+
+    if (changed) {
+      this.updateCanvasXml(xml, {
+        pushUndo: false,
+        syncToBridge: options.syncToBridge ?? true,
+        pushToCanvas: !this.state.nativePluginActive,
+      });
+    }
+  }
+
+  clearReviewLayer(layerId: string): number {
+    const { xml, removedCount } = clearReviewLayerInXml(
+      this.state.xml,
+      layerId,
+      this.state.activePageId,
+    );
+    if (removedCount > 0) {
+      this.updateCanvasXml(xml, {
+        pushUndo: true,
+        syncToBridge: true,
+        pushToCanvas: true,
+      });
+      this.setBannerNotice(`已清空评审图层（移除 ${removedCount} 项）`);
+    }
+    return removedCount;
+  }
+
+  // -------------------------------------------------------------------------
+  // Draft Proposal Inbox (Inspect / Accept / Reject)
+  // -------------------------------------------------------------------------
+
+  inspectProposal(group: DraftProposalGroup): void {
+    if (this.state.inspectedProposalId === group.proposalId) {
+      this.clearProposalInspection();
+      return;
+    }
+
+    const targetIds = Array.from(new Set([...group.nodeIds, ...group.edgeIds]));
+    this.setSelection(targetIds, {
+      notifyBridge: true,
+      pushToCanvas: true,
+    });
+
+    const highlight: CanvasHighlightParams = {
+      nodeIds: group.nodeIds,
+      edgeIds: group.edgeIds,
+      pageId: this.state.activePageId,
+      title: group.purpose || group.summaryLabel,
+      color: '#f59e0b',
+      clearPrevious: true,
+    };
+
+    this.patchState({
+      inspectedProposalId: group.proposalId,
+      activeHighlight: highlight,
+    });
+
+    this.canvasBridge?.highlightCells?.(highlight);
+    if (!this.state.nativePluginActive && !this.state.offlineFallback) {
+      const spotlightXml = injectProposalSpotlightInXml(
+        this.state.xml,
+        group,
+        this.state.activePageId,
+      );
+      this.canvasBridge?.showTemporaryXml?.(spotlightXml);
+    }
+  }
+
+  clearProposalInspection(): void {
+    if (this.state.inspectedProposalId === null && this.state.activeHighlight === null) {
+      return;
+    }
+    this.patchState({
+      inspectedProposalId: null,
+      activeHighlight: null,
+    });
+    this.canvasBridge?.highlightCells?.({
+      nodeIds: [],
+      edgeIds: [],
+      color: '#f59e0b',
+      clearPrevious: true,
+    });
+    if (!this.state.nativePluginActive && !this.state.offlineFallback) {
+      this.canvasBridge?.showTemporaryXml?.(this.state.xml);
+    }
+  }
+
+  async acceptProposal(group: DraftProposalGroup): Promise<void> {
+    this.clearProposalInspection();
+    const params = ProposalDecisionParamsSchema.parse({
+      pageId: this.state.activePageId,
+      ...(group.isSyntheticId
+        ? { ids: [...group.nodeIds, ...group.edgeIds] }
+        : { proposalId: group.proposalId }),
+    });
+
+    if (this.wsClient?.isConnected()) {
+      const res = await this.wsClient.request<{ xml?: string; resultingXml?: string; revision?: number }>(
+        RPC_METHODS.PROPOSAL_ACCEPT,
+        params,
+      );
+      const nextXml = res?.resultingXml ?? res?.xml;
+      if (typeof nextXml === 'string' && nextXml.length > 0) {
+        this.updateCanvasXml(nextXml, {
+          pushUndo: true,
+          syncToBridge: false,
+          pushToCanvas: true,
+          revision: res?.revision,
+        });
+      }
+      return;
+    }
+
+    // Offline / standalone fallback: apply deterministic protocol patch locally
+    const patch: GraphPatch = {
+      schemaVersion: '1.0',
+      patchId: makeId('accept'),
+      mode: 'direct',
+      ops: [
+        {
+          op: 'accept_proposal',
+          pageId: params.pageId,
+          ...(params.proposalId ? { proposalId: params.proposalId } : {}),
+          ...(params.ids ? { ids: params.ids } : {}),
+        },
+      ],
+    };
+    const result = applyGraphPatchToXml(this.state.xml, patch);
+    this.updateCanvasXml(result.xml, { pushUndo: true, syncToBridge: false, pushToCanvas: true });
+  }
+
+  async rejectProposal(group: DraftProposalGroup): Promise<void> {
+    this.clearProposalInspection();
+    const params = ProposalDecisionParamsSchema.parse({
+      pageId: this.state.activePageId,
+      ...(group.isSyntheticId
+        ? { ids: [...group.nodeIds, ...group.edgeIds] }
+        : { proposalId: group.proposalId }),
+    });
+
+    if (this.wsClient?.isConnected()) {
+      const res = await this.wsClient.request<{ xml?: string; resultingXml?: string; revision?: number }>(
+        RPC_METHODS.PROPOSAL_REJECT,
+        params,
+      );
+      const nextXml = res?.resultingXml ?? res?.xml;
+      if (typeof nextXml === 'string' && nextXml.length > 0) {
+        this.updateCanvasXml(nextXml, {
+          pushUndo: true,
+          syncToBridge: false,
+          pushToCanvas: true,
+          revision: res?.revision,
+        });
+      }
+      return;
+    }
+
+    const patch: GraphPatch = {
+      schemaVersion: '1.0',
+      patchId: makeId('reject'),
+      mode: 'direct',
+      ops: [
+        {
+          op: 'reject_proposal',
+          pageId: params.pageId,
+          ...(params.proposalId ? { proposalId: params.proposalId } : {}),
+          ...(params.ids ? { ids: params.ids } : {}),
+        },
+      ],
+    };
+    const result = applyGraphPatchToXml(this.state.xml, patch);
+    this.updateCanvasXml(result.xml, { pushUndo: true, syncToBridge: false, pushToCanvas: true });
+  }
+
+  // -------------------------------------------------------------------------
+  // Undo AI Patch
+  // -------------------------------------------------------------------------
+
+  async undoAiPatch(): Promise<boolean> {
+    this.clearProposalInspection();
+    if (this.wsClient?.isConnected()) {
+      try {
+        const res = await this.wsClient.request<{
+          ok?: boolean;
+          xml?: string;
+          resultingXml?: string;
+          revision?: number;
+          canUndo?: boolean;
+          canRedo?: boolean;
+        }>('canvas.undo', {});
+        const nextXml = res?.resultingXml ?? res?.xml;
+        if (res?.ok !== false && typeof nextXml === 'string' && nextXml.length > 0) {
+          this.undoStack.pop();
+          this.updateCanvasXml(nextXml, {
+            pushUndo: false,
+            syncToBridge: false,
+            pushToCanvas: true,
+            revision: res?.revision,
+          });
+          this.setBannerNotice('已撤销上一次 AI 补丁');
+          return true;
+        }
+      } catch {
+        // Fall back to local undo ring buffer if bridge has no undo entry or fails
+      }
+    }
+
+    const previousXml = this.undoStack.pop();
+    if (!previousXml) {
+      this.setBannerNotice('没有可撤销的修改');
+      return false;
+    }
+
+    this.updateCanvasXml(previousXml, {
+      pushUndo: false,
+      syncToBridge: true,
+      pushToCanvas: true,
+    });
+    this.setBannerNotice('已撤销上一次 AI 补丁（本地历史）');
+    return true;
+  }
+
+  // -------------------------------------------------------------------------
+  // AI Workflows: Chat/Patch, Parallel Review, Roundtable, Dry-Run
+  // -------------------------------------------------------------------------
+
+  async sendChatPrompt(prompt: string): Promise<string> {
+    const trimmed = prompt.trim();
+    if (!trimmed) throw new Error('提示词不能为空');
+
+    const requestId = makeId('req');
+    const target = this.buildAgentTarget();
+
+    this.appendChatMessage({
+      id: makeId('msg'),
+      requestId,
+      role: 'user',
+      text: trimmed,
+      timestamp: Date.now(),
+    });
+
+    if (!this.wsClient?.isConnected()) {
+      this.appendChatMessage({
+        id: makeId('msg'),
+        requestId,
+        role: 'error',
+        text: '尚未连接到 @qbotdraw/bridge WebSocket，请先启动本地 Bridge 服务后重试。',
+        timestamp: Date.now(),
+      });
+      return requestId;
+    }
+
+    this.appendChatMessage({
+      id: makeId('msg'),
+      requestId,
+      role: 'assistant',
+      agent: target.label ?? target.vendor ?? target.provider,
+      text: '',
+      streaming: true,
+      timestamp: Date.now(),
+    });
+
+    await this.wsClient.request(RPC_METHODS.CHAT_SEND, {
+      requestId,
+      prompt: trimmed,
+      target,
+      contextMode: this.state.contextMode,
+      mode: this.state.chatSubMode,
+      pageId: this.state.activePageId,
+      selectedIds: this.state.selectedIds,
+      xml: this.state.xml,
+    });
+
+    return requestId;
+  }
+
+  async runParallelReview(focusPrompt?: string): Promise<string> {
+    const requestId = makeId('rev');
+    const targets = this.state.multiReviewAgentIds.map((id) => this.buildAgentTarget(id));
+
+    const initialProgress: Record<string, ReviewProgressEvent> = {};
+    for (const t of targets) {
+      const label = t.label ?? t.vendor ?? t.provider;
+      initialProgress[label] = {
+        requestId,
+        agent: label,
+        status: 'queued',
+      };
+    }
+    this.patchState({ reviewProgress: initialProgress });
+
+    if (!this.wsClient?.isConnected()) {
+      this.setBannerNotice('请先连接 Bridge 再发起并行评审');
+      return requestId;
+    }
+
+    await this.wsClient.request(RPC_METHODS.REVIEW_RUN_MULTI, {
+      requestId,
+      targets,
+      contextMode: this.state.contextMode,
+      ...(focusPrompt?.trim() ? { focusPrompt: focusPrompt.trim() } : {}),
+      pageId: this.state.activePageId,
+      selectedIds: this.state.selectedIds,
+    });
+
+    return requestId;
+  }
+
+  cloneActivePageForRoundtable(newPageName: string): string {
+    const name = newPageName.trim() || `方案 ${(this.state.snapshot?.pages.length ?? 1) + 1}`;
+    const newPageId = `page-${Date.now().toString(36)}`;
+    const patch: GraphPatch = {
+      schemaVersion: '1.0',
+      patchId: makeId('page'),
+      mode: 'direct',
+      ops: [
+        {
+          op: 'add_page',
+          id: newPageId,
+          name,
+          cloneFromPageId: this.state.activePageId,
+        },
+      ],
+    };
+    const res = applyGraphPatchToXml(this.state.xml, patch);
+    this.updateCanvasXml(res.xml, { pushUndo: true, syncToBridge: true, pushToCanvas: true });
+    this.setActivePage(newPageId);
+    this.setBannerNotice(`已克隆当前页为「${name}」`);
+    return newPageId;
+  }
+
+  async comparePages(pageIdA: string, pageIdB: string, criteria?: string): Promise<string> {
+    const requestId = makeId('cmp');
+    const target = this.buildAgentTarget();
+
+    this.appendChatMessage({
+      id: makeId('msg'),
+      requestId,
+      role: 'user',
+      text: `对比页面 ${pageIdA} 与 ${pageIdB}${criteria ? `：${criteria}` : ''}`,
+      timestamp: Date.now(),
+    });
+
+    if (!this.wsClient?.isConnected()) {
+      this.setBannerNotice('请先连接 Bridge 再进行多页方案对比');
+      return requestId;
+    }
+
+    await this.wsClient.request(RPC_METHODS.PAGES_COMPARE, {
+      requestId,
+      target,
+      pageIdA,
+      pageIdB,
+      ...(criteria?.trim() ? { criteria: criteria.trim() } : {}),
+    });
+
+    return requestId;
+  }
+
+  async startDryRun(scenarioPrompt: string, entryNodeId?: string): Promise<string> {
+    const trimmed = scenarioPrompt.trim();
+    if (!trimmed) throw new Error('推演场景不能为空');
+
+    const requestId = makeId('dry');
+    const target = this.buildAgentTarget();
+    const resolvedEntry = entryNodeId || this.state.selectedIds[0];
+
+    this.patchState({ dryRunSteps: [], dryRunActiveIndex: -1 });
+
+    if (!this.wsClient?.isConnected()) {
+      this.setBannerNotice('请先连接 Bridge 再运行流程推演');
+      return requestId;
+    }
+
+    await this.wsClient.request(RPC_METHODS.DRYRUN_START, {
+      requestId,
+      target,
+      ...(resolvedEntry ? { entryNodeId: resolvedEntry } : {}),
+      scenarioPrompt: trimmed,
+      pageId: this.state.activePageId,
+    });
+
+    return requestId;
+  }
+
+  setDryRunSteps(steps: DryRunStep[], startIndex = 0): void {
+    const bounded = steps.length > 0 ? Math.max(0, Math.min(startIndex, steps.length - 1)) : -1;
+    this.patchState({
+      dryRunSteps: steps,
+      dryRunActiveIndex: bounded,
+    });
+    if (bounded >= 0) {
+      this.applyDryRunStepHighlight(steps[bounded]!);
+    }
+  }
+
+  stepDryRun(delta: number): void {
+    const { dryRunSteps, dryRunActiveIndex } = this.state;
+    if (dryRunSteps.length === 0) return;
+    const nextIdx = Math.max(0, Math.min(dryRunSteps.length - 1, dryRunActiveIndex + delta));
+    this.patchState({ dryRunActiveIndex: nextIdx });
+    this.applyDryRunStepHighlight(dryRunSteps[nextIdx]!);
+  }
+
+  async stopDryRun(): Promise<void> {
+    this.patchState({
+      dryRunActiveIndex: -1,
+      activeHighlight: null,
+    });
+    this.canvasBridge?.highlightCells?.({
+      nodeIds: [],
+      edgeIds: [],
+      color: '#f59e0b',
+      clearPrevious: true,
+    });
+    if (this.wsClient?.isConnected()) {
+      try {
+        await this.wsClient.request(RPC_METHODS.DRYRUN_STOP, {});
+      } catch {
+        // Ignore stop error if no active run on bridge
+      }
+    }
+  }
+
+  async exportCanvasPng(): Promise<string | null> {
+    if (!this.canvasBridge?.requestExport) return null;
+    const dataUrl = await this.canvasBridge.requestExport('png');
+    this.patchState({ lastExportPreview: dataUrl });
+    return dataUrl;
+  }
+
+  // -------------------------------------------------------------------------
+  // qbot Approval Banner Flow
+  // -------------------------------------------------------------------------
+
+  enqueueQbotApproval(event: QbotApprovalRequestEvent): void {
+    const parsed = QbotApprovalRequestEventSchema.parse(event);
+    const exists = this.state.pendingApprovals.some((a) => a.toolCallId === parsed.toolCallId);
+    if (exists) return;
+    this.patchState({
+      pendingApprovals: [...this.state.pendingApprovals, parsed],
+    });
+  }
+
+  async decideQbotApproval(params: QbotApprovalDecisionParams): Promise<void> {
+    const validated = QbotApprovalDecisionParamsSchema.parse(params);
+
+    if (this.wsClient?.isConnected()) {
+      await this.wsClient.request(RPC_METHODS.QBOT_APPROVAL_DECIDE, validated);
+    }
+
+    this.patchState({
+      pendingApprovals: this.state.pendingApprovals.filter(
+        (a) => a.toolCallId !== validated.toolCallId,
+      ),
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Inbound Bridge RPC / Notification Handling
+  // -------------------------------------------------------------------------
+
+  private bindWsClient(ws: BridgeWsClient): void {
+    this.cleanups.push(
+      ws.onStatusChange((status, detail) => {
+        this.patchState({ connectionStatus: status, connectionDetail: detail });
+      }),
+    );
+
+    this.cleanups.push(
+      ws.onWelcome((welcome: WelcomeResult) => {
+        if (welcome.providers.length > 0) {
+          this.applyProviders(welcome.providers);
+        }
+        if (welcome.mcpEndpoint) {
+          this.patchState({ mcpEndpoint: welcome.mcpEndpoint });
+        }
+        const remote = welcome.activeCanvas;
+        const localHasContent = hasCanvasContent(this.state.snapshot);
+        if (remote && (remote.hasContent || remote.revision > 0 || !localHasContent)) {
+          this.hasHydratedFromBridge = true;
+          this.updateCanvasXml(remote.xml, {
+            pushUndo: false,
+            syncToBridge: false,
+            pushToCanvas: true,
+            revision: remote.revision,
+            docTitle: remote.docTitle ?? this.state.docTitle,
+            activePageId: remote.activePageId,
+            selectedIds: remote.selectedIds ?? [],
+          });
+          return;
+        }
+        this.hasHydratedFromBridge = true;
+        if (localHasContent) {
+          // Push local non-empty canvas only when Bridge doesn't hold newer content
+          ws.notify(RPC_METHODS.CANVAS_SYNC, {
+            docTitle: this.state.docTitle,
+            xml: this.state.xml,
+            activePageId: this.state.activePageId,
+            selectedIds: this.state.selectedIds,
+            revision: this.state.revision,
+            baseRevision: this.state.revision,
+          });
+        }
+      }),
+    );
+
+    ws.setRequestHandler(async (method, params) => {
+      return this.handleInboundRpc(method, params);
+    });
+
+    this.cleanups.push(
+      ws.onNotification((method, params) => {
+        void this.handleInboundNotification(method, params);
+      }),
+    );
+  }
+
+  async handleInboundRpc(method: string, params: unknown): Promise<unknown> {
+    switch (method) {
+      case RPC_METHODS.CANVAS_GET_SNAPSHOT: {
+        return {
+          xml: this.state.xml,
+          activePageId: this.state.activePageId,
+          selectedIds: this.state.selectedIds,
+          revision: this.state.revision,
+          ...(this.state.snapshot ? { snapshot: this.state.snapshot } : {}),
+        };
+      }
+
+      case 'canvas.export_image': {
+        const format =
+          typeof params === 'object' && params !== null && (params as { format?: string }).format === 'svg'
+            ? 'svg'
+            : 'png';
+        if (!this.canvasBridge?.requestExport) {
+          throw new Error('Canvas export is unavailable');
+        }
+        const dataUrl = await this.canvasBridge.requestExport(format);
+        return { dataUrl, format };
+      }
+
+      case RPC_METHODS.CANVAS_APPLY_PATCH: {
+        const parsed = CanvasApplyPatchParamsSchema.parse(params);
+        const nextXml =
+          parsed.resultingXml ?? applyGraphPatchToXml(this.state.xml, parsed.patch).xml;
+        this.updateCanvasXml(nextXml, {
+          pushUndo: true,
+          syncToBridge: false,
+          pushToCanvas: true,
+          revision: parsed.revision,
+        });
+        return { ok: true, revision: this.state.revision };
+      }
+
+      case RPC_METHODS.CANVAS_HIGHLIGHT: {
+        const parsed = CanvasHighlightParamsSchema.parse(params);
+        this.patchState({ activeHighlight: parsed });
+        this.canvasBridge?.highlightCells?.(parsed);
+        return { ok: true };
+      }
+
+      case RPC_METHODS.CANVAS_SELECT: {
+        const parsed = CanvasSelectParamsSchema.parse(params);
+        if (parsed.pageId) this.setActivePage(parsed.pageId);
+        this.setSelection(parsed.ids, { notifyBridge: false, pushToCanvas: true });
+        return { ok: true };
+      }
+
+      case RPC_METHODS.CANVAS_SET_LAYER_VISIBILITY: {
+        const parsed = CanvasSetLayerVisibilityParamsSchema.parse(params);
+        this.toggleReviewLayerVisibility(parsed.layerId, parsed.visible, { syncToBridge: false });
+        return { ok: true };
+      }
+
+      default:
+        throw new Error(`Unhandled plugin RPC method: ${method}`);
+    }
+  }
+
+  handleInboundNotification(method: string, params: unknown): void {
+    switch (method) {
+      case RPC_METHODS.CANVAS_SYNC: {
+        const parsed = CanvasSyncParamsSchema.safeParse(params);
+        if (!parsed.success) return;
+        this.hasHydratedFromBridge = true;
+        this.updateCanvasXml(parsed.data.xml, {
+          pushUndo: false,
+          syncToBridge: false,
+          pushToCanvas: true,
+          revision: parsed.data.revision,
+          docTitle: parsed.data.docTitle,
+          activePageId: parsed.data.activePageId,
+          selectedIds: parsed.data.selectedIds,
+        });
+        break;
+      }
+
+      case RPC_METHODS.CANVAS_SELECTION_CHANGED: {
+        const parsed = CanvasSelectionChangedParamsSchema.safeParse(params);
+        if (!parsed.success) return;
+        if (
+          parsed.data.pageId !== this.state.activePageId &&
+          this.state.snapshot?.pages.some((p) => p.id === parsed.data.pageId)
+        ) {
+          this.setActivePage(parsed.data.pageId);
+        }
+        this.setSelection(parsed.data.selectedIds, {
+          notifyBridge: false,
+          pushToCanvas: this.state.nativePluginActive,
+        });
+        break;
+      }
+
+      case RPC_METHODS.CANVAS_SET_LAYER_VISIBILITY: {
+        const parsed = CanvasSetLayerVisibilityParamsSchema.safeParse(params);
+        if (!parsed.success) return;
+        this.toggleReviewLayerVisibility(parsed.data.layerId, parsed.data.visible, {
+          syncToBridge: false,
+        });
+        break;
+      }
+
+      case RPC_METHODS.CANVAS_APPLY_PATCH: {
+        const parsed = CanvasApplyPatchParamsSchema.safeParse(params);
+        if (!parsed.success) return;
+        const nextXml =
+          parsed.data.resultingXml ?? applyGraphPatchToXml(this.state.xml, parsed.data.patch).xml;
+        this.updateCanvasXml(nextXml, {
+          pushUndo: true,
+          syncToBridge: false,
+          pushToCanvas: true,
+          revision: parsed.data.revision,
+        });
+        break;
+      }
+
+      case RPC_METHODS.CANVAS_HIGHLIGHT: {
+        const parsed = CanvasHighlightParamsSchema.safeParse(params);
+        if (!parsed.success) return;
+        this.patchState({ activeHighlight: parsed.data });
+        this.canvasBridge?.highlightCells?.(parsed.data);
+        break;
+      }
+
+      case RPC_METHODS.CHAT_DELTA: {
+        const parsed = ChatDeltaEventSchema.safeParse(params);
+        if (!parsed.success) return;
+        const { requestId, delta, agent } = parsed.data;
+        const msgs = [...this.state.chatMessages];
+        const idx = msgs.findIndex((m) => m.requestId === requestId && m.role === 'assistant');
+        if (idx !== -1) {
+          const existing = msgs[idx]!;
+          msgs[idx] = {
+            ...existing,
+            agent: agent ?? existing.agent,
+            text: existing.text + delta,
+            streaming: true,
+          };
+        } else {
+          msgs.push({
+            id: makeId('msg'),
+            requestId,
+            role: 'assistant',
+            agent,
+            text: delta,
+            streaming: true,
+            timestamp: Date.now(),
+          });
+        }
+        this.patchState({ chatMessages: msgs });
+        break;
+      }
+
+      case RPC_METHODS.CHAT_COMPLETE: {
+        const parsed = ChatCompleteEventSchema.safeParse(params);
+        if (!parsed.success) return;
+        const { requestId, text, agent, dryRunSteps } = parsed.data;
+        const msgs = [...this.state.chatMessages];
+        const idx = msgs.findIndex((m) => m.requestId === requestId && m.role === 'assistant');
+        if (idx !== -1) {
+          msgs[idx] = {
+            ...msgs[idx]!,
+            agent: agent ?? msgs[idx]!.agent,
+            text: text || msgs[idx]!.text,
+            streaming: false,
+          };
+        } else {
+          msgs.push({
+            id: makeId('msg'),
+            requestId,
+            role: 'assistant',
+            agent,
+            text,
+            streaming: false,
+            timestamp: Date.now(),
+          });
+        }
+        this.patchState({ chatMessages: msgs });
+        if (dryRunSteps && dryRunSteps.length > 0) {
+          this.setDryRunSteps(dryRunSteps, 0);
+        }
+        break;
+      }
+
+      case RPC_METHODS.CHAT_ERROR: {
+        const parsed = ChatErrorEventSchema.safeParse(params);
+        if (!parsed.success) return;
+        const { requestId, message, agent } = parsed.data;
+        const cleaned = this.state.chatMessages
+          .filter(
+            (m) =>
+              !(
+                m.requestId === requestId &&
+                m.role === 'assistant' &&
+                m.streaming &&
+                m.text.length === 0
+              ),
+          )
+          .map((m) =>
+            m.requestId === requestId && m.role === 'assistant' && m.streaming
+              ? { ...m, streaming: false }
+              : m,
+          );
+        this.patchState({
+          chatMessages: [
+            ...cleaned,
+            {
+              id: makeId('msg'),
+              requestId,
+              role: 'error',
+              agent,
+              text: message,
+              timestamp: Date.now(),
+            },
+          ],
+        });
+        break;
+      }
+
+      case RPC_METHODS.REVIEW_PROGRESS: {
+        const parsed = ReviewProgressEventSchema.safeParse(params);
+        if (!parsed.success) return;
+        this.patchState({
+          reviewProgress: {
+            ...this.state.reviewProgress,
+            [parsed.data.agent]: parsed.data,
+          },
+        });
+        break;
+      }
+
+      case RPC_METHODS.BRIDGE_STATUS: {
+        const parsed = BridgeStatusEventSchema.safeParse(params);
+        if (!parsed.success) return;
+        if (parsed.data.providers.length > 0) {
+          this.applyProviders(parsed.data.providers);
+        }
+        break;
+      }
+
+      case RPC_METHODS.QBOT_APPROVAL_REQUESTED: {
+        const parsed = QbotApprovalRequestEventSchema.safeParse(params);
+        if (!parsed.success) return;
+        this.enqueueQbotApproval(parsed.data);
+        break;
+      }
+
+      default:
+        break;
+    }
+  }
+
+  private applyProviders(providers: ProviderInfo[]): void {
+    const availableFirst = providers.find((p) => p.available);
+    const keepSelected = providers.some((p) => p.id === this.state.selectedAgentId);
+    const selectedAgentId = keepSelected
+      ? this.state.selectedAgentId
+      : (availableFirst?.id ?? providers[0]?.id ?? this.state.selectedAgentId);
+
+    const existingMulti = this.state.multiReviewAgentIds.filter((id) =>
+      providers.some((p) => p.id === id),
+    );
+    const multiReviewAgentIds =
+      existingMulti.length > 0
+        ? existingMulti
+        : providers
+            .filter((p) => p.available)
+            .slice(0, 3)
+            .map((p) => p.id);
+
+    this.patchState({
+      providers,
+      selectedAgentId,
+      multiReviewAgentIds:
+        multiReviewAgentIds.length > 0
+          ? multiReviewAgentIds
+          : providers.slice(0, Math.min(3, providers.length)).map((p) => p.id),
+    });
+  }
+
+  private applyDryRunStepHighlight(step: DryRunStep): void {
+    const highlight: CanvasHighlightParams = {
+      stepIndex: step.stepIndex,
+      totalSteps: step.totalSteps,
+      nodeIds: step.nodeIds,
+      edgeIds: step.edgeIds,
+      pageId: step.pageId ?? this.state.activePageId,
+      title: step.title,
+      explanation: step.explanation,
+      color: step.color ?? '#f59e0b',
+      clearPrevious: true,
+    };
+    this.patchState({ activeHighlight: highlight });
+    this.canvasBridge?.highlightCells?.(highlight);
+  }
+
+  private appendChatMessage(entry: ChatMessageEntry): void {
+    this.patchState({
+      chatMessages: [...this.state.chatMessages, entry],
+    });
+  }
+
+  private patchState(partial: Partial<WorkbenchState>): void {
+    this.state = { ...this.state, ...partial };
+    for (const listener of this.listeners) {
+      listener(this.state);
+    }
+  }
+}

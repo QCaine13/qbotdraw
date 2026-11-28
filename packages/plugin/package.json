@@ -1,0 +1,19 @@
+{
+  "name": "@qbotdraw/plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Draw.io frontend hosts for qbotdraw: zero-CSP Local Embed Workbench and Self-Hosted Draw.loadPlugin bundle.",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "@qbotdraw/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}

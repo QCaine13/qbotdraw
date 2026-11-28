@@ -1,0 +1,1154 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { WebSocket, WebSocketServer } from 'ws';
+import {
+  AgentTarget,
+  BridgeStatusEvent,
+  CanvasApplyPatchParamsSchema,
+  CanvasHighlightParams,
+  CanvasSelectionChangedParamsSchema,
+  CanvasSetLayerVisibilityParamsSchema,
+  CanvasSyncParamsSchema,
+  ChatCompleteEvent,
+  ChatDeltaEvent,
+  ChatErrorEvent,
+  ChatSendParamsSchema,
+  DryRunStartParamsSchema,
+  GraphPatch,
+  GraphPatchSchema,
+  HelloParamsSchema,
+  makeRpcError,
+  makeRpcNotification,
+  makeRpcResult,
+  PagesCompareParamsSchema,
+  ProposalDecisionParamsSchema,
+  PROTOCOL_VERSION,
+  ProviderInfo,
+  QbotApprovalDecisionParamsSchema,
+  QbotApprovalRequestEvent,
+  ReviewProgressEvent,
+  ReviewRunMultiParamsSchema,
+  RPC_METHODS,
+  RpcId,
+  RpcRequestEnvelope,
+  WelcomeResult,
+  WsMessageSchema,
+} from '@qbotdraw/protocol';
+import { AcpAdapter, AcpAdapterConfig } from './adapters/acp.js';
+import {
+  LlmRouter,
+  LlmRouterOptions,
+  parseDryRunSteps,
+  parsePatchOrFallback,
+  parseReviewOrFallback,
+} from './adapters/llm-router.js';
+import { QbotAdapter, QbotAdapterConfig } from './adapters/qbot.js';
+import { CanvasStore, CanvasStoreOptions } from './canvas-store.js';
+import {
+  BRIDGE_VERSION,
+  BridgeConfig,
+  BridgeConfigOverrides,
+  isLoopbackOrigin,
+  loadBridgeConfig,
+  sanitizeErrorMessage,
+} from './config.js';
+import { McpServerHandler } from './mcp.js';
+
+export interface BridgeServerOptions {
+  config?: BridgeConfigOverrides;
+  env?: Record<string, string | undefined>;
+  store?: CanvasStore;
+  storeOptions?: CanvasStoreOptions;
+  llmRouter?: LlmRouter;
+  llmOptions?: LlmRouterOptions;
+  qbotAdapter?: QbotAdapter;
+  qbotOptions?: QbotAdapterConfig;
+  acpAdapter?: AcpAdapter;
+  acpOptions?: AcpAdapterConfig;
+}
+
+interface ClientSession {
+  id: string;
+  ws: WebSocket;
+  authenticated: boolean;
+  clientId?: string;
+  frontendMode?: string;
+}
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+};
+
+function constantTimeEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function renderWorkbenchPlaceholderHtml(host: string, port: number): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>qbotdraw Bridge</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 40px; }
+    .card { max-width: 680px; margin: 0 auto; background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 28px; }
+    h1 { margin-top: 0; font-size: 22px; color: #f8fafc; }
+    code { background: #0f172a; padding: 2px 6px; border-radius: 4px; color: #38bdf8; }
+    ul { line-height: 1.8; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>qbotdraw Bridge is running</h1>
+    <p>The workbench UI bundle (<code>packages/plugin/dist/workbench/index.html</code>) has not been built yet.</p>
+    <ul>
+      <li>WebSocket Hub: <code>ws://${host}:${port}/ws</code></li>
+      <li>MCP Streamable HTTP: <code>http://${host}:${port}/mcp</code></li>
+      <li>Health Check: <code>http://${host}:${port}/healthz</code></li>
+      <li>Agents API: <code>http://${host}:${port}/api/agents</code></li>
+    </ul>
+    <p>Run <code>pnpm --filter @qbotdraw/plugin build</code> and reload this page to open the Draw.io Embed Workbench.</p>
+  </div>
+</body>
+</html>`;
+}
+
+export class BridgeServer {
+  readonly config: BridgeConfig;
+  readonly store: CanvasStore;
+  readonly llmRouter: LlmRouter;
+  readonly qbotAdapter: QbotAdapter;
+  readonly acpAdapter: AcpAdapter;
+  readonly mcpHandler: McpServerHandler;
+
+  private readonly server: http.Server;
+  private readonly wss: WebSocketServer;
+  private readonly clients = new Set<ClientSession>();
+  private mcpConnected = false;
+  private listeningPort?: number;
+
+  constructor(options: BridgeServerOptions = {}) {
+    const env = options.env ?? process.env;
+    this.config = loadBridgeConfig(env, options.config);
+    this.store =
+      options.store ??
+      new CanvasStore({
+        filePath: this.config.filePath,
+        ...options.storeOptions,
+      });
+    this.llmRouter = options.llmRouter ?? new LlmRouter({ env, ...options.llmOptions });
+    this.qbotAdapter = options.qbotAdapter ?? new QbotAdapter(options.qbotOptions, env);
+    this.acpAdapter = options.acpAdapter ?? new AcpAdapter(options.acpOptions, env);
+
+    this.mcpHandler = new McpServerHandler({
+      store: this.store,
+      bearerToken: this.config.mcpBearerToken,
+      hooks: {
+        onHighlightCells: (params) => {
+          this.broadcastNotification(RPC_METHODS.CANVAS_HIGHLIGHT, params);
+        },
+        onClientActivity: () => {
+          if (!this.mcpConnected) {
+            this.mcpConnected = true;
+            this.broadcastStatus();
+          }
+        },
+        getSecrets: () => this.getAllSecrets(),
+      },
+    });
+
+    this.store.on('patch', (outcome) => {
+      this.broadcastNotification(RPC_METHODS.CANVAS_APPLY_PATCH, {
+        patch: outcome.patch,
+        resultingXml: outcome.result.xml,
+        revision: outcome.revision,
+        highlightCreated: outcome.highlightCreated,
+      });
+    });
+
+    this.store.on('restore', (outcome) => {
+      this.broadcastNotification(RPC_METHODS.CANVAS_SYNC, {
+        xml: outcome.xml,
+        activePageId: this.store.getActivePageId(),
+        selectedIds: this.store.getSelectedIds(),
+        revision: outcome.revision,
+      });
+    });
+
+    this.store.on('file_reload', (evt) => {
+      this.broadcastNotification(RPC_METHODS.CANVAS_SYNC, {
+        xml: evt.xml,
+        activePageId: this.store.getActivePageId(),
+        selectedIds: this.store.getSelectedIds(),
+        revision: evt.revision,
+      });
+    });
+
+    this.store.on('layer_visibility', (evt) => {
+      this.broadcastNotification(RPC_METHODS.CANVAS_SET_LAYER_VISIBILITY, {
+        layerId: evt.layerId,
+        visible: evt.visible,
+        pageId: evt.pageId,
+      });
+    });
+
+    this.server = http.createServer((req, res) => {
+      this.handleHttpRequest(req, res).catch((err) => {
+        if (!res.headersSent) {
+          res.writeHead(500, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              error: sanitizeErrorMessage(err, this.getAllSecrets()),
+            }),
+          );
+        }
+      });
+    });
+
+    this.wss = new WebSocketServer({ noServer: true });
+    this.server.on('upgrade', (req, socket, head) => {
+      const url = new URL(req.url ?? '/', `http://${this.config.host}`);
+      if (url.pathname !== '/ws') {
+        socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
+      if (!isLoopbackOrigin(req.headers.origin)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
+      this.wss.handleUpgrade(req, socket, head, (ws) => {
+        this.onWsConnection(ws, req, url);
+      });
+    });
+  }
+
+  getAllSecrets(): string[] {
+    const secrets = [
+      ...this.llmRouter.getSecrets(),
+      ...this.qbotAdapter.getSecrets(),
+    ];
+    if (this.config.bridgeToken) secrets.push(this.config.bridgeToken);
+    if (this.config.mcpBearerToken) secrets.push(this.config.mcpBearerToken);
+    return secrets;
+  }
+
+  getProviders(): ProviderInfo[] {
+    return [
+      ...this.llmRouter.listProviders(),
+      this.qbotAdapter.getProviderInfo(),
+      this.acpAdapter.getProviderInfo(),
+    ];
+  }
+
+  getAddress(): { host: string; port: number; url: string; wsUrl: string; mcpUrl: string } {
+    const port = this.listeningPort ?? this.config.port;
+    const host = this.config.host;
+    return {
+      host,
+      port,
+      url: `http://${host}:${port}`,
+      wsUrl: `ws://${host}:${port}/ws`,
+      mcpUrl: `http://${host}:${port}/mcp`,
+    };
+  }
+
+  async start(): Promise<{ host: string; port: number; url: string; wsUrl: string; mcpUrl: string }> {
+    this.store.startWatching();
+    await new Promise<void>((resolve, reject) => {
+      this.server.once('error', reject);
+      this.server.listen(this.config.port, this.config.host, () => {
+        this.server.off('error', reject);
+        const addr = this.server.address();
+        if (addr && typeof addr === 'object') {
+          this.listeningPort = addr.port;
+        }
+        resolve();
+      });
+    });
+    return this.getAddress();
+  }
+
+  async stop(): Promise<void> {
+    this.store.stopWatching();
+    this.mcpHandler.close();
+    for (const client of this.clients) {
+      try {
+        client.ws.close(1001, 'Bridge shutting down');
+      } catch {
+        // ignore
+      }
+    }
+    this.clients.clear();
+
+    await new Promise<void>((resolve) => {
+      this.wss.close(() => {
+        this.server.close(() => resolve());
+      });
+    });
+  }
+
+  private applyLoopbackCors(req: http.IncomingMessage, res: http.ServerResponse): void {
+    const origin = req.headers.origin;
+    if (origin && isLoopbackOrigin(origin)) {
+      res.setHeader('access-control-allow-origin', origin);
+      res.setHeader('vary', 'Origin');
+      res.setHeader('access-control-allow-methods', 'GET, POST, DELETE, OPTIONS');
+      res.setHeader(
+        'access-control-allow-headers',
+        'Content-Type, Authorization, Mcp-Session-Id',
+      );
+    }
+  }
+
+  private async handleHttpRequest(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> {
+    const url = new URL(req.url ?? '/', `http://${this.config.host}`);
+    const method = (req.method ?? 'GET').toUpperCase();
+
+    this.applyLoopbackCors(req, res);
+
+    if (method === 'OPTIONS') {
+      if (req.headers.origin && !isLoopbackOrigin(req.headers.origin)) {
+        res.writeHead(403);
+        res.end();
+        return;
+      }
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    if (url.pathname === '/healthz' && method === 'GET') {
+      const providers = this.getProviders();
+      const agentsSummary = Object.fromEntries(
+        providers.map((p) => [p.vendor ?? p.id, p.available]),
+      );
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          version: BRIDGE_VERSION,
+          clients: this.clients.size,
+          connectedClients: this.clients.size,
+          hasCanvas: this.store.hasCanvas(),
+          revision: this.store.getRevision(),
+          agents: agentsSummary,
+        }),
+      );
+      return;
+    }
+
+    if (url.pathname === '/api/agents' && method === 'GET') {
+      const providers = this.getProviders();
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          agents: providers,
+          providers,
+        }),
+      );
+      return;
+    }
+
+    if (url.pathname === '/mcp') {
+      await this.mcpHandler.handleHttpRequest(req, res);
+      return;
+    }
+
+    if (
+      method === 'GET' &&
+      (url.pathname === '/plugin/qbotdraw-plugin.js' ||
+        url.pathname === '/plugin/qbotdraw-plugin.js.map')
+    ) {
+      const fileName = path.basename(url.pathname);
+      const pluginFile = path.resolve(this.config.pluginDistDir, fileName);
+      if (fs.existsSync(pluginFile) && fs.statSync(pluginFile).isFile()) {
+        const ext = path.extname(pluginFile);
+        res.writeHead(200, {
+          'content-type': MIME_TYPES[ext] ?? 'application/octet-stream',
+          'cache-control': 'no-cache',
+        });
+        fs.createReadStream(pluginFile).pipe(res);
+      } else {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: `${fileName} not built yet` }));
+      }
+      return;
+    }
+
+    if (method === 'GET' && this.config.drawioWebDir && url.pathname.startsWith('/drawio/')) {
+      const rel = url.pathname.slice('/drawio/'.length) || 'index.html';
+      const served = this.serveStaticFile(this.config.drawioWebDir, rel, res, {
+        'content-security-policy': `default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; connect-src 'self' ws://127.0.0.1:* ws://localhost:* http://127.0.0.1:* http://localhost:*; img-src 'self' data: blob: https:;`,
+      });
+      if (served) return;
+    }
+
+    if (method === 'GET') {
+      const workbenchDir = path.resolve(this.config.pluginDistDir, 'workbench');
+      const relPath = url.pathname === '/' ? 'index.html' : url.pathname.replace(/^\/+/, '');
+      if (this.serveStaticFile(workbenchDir, relPath, res)) {
+        return;
+      }
+      if (url.pathname === '/' || url.pathname === '/index.html') {
+        const addr = this.getAddress();
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(renderWorkbenchPlaceholderHtml(addr.host, addr.port));
+        return;
+      }
+    }
+
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Not found' }));
+  }
+
+  private serveStaticFile(
+    rootDir: string,
+    relativePath: string,
+    res: http.ServerResponse,
+    extraHeaders: Record<string, string> = {},
+  ): boolean {
+    const resolvedRoot = path.resolve(rootDir);
+    const resolvedTarget = path.resolve(resolvedRoot, relativePath);
+    if (
+      resolvedTarget !== resolvedRoot &&
+      !resolvedTarget.startsWith(`${resolvedRoot}${path.sep}`)
+    ) {
+      return false;
+    }
+    if (!fs.existsSync(resolvedTarget) || !fs.statSync(resolvedTarget).isFile()) {
+      return false;
+    }
+    const ext = path.extname(resolvedTarget).toLowerCase();
+    res.writeHead(200, {
+      'content-type': MIME_TYPES[ext] ?? 'application/octet-stream',
+      'cache-control': 'no-cache',
+      ...extraHeaders,
+    });
+    fs.createReadStream(resolvedTarget).pipe(res);
+    return true;
+  }
+
+  private onWsConnection(ws: WebSocket, req: http.IncomingMessage, url: URL): void {
+    const tokenFromQuery = url.searchParams.get('token') ?? undefined;
+    const authHeader = req.headers.authorization;
+    const tokenFromHeader = authHeader?.startsWith('Bearer ')
+      ? authHeader.slice('Bearer '.length).trim()
+      : undefined;
+    const suppliedToken = tokenFromHeader ?? tokenFromQuery;
+
+    const authenticated =
+      !this.config.bridgeToken ||
+      (suppliedToken !== undefined &&
+        constantTimeEqual(suppliedToken, this.config.bridgeToken));
+
+    const session: ClientSession = {
+      id: crypto.randomUUID(),
+      ws,
+      authenticated,
+    };
+    this.clients.add(session);
+    this.broadcastStatus();
+
+    ws.on('message', (data) => {
+      const raw = typeof data === 'string' ? data : data.toString('utf8');
+      this.handleWsMessage(session, raw).catch((err) => {
+        this.sendToClient(
+          session,
+          makeRpcNotification(RPC_METHODS.CHAT_ERROR, {
+            requestId: 'internal',
+            code: 'internal_error',
+            message: sanitizeErrorMessage(err, this.getAllSecrets()),
+          } satisfies ChatErrorEvent),
+        );
+      });
+    });
+
+    ws.on('close', () => {
+      this.clients.delete(session);
+      this.broadcastStatus();
+    });
+  }
+
+  private sendToClient(session: ClientSession, payload: unknown): void {
+    if (session.ws.readyState === WebSocket.OPEN) {
+      session.ws.send(JSON.stringify(payload));
+    }
+  }
+
+  broadcastNotification(method: string, params?: unknown, exclude?: ClientSession): void {
+    const frame = JSON.stringify(makeRpcNotification(method, params));
+    for (const client of this.clients) {
+      if (exclude && client === exclude) continue;
+      if (!client.authenticated) continue;
+      if (client.ws.readyState === WebSocket.OPEN) {
+        client.ws.send(frame);
+      }
+    }
+  }
+
+  private broadcastStatus(): void {
+    const event: BridgeStatusEvent = {
+      connectedClients: this.clients.size,
+      activeRevision: this.store.getRevision(),
+      providers: this.getProviders(),
+      mcpConnected: this.mcpConnected,
+    };
+    this.broadcastNotification(RPC_METHODS.BRIDGE_STATUS, event);
+  }
+
+  private async handleWsMessage(session: ClientSession, raw: string): Promise<void> {
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(raw);
+    } catch {
+      return;
+    }
+
+    const validated = WsMessageSchema.safeParse(parsedJson);
+    if (!validated.success) {
+      const maybeId =
+        parsedJson && typeof parsedJson === 'object' && 'id' in parsedJson
+          ? (parsedJson as { id?: RpcId }).id
+          : undefined;
+      if (maybeId !== undefined) {
+        this.sendToClient(session, makeRpcError(maybeId, -32600, 'Invalid RPC message'));
+      }
+      return;
+    }
+
+    const msg = validated.data;
+    if (!('method' in msg)) {
+      // Response from plugin (e.g. to a Bridge->Plugin request)
+      return;
+    }
+
+    const isRequest = 'id' in msg;
+    const reqId = isRequest ? (msg as RpcRequestEnvelope).id : undefined;
+
+    const replyResult = (result: unknown) => {
+      if (reqId !== undefined) {
+        this.sendToClient(session, makeRpcResult(reqId, result));
+      }
+    };
+    const replyError = (code: number, message: string) => {
+      if (reqId !== undefined) {
+        this.sendToClient(
+          session,
+          makeRpcError(reqId, code, sanitizeErrorMessage(message, this.getAllSecrets())),
+        );
+      }
+    };
+
+    // Auth check for everything except session.hello (which can carry token)
+    if (!session.authenticated && msg.method !== RPC_METHODS.HELLO) {
+      replyError(-32001, 'Unauthorized: valid bridge token required');
+      return;
+    }
+
+    try {
+      switch (msg.method) {
+        case RPC_METHODS.HELLO: {
+          const params = HelloParamsSchema.parse(msg.params ?? {});
+          if (this.config.bridgeToken && !session.authenticated) {
+            if (
+              !params.token ||
+              !constantTimeEqual(params.token, this.config.bridgeToken)
+            ) {
+              replyError(-32001, 'Unauthorized: invalid bridge token');
+              return;
+            }
+            session.authenticated = true;
+          }
+          session.clientId = params.clientId;
+          session.frontendMode = params.frontendMode;
+
+          const addr = this.getAddress();
+          const storeState = this.store.getState();
+          const welcome: WelcomeResult = {
+            protocolVersion: PROTOCOL_VERSION,
+            bridgeVersion: BRIDGE_VERSION,
+            sessionId: session.id,
+            providers: this.getProviders(),
+            mcpEndpoint: addr.mcpUrl,
+            activeCanvas: {
+              ...(storeState.docId ? { docId: storeState.docId } : {}),
+              ...(storeState.docTitle ? { docTitle: storeState.docTitle } : {}),
+              xml: storeState.xml,
+              activePageId: storeState.activePageId,
+              selectedIds: storeState.selectedIds,
+              revision: storeState.revision,
+              hasContent: this.store.hasContent(),
+            },
+          };
+          replyResult(welcome);
+          this.broadcastStatus();
+          return;
+        }
+
+        case RPC_METHODS.PROVIDERS_LIST: {
+          replyResult(this.getProviders());
+          return;
+        }
+
+        case RPC_METHODS.CANVAS_GET_SNAPSHOT: {
+          const state = this.store.getState();
+          replyResult({
+            xml: state.xml,
+            activePageId: state.activePageId,
+            selectedIds: state.selectedIds,
+            revision: state.revision,
+            snapshot: state.snapshot,
+          });
+          return;
+        }
+
+        case RPC_METHODS.CANVAS_SYNC: {
+          const params = CanvasSyncParamsSchema.parse(msg.params);
+          const synced = this.store.syncFromClient(params);
+          if (!synced.accepted) {
+            const state = this.store.getState();
+            this.sendToClient(
+              session,
+              makeRpcNotification(RPC_METHODS.CANVAS_SYNC, {
+                ...(state.docId ? { docId: state.docId } : {}),
+                ...(state.docTitle ? { docTitle: state.docTitle } : {}),
+                xml: state.xml,
+                activePageId: state.activePageId,
+                selectedIds: state.selectedIds,
+                revision: synced.revision,
+              }),
+            );
+            replyResult({
+              accepted: false,
+              stale: true,
+              revision: synced.revision,
+              xml: state.xml,
+              snapshot: synced.snapshot,
+              canUndo: this.store.canUndo(),
+              canRedo: this.store.canRedo(),
+            });
+            return;
+          }
+          if (synced.changed) {
+            const state = this.store.getState();
+            this.broadcastNotification(
+              RPC_METHODS.CANVAS_SYNC,
+              {
+                ...(state.docId ? { docId: state.docId } : {}),
+                ...(state.docTitle ? { docTitle: state.docTitle } : {}),
+                xml: state.xml,
+                activePageId: state.activePageId,
+                selectedIds: state.selectedIds,
+                revision: synced.revision,
+              },
+              session,
+            );
+          }
+          replyResult({
+            accepted: true,
+            stale: false,
+            revision: synced.revision,
+            snapshot: synced.snapshot,
+            canUndo: this.store.canUndo(),
+            canRedo: this.store.canRedo(),
+          });
+          return;
+        }
+
+        case RPC_METHODS.CANVAS_SELECTION_CHANGED: {
+          const params = CanvasSelectionChangedParamsSchema.parse(msg.params);
+          const selectionContext = this.store.updateSelection(params);
+          this.broadcastNotification(
+            RPC_METHODS.CANVAS_SELECTION_CHANGED,
+            {
+              pageId: this.store.getActivePageId(),
+              selectedIds: this.store.getSelectedIds(),
+              revision: this.store.getRevision(),
+            },
+            session,
+          );
+          replyResult({ ok: true, selectionContext });
+          return;
+        }
+
+        case RPC_METHODS.CANVAS_APPLY_PATCH: {
+          const params = CanvasApplyPatchParamsSchema.parse(msg.params);
+          const outcome = this.store.applyPatch(params.patch, {
+            highlightCreated: params.highlightCreated,
+          });
+          replyResult({
+            revision: outcome.revision,
+            appliedOps: outcome.result.appliedOps,
+            createdIds: outcome.result.createdIds,
+            deletedIds: outcome.result.deletedIds,
+            warnings: outcome.result.warnings,
+            xml: outcome.result.xml,
+          });
+          return;
+        }
+
+        case 'canvas.undo': {
+          const outcome = this.store.undo();
+          replyResult({
+            ok: outcome.ok,
+            revision: outcome.revision,
+            xml: outcome.xml,
+            canUndo: outcome.canUndo,
+            canRedo: outcome.canRedo,
+          });
+          return;
+        }
+
+        case 'canvas.redo': {
+          const outcome = this.store.redo();
+          replyResult({
+            ok: outcome.ok,
+            revision: outcome.revision,
+            xml: outcome.xml,
+            canUndo: outcome.canUndo,
+            canRedo: outcome.canRedo,
+          });
+          return;
+        }
+
+        case RPC_METHODS.CANVAS_SET_LAYER_VISIBILITY: {
+          const params = CanvasSetLayerVisibilityParamsSchema.parse(msg.params);
+          const res = this.store.setLayerVisibility(
+            params.layerId,
+            params.visible,
+            params.pageId,
+          );
+          replyResult(res);
+          return;
+        }
+
+        case RPC_METHODS.PROPOSAL_ACCEPT: {
+          const params = ProposalDecisionParamsSchema.parse(msg.params ?? {});
+          const patch = GraphPatchSchema.parse({
+            schemaVersion: '1.0',
+            patchId: `accept-${crypto.randomUUID().slice(0, 8)}`,
+            summary: 'Accept draft proposal',
+            mode: 'direct',
+            ops: [
+              {
+                op: 'accept_proposal',
+                pageId: params.pageId,
+                proposalId: params.proposalId,
+                ids: params.ids,
+                targetLayerId: params.targetLayerId,
+              },
+            ],
+          });
+          const outcome = this.store.applyPatch(patch, { highlightCreated: false });
+          replyResult({
+            revision: outcome.revision,
+            appliedOps: outcome.result.appliedOps,
+            warnings: outcome.result.warnings,
+            xml: outcome.result.xml,
+          });
+          return;
+        }
+
+        case RPC_METHODS.PROPOSAL_REJECT: {
+          const params = ProposalDecisionParamsSchema.parse(msg.params ?? {});
+          const patch = GraphPatchSchema.parse({
+            schemaVersion: '1.0',
+            patchId: `reject-${crypto.randomUUID().slice(0, 8)}`,
+            summary: 'Reject draft proposal',
+            mode: 'direct',
+            ops: [
+              {
+                op: 'reject_proposal',
+                pageId: params.pageId,
+                proposalId: params.proposalId,
+                ids: params.ids,
+              },
+            ],
+          });
+          const outcome = this.store.applyPatch(patch, { highlightCreated: false });
+          replyResult({
+            revision: outcome.revision,
+            appliedOps: outcome.result.appliedOps,
+            deletedIds: outcome.result.deletedIds,
+            warnings: outcome.result.warnings,
+            xml: outcome.result.xml,
+          });
+          return;
+        }
+
+        case RPC_METHODS.CHAT_SEND: {
+          const params = ChatSendParamsSchema.parse(msg.params);
+          if (params.xml) {
+            this.store.syncFromClient({
+              xml: params.xml,
+              activePageId: params.pageId,
+              selectedIds: params.selectedIds ?? this.store.getSelectedIds(),
+              revision: this.store.getRevision() + 1,
+            });
+          }
+          const result = await this.executeChatTurn(params);
+          replyResult({ ok: true, requestId: params.requestId, ...result });
+          return;
+        }
+
+        case RPC_METHODS.REVIEW_RUN_MULTI: {
+          const params = ReviewRunMultiParamsSchema.parse(msg.params);
+          const results = await this.llmRouter.runParallelReview({
+            requestId: params.requestId,
+            targets: params.targets,
+            snapshot: this.store.getSnapshot(),
+            contextMode: params.contextMode,
+            focusPrompt: params.focusPrompt,
+            pageId: params.pageId,
+            selectedIds: params.selectedIds,
+            onProgress: (event: ReviewProgressEvent) => {
+              this.broadcastNotification(RPC_METHODS.REVIEW_PROGRESS, event);
+            },
+            runExternalTarget: (target, focus, contextText) =>
+              this.runExternalTargetText(
+                target,
+                `## Live Diagram Context\n${contextText}\n\n## Review Focus\n${focus}`,
+              ),
+          });
+
+          // Apply each agent's review notes sequentially so revisions stay deterministic
+          for (const item of results) {
+            if (item.status === 'done' && item.patch) {
+              this.store.applyPatch(item.patch, { highlightCreated: false });
+            }
+          }
+
+          replyResult({
+            requestId: params.requestId,
+            results: results.map((r) => ({
+              agent: r.agent,
+              status: r.status,
+              layerId: r.layerId,
+              noteCount: r.noteCount,
+              summary: r.summary,
+              error: r.error,
+            })),
+          });
+          return;
+        }
+
+        case RPC_METHODS.DRYRUN_START: {
+          const params = DryRunStartParamsSchema.parse(msg.params);
+          const prompt = params.entryNodeId
+            ? `Start from entry node "${params.entryNodeId}". Scenario: ${params.scenarioPrompt}`
+            : params.scenarioPrompt;
+          const result = await this.executeChatTurn({
+            requestId: params.requestId,
+            prompt,
+            target: params.target,
+            contextMode: 'page',
+            mode: 'dry_run',
+            pageId: params.pageId,
+          });
+          const firstStep = result.dryRunSteps?.[0];
+          if (firstStep) {
+            const hl: CanvasHighlightParams = {
+              stepIndex: firstStep.stepIndex,
+              totalSteps: firstStep.totalSteps,
+              nodeIds: firstStep.nodeIds,
+              edgeIds: firstStep.edgeIds,
+              pageId: firstStep.pageId ?? params.pageId ?? this.store.getActivePageId(),
+              title: firstStep.title,
+              explanation: firstStep.explanation,
+              color: firstStep.color ?? '#f59e0b',
+              clearPrevious: true,
+            };
+            this.broadcastNotification(RPC_METHODS.CANVAS_HIGHLIGHT, hl);
+          }
+          replyResult({
+            requestId: params.requestId,
+            steps: result.dryRunSteps ?? [],
+            summary: result.text,
+          });
+          return;
+        }
+
+        case RPC_METHODS.DRYRUN_STOP: {
+          this.broadcastNotification(RPC_METHODS.CANVAS_HIGHLIGHT, {
+            nodeIds: [],
+            edgeIds: [],
+            pageId: this.store.getActivePageId(),
+            color: '#f59e0b',
+            clearPrevious: true,
+          } satisfies CanvasHighlightParams);
+          replyResult({ ok: true });
+          return;
+        }
+
+        case RPC_METHODS.PAGES_COMPARE: {
+          const params = PagesCompareParamsSchema.parse(msg.params);
+          const agentLabel =
+            params.target.label ?? params.target.vendor ?? params.target.botId ?? params.target.provider;
+          const onDelta = (delta: string) => {
+            this.broadcastNotification(RPC_METHODS.CHAT_DELTA, {
+              requestId: params.requestId,
+              delta,
+              agent: agentLabel,
+            } satisfies ChatDeltaEvent);
+          };
+
+          let text: string;
+          if (params.target.provider === 'llm') {
+            const res = await this.llmRouter.comparePages({
+              target: params.target,
+              snapshot: this.store.getSnapshot(),
+              pageIdA: params.pageIdA,
+              pageIdB: params.pageIdB,
+              criteria: params.criteria,
+              onDelta,
+            });
+            text = res.text;
+          } else {
+            const summaryA = this.store.getSummaryForLlm({ pageId: params.pageIdA });
+            const summaryB = this.store.getSummaryForLlm({ pageId: params.pageIdB });
+            text = await this.runExternalTargetText(
+              params.target,
+              `Compare Option A and Option B.\n\n## Option A\n${summaryA}\n\n## Option B\n${summaryB}\n\n## Criteria\n${params.criteria ?? 'Latency, failure isolation, complexity'}`,
+              onDelta,
+            );
+          }
+
+          this.broadcastNotification(RPC_METHODS.CHAT_COMPLETE, {
+            requestId: params.requestId,
+            text,
+            agent: agentLabel,
+          } satisfies ChatCompleteEvent);
+          replyResult({ requestId: params.requestId, text, agent: agentLabel });
+          return;
+        }
+
+        case RPC_METHODS.QBOT_APPROVAL_DECIDE: {
+          const params = QbotApprovalDecisionParamsSchema.parse(msg.params);
+          const response =
+            params.decision === 'approve'
+              ? await this.qbotAdapter.approveToolCall(params.toolCallId, params.remember)
+              : await this.qbotAdapter.denyToolCall(params.toolCallId, params.reason);
+          replyResult({ ok: true, toolCallId: params.toolCallId, response });
+          return;
+        }
+
+        default: {
+          replyError(-32601, `Method not found: ${msg.method}`);
+        }
+      }
+    } catch (err) {
+      const cleanMsg = sanitizeErrorMessage(err, this.getAllSecrets());
+      if (msg.method === RPC_METHODS.CHAT_SEND && msg.params && typeof msg.params === 'object') {
+        const reqIdVal = (msg.params as { requestId?: string }).requestId ?? 'unknown';
+        this.broadcastNotification(RPC_METHODS.CHAT_ERROR, {
+          requestId: reqIdVal,
+          code: 'chat_error',
+          message: cleanMsg,
+        } satisfies ChatErrorEvent);
+      }
+      replyError(-32603, cleanMsg);
+    }
+  }
+
+  private async runExternalTargetText(
+    target: AgentTarget,
+    content: string,
+    onDelta?: (delta: string) => void,
+  ): Promise<string> {
+    if (target.provider === 'qbot') {
+      const turn = await this.qbotAdapter.runTurn({
+        botId: target.botId,
+        conversationId: target.conversationId,
+        title: this.store.getSnapshot().docTitle ?? 'qbotdraw Whiteboard',
+        content,
+        onDelta,
+        onApproval: (evt: QbotApprovalRequestEvent) => {
+          this.broadcastNotification(RPC_METHODS.QBOT_APPROVAL_REQUESTED, evt);
+        },
+      });
+      return turn.text;
+    }
+
+    if (target.provider === 'acp') {
+      const res = await this.acpAdapter.runPrompt({ prompt: content, onDelta });
+      return res.text;
+    }
+
+    throw new Error(`Unsupported target provider "${target.provider}"`);
+  }
+
+  private async executeChatTurn(params: {
+    requestId: string;
+    prompt: string;
+    target: AgentTarget;
+    contextMode: 'selection' | 'page' | 'full';
+    mode: 'ask' | 'propose' | 'review' | 'dry_run';
+    pageId?: string;
+    selectedIds?: string[];
+  }): Promise<{
+    text: string;
+    agent: string;
+    patch?: GraphPatch;
+    dryRunSteps?: ReturnType<typeof parseDryRunSteps>['steps'];
+    conversationId?: string;
+  }> {
+    const agentLabel =
+      params.target.label ??
+      params.target.vendor ??
+      params.target.botId ??
+      params.target.agentId ??
+      params.target.provider;
+
+    const onDelta = (delta: string) => {
+      this.broadcastNotification(RPC_METHODS.CHAT_DELTA, {
+        requestId: params.requestId,
+        delta,
+        agent: agentLabel,
+      } satisfies ChatDeltaEvent);
+    };
+
+    if (params.target.provider === 'llm') {
+      const res = await this.llmRouter.runChat({
+        target: params.target,
+        prompt: params.prompt,
+        mode: params.mode,
+        contextMode: params.contextMode,
+        snapshot: this.store.getSnapshot(),
+        pageId: params.pageId,
+        selectedIds: params.selectedIds,
+        onDelta,
+      });
+
+      if (res.patch) {
+        this.store.applyPatch(res.patch, {
+          enforceDraft: params.mode === 'propose',
+          highlightCreated: true,
+        });
+      }
+
+      this.broadcastNotification(RPC_METHODS.CHAT_COMPLETE, {
+        requestId: params.requestId,
+        text: res.text,
+        agent: res.agent,
+        patch: res.patch,
+        dryRunSteps: res.dryRunSteps,
+        selectionContext: res.selectionContext,
+      } satisfies ChatCompleteEvent);
+
+      return {
+        text: res.text,
+        agent: res.agent,
+        patch: res.patch,
+        dryRunSteps: res.dryRunSteps,
+      };
+    }
+
+    // qbot or ACP target
+    const activePageId = params.pageId ?? this.store.getActivePageId();
+    const selectionContext = this.store.getSelectionContext(params.selectedIds, {
+      pageId: activePageId,
+    });
+    const contextText =
+      params.contextMode === 'selection' && selectionContext.primaryNodes.length > 0
+        ? selectionContext.summary
+        : this.store.getSummaryForLlm({
+            pageId: activePageId,
+            allPages: params.contextMode === 'full',
+          });
+    const fullPrompt = `## Live Diagram Context\n${contextText}\n\n## User Request (${params.mode})\n${params.prompt}`;
+
+    let text: string;
+    let conversationId: string | undefined;
+
+    if (params.target.provider === 'qbot') {
+      const turn = await this.qbotAdapter.runTurn({
+        botId: params.target.botId,
+        conversationId: params.target.conversationId,
+        title: this.store.getSnapshot().docTitle ?? 'qbotdraw Whiteboard',
+        content: fullPrompt,
+        attachments: [
+          {
+            name: 'selection.json',
+            media_type: 'application/json',
+            text: JSON.stringify(selectionContext),
+          },
+        ],
+        onDelta,
+        onApproval: (evt) => {
+          this.broadcastNotification(RPC_METHODS.QBOT_APPROVAL_REQUESTED, evt);
+        },
+      });
+      text = turn.text;
+      conversationId = turn.conversationId;
+    } else if (params.target.provider === 'acp') {
+      const res = await this.acpAdapter.runPrompt({ prompt: fullPrompt, onDelta });
+      text = res.text;
+    } else {
+      throw new Error(`Unsupported target provider "${params.target.provider}"`);
+    }
+
+    let patch: GraphPatch | undefined;
+    let dryRunSteps: ReturnType<typeof parseDryRunSteps>['steps'] | undefined;
+
+    if (params.mode === 'propose') {
+      const parsed = parsePatchOrFallback(
+        text,
+        agentLabel,
+        activePageId,
+        selectionContext.selectedNodeIds[0],
+      );
+      patch = parsed.patch;
+      this.store.applyPatch(patch, { enforceDraft: true, highlightCreated: true });
+    } else if (params.mode === 'review') {
+      const parsed = parseReviewOrFallback(
+        text,
+        agentLabel,
+        activePageId,
+        selectionContext.selectedNodeIds[0],
+      );
+      patch = parsed.patch;
+      this.store.applyPatch(patch, { highlightCreated: false });
+    } else if (params.mode === 'dry_run') {
+      const parsed = parseDryRunSteps(text, activePageId);
+      dryRunSteps = parsed.steps;
+    }
+
+    this.broadcastNotification(RPC_METHODS.CHAT_COMPLETE, {
+      requestId: params.requestId,
+      text,
+      agent: agentLabel,
+      patch,
+      dryRunSteps,
+      conversationId,
+      selectionContext,
+    } satisfies ChatCompleteEvent);
+
+    return { text, agent: agentLabel, patch, dryRunSteps, conversationId };
+  }
+}
+
+export function createBridgeServer(options: BridgeServerOptions = {}): BridgeServer {
+  return new BridgeServer(options);
+}

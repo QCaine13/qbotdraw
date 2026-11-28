@@ -1,0 +1,185 @@
+# qbotdraw Architecture
+
+> **Related Docs:** [`docs/requirements.md`](requirements.md) · [`docs/research-drawio-ai.md`](research-drawio-ai.md) · [`AGENTS.md`](../AGENTS.md)
+
+---
+
+## 1. System Topology
+
+`qbotdraw` separates **visual editing** (thin Draw.io frontend) from **AI orchestration, credentials, and MCP/ACP/`qbot` connectivity** (local Bridge daemon), connected by an isomorphic shared protocol package (`@qbotdraw/protocol`).
+
+```mermaid
+flowchart LR
+  subgraph Frontend["packages/plugin (Browser)"]
+    EW["Local Embed Workbench\n(embed.diagrams.net / proto=json)"]
+    PL["Self-Hosted Draw.loadPlugin\n(selectionModel, overlays, embedLoaded)"]
+    UI["Sidebar UI\n(Chat, Multi-Review, Proposals, Dry-Run)"]
+    EW <--> UI
+    PL <-- "non-string JS postMessage" --> UI
+  end
+
+  subgraph Bridge["packages/bridge (127.0.0.1 Node Daemon)"]
+    WS["WebSocket JSON-RPC 2.0 Hub\nws://127.0.0.1:17734/ws"]
+    STATE["Canvas State & Revision Store\n(XML + CanvasSnapshot + History)"]
+    MCP["MCP Server\nStreamable HTTP /mcp + stdio"]
+    LLM["Multi-LLM Router\n(OpenAI, Anthropic, GLM, DeepSeek, Kimi)"]
+    QBOT["qbotd HTTP Adapter\n(/v1/conversations, /live, /approvals)"]
+    ACP["ACP Client Adapter\n(stdio JSON-RPC)"]
+
+    WS <--> STATE
+    MCP <--> STATE
+    LLM <--> STATE
+    QBOT <--> STATE
+    ACP <--> STATE
+  end
+
+  subgraph Clients["External AI Hosts & Models"]
+    AGY["Antigravity / Claude Code"]
+    QNODE["qbot-node ([[mcp]]) & qbotd"]
+    APIS["LLM Provider APIs"]
+    ACPA["Local ACP Agents"]
+  end
+
+  UI <-- "WS JSON-RPC 2.0" --> WS
+  AGY <-- "MCP" --> MCP
+  QNODE <-- "Streamable HTTP MCP" --> MCP
+  QBOT <-- "HTTP/HTTPS Bearer" --> QNODE
+  LLM <-- "HTTPS" --> APIS
+  ACP <-- "stdio" --> ACPA
+```
+
+---
+
+## 2. Package Architecture & Interfaces
+
+### 2.1 `@qbotdraw/protocol` (`packages/protocol`)
+
+Zero-Node-dependency, browser-and-Node isomorphic package exporting Zod schemas, TypeScript types, and pure functions:
+
+| Module | Exports | Responsibility |
+| --- | --- | --- |
+| `xml.ts` | `parseXml`, `serializeXml`, `cloneXmlElement`, `XmlParseError` | Zero-dep XML AST preserving element order, comments, CDATA, `<mxGeometry>` waypoints, and arbitrary attributes. |
+| `style.ts` | `parseStyle`, `serializeStyle`, `mergeStyle`, `getNodePreset`, `applyDraftStyle`, `promoteDraftStyleToConfirmed`, `getAgentReviewTheme`, `buildReviewNoteStyle`, `buildReviewConnectorStyle` | Draw.io style engine with post-`v32.5.5` edge label keys (`labelPerimeter=1`, `labelBackgroundColor=default;defaultLabelBackgroundColor=page`, `labelPlacement=auto`), dashed draft theme, and deterministic per-agent review colors. |
+| `ir.ts` | `CanvasSnapshotSchema`, `GraphPageSchema`, `GraphLayerSchema`, `GraphNodeSchema`, `GraphEdgeSchema`, `NodeMetadataSchema`, `SelectionContextSchema` | Semantic Graph IR modeling `<object>` metadata (`code_ref`, `status`, `spec`, `owner`, `agent`, `proposal_id`, `tags`, `extra`), layers, and selection subgraphs. |
+| `patch.ts` | `GraphPatchSchema`, `GraphPatchOpSchema` (10 ops), `PatchApplyResult` | Deterministic `GraphPatch` DSL: `add_node`, `update_node`, `delete_node`, `add_edge`, `update_edge`, `delete_edge`, `add_review_note`, `accept_proposal`, `reject_proposal`, `add_page`. |
+| `codec.ts` | `parseMxGraphXml`, `serializeCanvasSnapshot`, `createEmptyMxFileXml`, `applyGraphPatchToXml`, `applyGraphPatch`, `CompressedDiagramError` | Bidirectional `<mxfile>`/`<mxGraphModel>` codec + non-destructive XML AST patch applier (preserves untouched coordinates, `<Array as="points">`, `<object>` attributes, review layer isolation, and draft/confirmed styling). |
+| `selection.ts` | `extractSelectionContext`, `formatSnapshotForLlm` | Computes primary selected cells + 1-hop neighbors + connecting edges + compact Markdown prompt summary. |
+| `rpc.ts` | `RPC_METHODS`, `WsMessageSchema`, `HelloParamsSchema`, `WelcomeResultSchema`, `CanvasSyncParamsSchema`, `ChatSendParamsSchema`, `ReviewRunMultiParamsSchema`, `DryRunStepSchema`, `CanvasApplyPatchParamsSchema`, `CanvasHighlightParamsSchema`, `QbotApprovalRequestEventSchema`, envelope builders | Typed WebSocket JSON-RPC 2.0 contract between `packages/plugin` and `packages/bridge`. |
+| `mcp.ts` | `QBOTDRAW_MCP_TOOLS`, input schemas (`McpGetCanvasSnapshotInputSchema`, `McpProposePatchInputSchema`, etc.), `EmbedPluginMessageSchema` | Canonical MCP tool registry with `readOnlyHint` annotations aligned to `qbot`'s `ReplayPolicy`, plus Draw.io `#5837` non-string JS object `postMessage` contract. |
+
+---
+
+### 2.2 `packages/bridge` (Local Bridge Daemon)
+
+Runs locally on `127.0.0.1:17734` (configurable via `QBOTDRAW_HOST` / `QBOTDRAW_PORT`). Key internal components for `bridge-eng`:
+
+1. **HTTP & WebSocket Server (`server.ts`)**
+   - `GET /healthz`: Public health check (`{ ok: true, version, connectedClients, revision }`).
+   - `GET /` & static routes: Serves built Local Embed Workbench (`packages/plugin/dist`) and optional self-hosted Draw.io web bundle (`QBOTDRAW_DRAWIO_WEB_DIR`) with CSP allowing `ws://127.0.0.1:*`.
+   - `WS /ws`: JSON-RPC 2.0 hub implementing `RPC_METHODS`. Validates `Origin` (loopback only) and optional `QBOTDRAW_BRIDGE_TOKEN` on handshake (`session.hello`).
+   - `POST /mcp` (and `GET/DELETE /mcp` per Streamable HTTP MCP spec): Exposes `QBOTDRAW_MCP_TOOLS` with optional `Authorization: Bearer <QBOTDRAW_MCP_TOKEN>`.
+   - `dist/mcp-stdio.js` (optional thin stdio entry): Proxies stdio MCP requests to the running Bridge daemon (or runs in-process) for hosts that prefer stdio (Claude Code, Antigravity, or `qbot-node` stdio fallback).
+
+2. **Canvas State & Revision Store (`canvas-store.ts`)**
+   - Holds the authoritative latest `xml`, parsed `CanvasSnapshot`, `activePageId`, `selectedIds`, `revision`, and an in-memory undo ring buffer of recent revisions.
+   - When an MCP tool or LLM agent invokes `applyGraphPatch`, the store:
+     1. Applies the patch non-destructively via `applyGraphPatch(currentXml, patch)` from `@qbotdraw/protocol`.
+     2. Increments `revision`, updates stored `xml` + `snapshot`.
+     3. Broadcasts `canvas.apply_patch` (carrying both `patch` and pre-computed `resultingXml`) to connected Draw.io frontend(s).
+   - If no live frontend is connected yet, initializes with `createEmptyMxFileXml()` or an optionally loaded `.drawio` file path (`--file <path>`), allowing headless MCP usage + later browser attach!
+
+3. **MCP Server (`mcp-server.ts`)**
+   - Implements all 11 tools in `QBOTDRAW_MCP_TOOLS` (`@qbotdraw/protocol`):
+     - **Read-only (`annotations: { readOnlyHint: true }` → `qbot` `replay: safe`)**:
+       - `get_canvas_snapshot`
+       - `get_selection_context`
+       - `list_pages`
+       - `get_review_notes`
+       - `export_canvas_image` (requests live export from frontend or optional `drawio` CLI; enforces `<= 2` images and `<= 1.4M` base64 chars for `qbot-node`)
+     - **Mutating (`annotations: { readOnlyHint: false }` → `qbot` `replay: never`)**:
+       - `propose_patch` (forces `patch.mode = 'draft'` unless caller explicitly approves)
+       - `apply_patch`
+       - `add_review_note`
+       - `accept_proposal`
+       - `reject_proposal`
+       - `highlight_cells`
+   - **Result shaping for `qbot-node`**: Keep the primary text content block concise (`< 400` chars) whenever returning `structuredContent` so `qbot-node` preserves nested JSON fields rather than flattening them.
+
+4. **Multi-LLM Router (`llm-router.ts`)**
+   - Unified streaming/structured interface over:
+     - **Anthropic Messages API**: `claude` (`ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`)
+     - **OpenAI-Compatible Chat Completions API**: `openai` (`OPENAI_API_KEY`), `glm` (`GLM_API_KEY`), `deepseek` (`DEEPSEEK_API_KEY`), `kimi` (`KIMI_API_KEY`)
+   - Prompt builder injects `SelectionContext.summary` (or `formatSnapshotForLlm`) + the `GraphPatch` JSON schema instructions.
+   - Structured output parser extracts and validates `GraphPatch` JSON (or `DryRunStep[]`) via Zod before applying anything to the canvas; malformed model outputs never touch XML.
+   - Supports parallel fan-out for `review.run_multi`, streaming `review.progress` notifications per agent and applying each agent's notes onto its own `layer-review-<agent>`.
+
+5. **`qbotd` HTTP Adapter (`qbot-adapter.ts`)**
+   - Strictly validates `QBOT_BASE_URL` (`https://` for remote hosts; `http://` allowed ONLY for `127.0.0.1`, `localhost`, `[::1]`; rejects embedded credentials/query/fragment).
+   - Attaches `Authorization: Bearer ${QBOT_TOKEN}`, `Accept-Encoding: br, gzip`, optional `CF-Access-Client-Id`/`CF-Access-Client-Secret`, `X-Qbot-Device: ${QBOT_DEVICE_ID}` (routes local `mcp.qbotdraw.*` tools back to this machine), and optional `X-Qbot-Agent-Bots: 1`.
+   - Implements discovery (`GET /v1/system`, `GET /v1/bots`), conversation lifecycle (`POST /v1/conversations`, `POST /v1/conversations/{id}/messages` with `request_id` UUID + strict field allowlist so `qbotd` never returns `422`), live streaming (`GET /v1/generations/{id}/live` with **Unicode scalar offsets** via `[...str].length`, `wait_secs=25`, 45s HTTP timeout), event sync (`GET /v1/conversations/{id}/events?after_seq=`), and approval proxying (`GET /v1/approvals`, `POST /v1/tool-calls/{id}/approve|deny` bridged to `qbot.approval_requested` / `qbot.approval_decide`).
+   - Enforces concurrency guard: at most 1 active `/live` or `/events` poll + 1 `/updates` poll per Bridge instance (staying inside `qbotd`'s 16-concurrent-request budget).
+
+6. **ACP Client Adapter (`acp-adapter.ts`)**
+   - Spawns configured local ACP agent subprocesses over stdio JSON-RPC (`initialize`, `session/new`, `session/prompt`, streaming `session/update` notifications) using a clean minimal environment (never leaking unrelated LLM/qbot keys into ACP child processes).
+
+---
+
+### 2.3 `packages/plugin` (Thin Draw.io Frontend)
+
+Two complementary build outputs sharing the same WebSocket RPC client (`ws-client.ts`) and `@qbotdraw/protocol` codec:
+
+1. **Local Embed Workbench (`src/workbench/`)** — *Default zero-CSP mode*
+   - Split-pane web app:
+     - **Left/Main Pane**: Draw.io `<iframe>` pointing to `https://embed.diagrams.net/?embed=1&proto=json&spin=1&libraries=1&configure=1` (or user-configured self-hosted Draw.io URL).
+     - Uses Draw.io's standard JSON `postMessage` protocol (`init` → `configure` + `load` with `compressed: false`; receives `autosave`/`save`/`export`; pushes updates via `load`/`merge`).
+     - **Right Pane (qbotdraw AI Drawer)**:
+       - **Context Bar**: Shows active page, Selection Focus Picker (auto-synced in self-hosted plugin mode; interactive multi-select chip list in cross-origin Embed mode), and token-saving mode selector (`selection` / `page` / `full`).
+       - **Chat & Propose Tab**: Target selector (LLM vendor/model, `qbot` bot, ACP agent), mode (`ask` / `propose` / `review` / `dry_run`), streaming responses, and inline `qbot` approval cards when a `qbot` bot requests write access.
+       - **Proposals Bar**: Lists pending `proposal_id` batches (dashed cells on canvas) with one-click **Accept** / **Reject**.
+       - **Review Layers Panel**: Lists detected `Review: <agent>` layers with agent color badges and visibility eye-toggles.
+       - **Compare Pages & Dry-Run Controls**: Clone/compare two pages; play/pause/step through `DryRunStep[]` with canvas focus and step explanations.
+
+2. **Self-Hosted Draw.io `Draw.loadPlugin` Bundle (`src/drawio-plugin/`)** — *Full native integration mode*
+   - Single browser JS bundle loaded by self-hosted Draw.io (`v32.7.4+`) via `?p=qbotdraw` or `Draw.loadPlugin(function(ui) { ... })`.
+   - Subscribes to `ui.editor.graph.getSelectionModel().addListener(mxEvent.CHANGE, ...)` and emits `qbotdraw:selection_changed` via non-string JS object `window.parent.postMessage(...)` (or directly over `ws://127.0.0.1` when standalone), following the official `jgraph/drawio#5837` pattern that never collides with `proto=json` string frames.
+   - Listens for `embedLoaded` on `EditorUi` to re-bind selection and transient overlays after `load`/`merge`/`patch`.
+   - Implements view-only Dry-Run highlighting via `graph.addCellOverlay(...)` and `graph.getCellStyle(cell, resolve)` (strictly guarding `resolve !== false` so XML export/save stays clean).
+
+---
+
+## 3. Data Flows
+
+### 3.1 Selection-as-Context → Draft Proposal → Accept
+1. User selects nodes `n-gw`, `n-auth` (via self-hosted plugin listener or Workbench Focus Picker).
+2. Plugin sends `canvas.sync` / `canvas.selection_changed` to Bridge.
+3. User sends `chat.send` (`mode: 'propose'`, `contextMode: 'selection'`).
+4. Bridge calls `extractSelectionContext(snapshot)` from `@qbotdraw/protocol` (producing selected nodes + 1-hop neighbors + `code_ref`/`spec` metadata) and invokes the selected LLM / `qbot` / ACP target.
+5. Agent emits a `GraphPatch` (`mode: 'draft'`, e.g. `add_node` + `add_edge`). Bridge validates with `GraphPatchSchema`, applies via `applyGraphPatch` (producing dashed violet draft XML while leaving existing coordinates/waypoints untouched), and sends `canvas.apply_patch` to Plugin.
+6. Plugin reloads/merges the updated XML into Draw.io; user visually inspects the dashed proposal and clicks **Accept** (`proposal.accept`), triggering `accept_proposal` to promote the draft cells to solid `status="confirmed"` elements.
+
+### 3.2 Multi-Agent Parallel Review
+1. User clicks **Multi-Agent Review** with `[Claude, DeepSeek, qbot]`.
+2. Plugin sends `review.run_multi`.
+3. Bridge runs all targets in parallel with the same `SelectionContext`, emitting `review.progress` (`running` → `done`) as each finishes.
+4. Each reviewer's notes are applied sequentially onto the canvas store via `add_review_note` (isolated layers `layer-review-claude`, `layer-review-deepseek`, `layer-review-qbot`) and pushed to Plugin. Base layer `1` is never mutated.
+
+### 3.3 External Coding Agent via MCP (Antigravity / Claude Code / `qbot`)
+1. User configures `http://127.0.0.1:17734/mcp` in Antigravity, Claude Code, or `qbot-node` (`[[mcp]]` in `node.toml`, enabling `mcp.qbotdraw.*` on desired bots).
+2. Agent calls `get_selection_context` (`readOnlyHint: true` → `qbot` `replay: safe`, no approval friction).
+3. Agent calls `propose_patch` (`readOnlyHint: false` → `qbot` `replay: never`, prompts approval if required).
+4. Bridge applies the validated `GraphPatch` and pushes `canvas.apply_patch` live to the user's open Draw.io workbench.
+
+---
+
+## 4. Security Architecture
+
+- **Credential Isolation**: API keys and `qbot` tokens exist only in Bridge process memory (loaded from env vars). They never cross the WebSocket boundary to the browser, never enter Draw.io XML or `<object>` attributes, never enter logs, and never leak into ACP subprocess environments.
+- **Transport Boundaries**:
+  - Bridge HTTP/WS binds strictly to `127.0.0.1`.
+  - WebSocket checks `Origin` against loopback origins and optionally enforces `QBOTDRAW_BRIDGE_TOKEN`.
+  - MCP Streamable HTTP checks `Origin` (DNS-rebinding mitigation) and optional `QBOTDRAW_MCP_TOKEN`.
+  - Outbound `qbotd` calls require `https://` for any non-loopback host.
+- **Safe Mutation Boundaries**:
+  - Raw LLM XML is rejected by design; only Zod-validated `GraphPatch` ops reach the XML codec.
+  - `reject_proposal` refuses to delete confirmed cells.
+  - MCP tools explicitly declare `readOnlyHint` so `qbot`'s authorization & `ReplayPolicy` engine enforces write approvals accurately.

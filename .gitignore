@@ -1,0 +1,21 @@
+node_modules/
+dist/
+coverage/
+.turbo/
+.vite/
+*.tsbuildinfo
+*.log
+.DS_Store
+
+# Local environment & secrets — NEVER commit
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+
+# Local runtime state
+.qbotdraw/
+demo.drawio
+tmp/
