@@ -1,0 +1,280 @@
+<div align="center">
+
+<img src="docs/assets/banner.svg" alt="qbotdraw banner" width="100%" />
+
+<br/>
+
+# qbotdraw
+
+**把 [Draw.io](https://www.drawio.com/) 变成人类与多 Agent 共享的「双向语义架构白板」。**
+
+直接在画布上与 **Antigravity (AGY)**、**Claude**（Claude Code & API）、**ChatGPT**、**GLM**、**DeepSeek**、**Kimi**、**ACP Agent** 以及你自己的 **qbot** 一起沟通需求、拆分流程、并行评审与推演验证。
+
+**[English](README.md)** | **简体中文**
+
+<p>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-7c3aed?style=flat-square" alt="License: MIT" /></a>
+  <img src="https://img.shields.io/badge/TypeScript-5.8-3178c6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript 5.8" />
+  <img src="https://img.shields.io/badge/Node.js-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js >= 20" />
+  <img src="https://img.shields.io/badge/MCP-2025--03--26-0f172a?style=flat-square" alt="MCP 2025-03-26" />
+  <img src="https://img.shields.io/badge/Draw.io-v32.7%2B-f08705?style=flat-square" alt="Draw.io v32.7+" />
+  <img src="https://img.shields.io/badge/Tests-37%20passing-16a34a?style=flat-square" alt="37 tests passing" />
+</p>
+
+</div>
+
+---
+
+## 为什么做 qbotdraw？
+
+现有的 AI 画图工具大多是**单向生成**——输入一段话，大模型重新吐出一整份 Mermaid 或 XML，把你手调好的排版全部覆盖掉。
+
+真正的系统设计讨论是**双向且空间化的**：你在图上点一个节点（比如 **Computer Use 接入**），直接和 Agent 说*“把它拆成 CLI 和 MCP 两条路径”*，让多个模型在不破坏原图的前提下把评审意见写进各自颜色的批注层，虚线预览提案、框选查看改动范围，一键采纳或驳回。
+
+| 能力维度 | 常见单向 AI 画图工具 | **qbotdraw** |
+| :--- | :--- | :--- |
+| **画布同步** | 提示词 → 整图覆盖或静态图片 | **WebSocket 实时双向同步 + 本地 `.drawio` 文件监听落盘** |
+| **上下文聚焦** | 每次发送整页 XML，Token 浪费且抓不住重点 | **选区上下文**：自动提取选中节点 + 一跳邻居 + `<object>` 元数据 |
+| **改图安全性** | 让 LLM 直接生成原生 XML，坐标和连线易写坏 | **确定性 `GraphPatch` DSL** 增量修改，保留已有坐标、拐点与未改动图层 |
+| **变更评审** | 直接改写原图 | **虚线草稿提案**：显示改图目的、支持 **「在图上查看」** 聚焦框选、一键采纳 / 驳回 |
+| **多 Agent 协作** | 每次只能问一个模型 | **并行评审**自动写入隔离颜色图层（`Review: Claude`、`Review: Codex` 等），互不干扰 |
+| **生态打通** | 绑定单一聊天窗口或只读输出 | 一套本地 Bridge 同时支持 **MCP（HTTP + stdio）+ 多模型路由 + ACP + `qbotd`** |
+
+---
+
+## 核心特性
+
+- **选区即上下文，且让用户明确知道 Agent 看到了什么**
+  - 自动提取主选区、一跳相邻节点、关联连线，以及 Draw.io `<object>` 中的 `code_ref`、`status`、`spec`、`owner` 属性。
+  - 侧栏顶部实时展示 **`已同步给 Agent：<节点列表>`**，并在嵌入模式下明确提示选区同步方式，彻底消除“图上亮着蓝框但 Agent 没读到”的误会。
+- **不毁排版的 `GraphPatch` DSL 与草稿提案工作流**
+  - Agent 只输出结构化 `GraphPatch` 操作（`add_node`、`update_node`、`delete_node`、`add_edge`、`update_edge`、`delete_edge`、`add_review_note`、`accept_proposal`、`reject_proposal`、`add_page`），由本地协议层确定性应用到 XML AST。
+  - 提案以紫色虚线渲染（`status="draft"`，持久化 `proposal_summary`），在侧栏卡片展示：
+    - **改图目的标题** + 涉及的节点/连线清单
+    - **「在图上查看」**：一键同步选中提案节点/连线并在嵌入画布上投射临时琥珀色聚焦框（绝不污染持久化 XML）
+    - **采纳 / 驳回** + **50 步撤销 / 重做**
+- **多 Agent 隔离批注图层（Parallel Review）**
+  - 并行发给 **Claude**、**ChatGPT**、**DeepSeek**、**Kimi**、**GLM**、**qbot** 或 **ACP**，各自写入独立的 `layer-review-<agent>` 彩色批注层，支持一键显示/隐藏或清空。
+- **多页方案对比 & 流程推演（Roundtable & Dry-Run）**
+  - 克隆页面对比 `方案 A` 与 `方案 B`；或在画布上按步骤高亮推演故障路径与正常流程。
+- **多标签页安全同步**
+  - 新开工作台标签页时先从 Bridge 水合当前权威画布（`welcome.activeCanvas`），服务端同时拦截旧基线的空白覆盖请求，确保多人多标签协同不丢图。
+
+---
+
+## 系统架构
+
+```mermaid
+flowchart LR
+  subgraph Frontend["packages/plugin（浏览器 / Draw.io 前端）"]
+    EW["本地 Embed 工作台\n(embed.diagrams.net / proto=json / lang=zh)"]
+    PL["自托管 Draw.loadPlugin\n(selectionModel、视图高亮、embedLoaded)"]
+    UI["AI 协同侧边栏\n(选区同步、草稿提案、评审图层、流程推演)"]
+    EW <--> UI
+    PL <-- "非字符串 postMessage" --> UI
+  end
+
+  subgraph Bridge["packages/bridge（127.0.0.1:17734 本地服务）"]
+    WS["WebSocket JSON-RPC 2.0 Hub\nws://127.0.0.1:17734/ws"]
+    STATE["CanvasStore\nXML + 快照 + 撤销栈 + .drawio 监听"]
+    MCP["MCP Server\nStreamable HTTP /mcp + stdio"]
+    LLM["多模型路由\nChatGPT · Claude · GLM · DeepSeek · Kimi"]
+    QBOT["qbotd HTTP 适配器\n/v1/conversations · /live · /approvals"]
+    ACP["ACP 客户端适配器\nstdio JSON-RPC"]
+    WS <--> STATE
+    MCP <--> STATE
+    LLM <--> STATE
+    QBOT <--> STATE
+    ACP <--> STATE
+  end
+
+  subgraph Agents["外部 Agent 与模型服务"]
+    AGY["Antigravity / Claude Code / Codex"]
+    QNODE["qbot-node ([[mcp]]) & qbotd"]
+    APIS["各家 LLM Provider API"]
+    ACPA["本地 ACP 子进程"]
+  end
+
+  UI <-- "JSON-RPC 2.0" --> WS
+  AGY <-- "MCP" --> MCP
+  QNODE <-- "Streamable HTTP MCP" --> MCP
+  QBOT <-- "HTTPS / 回环 Bearer" --> QNODE
+  LLM <-- "HTTPS" --> APIS
+  ACP <-- "stdio" --> ACPA
+```
+
+### Draw.io 宿主策略说明
+
+| 模式 | 部署方式 | 实时画布与同步 | 适用场景 |
+| :--- | :--- | :--- | :--- |
+| **本地 Embed 工作台**（默认） | 由 `qbotdraw-bridge` 直接托管在 `http://127.0.0.1:17734/` | 零 CSP 限制 iframe（`embed.diagrams.net/?embed=1&proto=json&lang=zh`）+ 离线 SVG 兜底画布 + 侧栏节点勾选器 | 开箱即用的日常架构设计白板与 MCP 协作 |
+| **自托管 Draw.io + `Draw.loadPlugin`** | 通过 `QBOTDRAW_DRAWIO_WEB_DIR` 挂载本地 Draw.io Web 静态包并加载 `/plugin/qbotdraw-plugin.js` | 原生 `selectionModel` 监听自动同步选区、`embedLoaded` 钩子、视图级临时高亮 | 需要“点画布直接同步选区”或内网离线环境 |
+| **官方 `drawio-desktop` 说明** | 可选 `QBOTDRAW_DRAWIO_CLI` | 上游 `jgraph/drawio-desktop` 已于 `92d25a1` 移除外部插件支持，且响应头 CSP 拦截 `ws://127.0.0.1` | 仅作可选离线无头导出（`--layout libavoid`、`--normalize`、PNG/SVG/PDF） |
+
+---
+
+## 快速开始
+
+### 环境要求
+
+- **Node.js** `>= 20.0.0`
+- **pnpm** `>= 10`
+
+### 1. 克隆、安装与构建
+
+```bash
+git clone https://github.com/QCaine13/qbotdraw.git
+cd qbotdraw
+pnpm install
+pnpm -r build
+```
+
+### 2. 启动 Bridge 与中文工作台
+
+```bash
+# 启动本地 Bridge 并同步到指定 .drawio 文件
+node packages/bridge/dist/cli.js --file ./my-architecture.drawio
+```
+
+浏览器打开 **`http://127.0.0.1:17734/`** 即可开始使用。
+
+> 常用启动参数：`--host 127.0.0.1` · `--port 17734` · `--file <path.drawio>` · `--help`
+
+### 3. （可选）接入大模型 / `qbot` / ACP
+
+复制 `.env.example` 为 `.env`（切勿提交 `.env`），按需配置要用的模型或 `qbot` 凭证后启动即可：
+
+```bash
+cp .env.example .env
+set -a && source .env && set +a
+node packages/bridge/dist/cli.js --file ./my-architecture.drawio
+```
+
+---
+
+## 挂载到外部 Agent（MCP）
+
+即使不配置任何模型 API Key，也可以直接通过 **MCP** 让你的编程/个人 Agent 读写画布与提交草稿提案：
+
+<details>
+<summary><strong>Antigravity / Claude Code / Cursor / Codex — Streamable HTTP MCP</strong></summary>
+
+在 Agent 的 MCP 配置中加入（也可以直接点击工作台顶部的 **MCP 配置** 按钮一键复制）：
+
+```json
+{
+  "mcpServers": {
+    "qbotdraw": {
+      "url": "http://127.0.0.1:17734/mcp"
+    }
+  }
+}
+```
+
+</details>
+
+<details>
+<summary><strong>仅支持 stdio 的 MCP 宿主</strong></summary>
+
+```json
+{
+  "mcpServers": {
+    "qbotdraw": {
+      "command": "node",
+      "args": ["/path/to/qbotdraw/packages/bridge/dist/mcp-stdio.js"]
+    }
+  }
+}
+```
+
+支持通过 `QBOTDRAW_BRIDGE_URL`（默认 `http://127.0.0.1:17734/mcp`）转发到运行中的 Bridge，也支持 `--file <path.drawio>` 独立模式。
+
+</details>
+
+<details>
+<summary><strong>qbot（`qbot-node` node.toml）</strong></summary>
+
+```toml
+[[mcp]]
+id = "qbotdraw"
+url = "http://127.0.0.1:17734/mcp"
+# bearer_env = "QBOTDRAW_MCP_BEARER_TOKEN"
+enabled = true
+timeout_secs = 60
+```
+
+在需要操作画布的 bot 上显式开启 `mcp.qbotdraw.*`。所有只读工具均声明 `annotations.readOnlyHint = true`（对应 `qbot` 的 `replay = safe`）；写入工具均声明 `readOnlyHint = false`（对应 `replay = never`），需按 `qbot` 策略审批。
+
+</details>
+
+---
+
+## MCP 工具清单（共 11 个）
+
+| 工具名 | `readOnlyHint` | 说明 |
+| :--- | :---: | :--- |
+| `get_canvas_snapshot` | `true` | 获取当前页解析后的 IR 快照、Markdown 摘要及可选未压缩 XML |
+| `get_selection_context` | `true` | 获取当前选中节点/连线 + 一跳邻居 + `<object>` 元数据 |
+| `list_pages` | `true` | 列出所有 `<diagram>` 页面及其节点/连线/图层统计 |
+| `get_review_notes` | `true` | 读取已有评审批注（可按页面或 Agent 过滤） |
+| `export_canvas_image` | `true` | 从前端实时导出 PNG 或由后端生成确定性 SVG 预览 |
+| `propose_patch` | `false` | 强制以虚线草稿模式（`draft`）应用 `GraphPatch`（建议填写 `patch.summary` 说明改图目的） |
+| `apply_patch` | `false` | 直接应用 `GraphPatch`（确认态修改或新增对比页面等） |
+| `add_review_note` | `false` | 向独立批注图层 `layer-review-<agent>` 写入带严重级别的评审意见 |
+| `accept_proposal` | `false` | 将指定 `proposalId` 或单元 ID 的草稿提案转正为 `status="confirmed"` |
+| `reject_proposal` | `false` | 安全删除草稿提案元素，绝不影响已确认的正式元素 |
+| `highlight_cells` | `false` | 在已连接的前端画布上高亮指定节点和连线 |
+
+---
+
+## 环境变量配置
+
+| 分类 | 变量名 | 默认值 / 说明 |
+| :--- | :--- | :--- |
+| **Bridge 服务** | `QBOTDRAW_HOST`, `QBOTDRAW_PORT` | `127.0.0.1`, `17734` |
+| **Bridge 鉴权** | `QBOTDRAW_BRIDGE_TOKEN`, `QBOTDRAW_MCP_BEARER_TOKEN` | 可选 Bearer 校验（兼容 `QBOTDRAW_MCP_TOKEN`） |
+| **画布与插件** | `QBOTDRAW_FILE`, `QBOTDRAW_DRAWIO_WEB_DIR`, `QBOTDRAW_DRAWIO_CLI` | 可选 `.drawio` 同步路径、自托管 Draw.io 静态目录、桌面 CLI |
+| **ChatGPT / OpenAI** | `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL` | `https://api.openai.com/v1`, `gpt-4.1` |
+| **Claude / Anthropic** | `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL` | `https://api.anthropic.com`, `claude-sonnet-4-5` |
+| **DeepSeek** | `DEEPSEEK_API_KEY`, `DEEPSEEK_BASE_URL` | `https://api.deepseek.com/v1` |
+| **Kimi (月之暗面)** | `KIMI_API_KEY`, `KIMI_BASE_URL` | `https://api.moonshot.cn/v1` |
+| **GLM (智谱)** | `GLM_API_KEY`, `GLM_BASE_URL` | `https://open.bigmodel.cn/api/paas/v4` |
+| **qbot (`qbotd`)** | `QBOT_URL` (`QBOT_BASE_URL`), `QBOT_TOKEN`, `QBOT_DEVICE_ID` | 强制 `https://` 或回环 `http://`；可选 `CF_ACCESS_CLIENT_ID`/`SECRET`、`QBOT_AGENT_BOTS` |
+| **ACP Agent** | `QBOTDRAW_ACP_CMD` | 启动本地 stdio JSON-RPC ACP Agent 的命令 |
+
+---
+
+## 安全与隐私边界
+
+- **默认仅回环监听**：Bridge 严格绑定 `127.0.0.1`，并对 WebSocket 握手与 MCP HTTP 请求校验回环 `Origin`，防止 DNS Rebinding 攻击。
+- **凭证绝不落盘进图**：API Key 与 `qbot` Token 只存在于 Bridge 进程内存中——绝不下发给浏览器、绝不写入 `.drawio` XML、绝不透传进 ACP 子进程环境，并在异常报错时自动脱敏。
+- **拒绝非本地明文协议**：出站连接 `qbotd` 时，任何非回环地址一律禁止 `http://`。
+
+---
+
+## 仓库结构与开发命令
+
+| 包名 | 路径 | 职责 |
+| :--- | :--- | :--- |
+| **`@qbotdraw/protocol`** | [`packages/protocol`](packages/protocol) | 同构语义图 IR、Zod 校验模型、确定性 `GraphPatch` DSL、纯 TS `mxGraph` XML 编解码器、选区提取器、MCP 与 WS RPC 协议 |
+| **`@qbotdraw/bridge`** | [`packages/bridge`](packages/bridge) | 本地 HTTP/WS 服务、`CanvasStore`（含 50 步撤销栈与 `.drawio` 文件同步）、Streamable HTTP/stdio MCP Server、多模型路由、`qbotd` 与 ACP 适配器 |
+| **`@qbotdraw/plugin`** | [`packages/plugin`](packages/plugin) | 中文/英文自适应 Embed 工作台（深浅主题 + 离线 SVG 兜底）与自托管 Draw.io `Draw.loadPlugin` 插件包 |
+
+```bash
+pnpm -r build       # 按依赖拓扑构建 protocol -> bridge / plugin
+pnpm -r typecheck   # 全仓严格 TypeScript 类型检查
+pnpm -r test        # 运行全部 37 个单元与集成测试（vitest）
+```
+
+### 更多文档
+
+- [`docs/requirements.md`](docs/requirements.md) — 需求规格说明
+- [`docs/architecture.md`](docs/architecture.md) — 系统拓扑、数据流与安全架构
+- [`docs/research-drawio-ai.md`](docs/research-drawio-ai.md) — Draw.io AI 生态调研（`jgraph/drawio`、`drawio-desktop`、`drawio-mcp`）与 `qbot` 双向接入细节
+- [`AGENTS.md`](AGENTS.md) — 开发约定与安全规范
+
+---
+
+## 开源协议
+
+基于 [MIT License](LICENSE) 开源。

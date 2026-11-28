@@ -1,58 +1,281 @@
+<div align="center">
+
+<img src="docs/assets/banner.svg" alt="qbotdraw banner" width="100%" />
+
+<br/>
+
 # qbotdraw
 
-**qbotdraw** turns [Draw.io](https://www.drawio.com/) into a **bidirectional semantic whiteboard** for communicating design requirements, system architecture, and workflow ideas with **Antigravity (AGY)**, **Claude** (Claude Code & API), **ChatGPT**, **GLM**, **DeepSeek**, **Kimi**, and **qbot**.
+**Turn [Draw.io](https://www.drawio.com/) into a bidirectional semantic whiteboard for multi-agent software design.**
+
+Co-design architectures and workflows with **Antigravity (AGY)**, **Claude** (Claude Code & API), **ChatGPT**, **GLM**, **DeepSeek**, **Kimi**, **ACP Agents**, and **qbot** — directly on your live canvas.
+
+**English** | **[简体中文](README.zh-CN.md)**
+
+<p>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-7c3aed?style=flat-square" alt="License: MIT" /></a>
+  <img src="https://img.shields.io/badge/TypeScript-5.8-3178c6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript 5.8" />
+  <img src="https://img.shields.io/badge/Node.js-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js >= 20" />
+  <img src="https://img.shields.io/badge/MCP-2025--03--26-0f172a?style=flat-square" alt="MCP 2025-03-26" />
+  <img src="https://img.shields.io/badge/Draw.io-v32.7%2B-f08705?style=flat-square" alt="Draw.io v32.7+" />
+  <img src="https://img.shields.io/badge/Tests-37%20passing-16a34a?style=flat-square" alt="37 tests passing" />
+</p>
+
+</div>
+
+---
 
 ## Why qbotdraw?
 
-Existing Draw.io AI integrations are primarily one-way diagram generators ("prompt -> overwrite XML"). Real design discussions are iterative, visual, and multi-party: you sketch a partial flow, select three boxes, ask two models to critique the failure modes without messing up your layout, compare Option A vs Option B across pages, and walk through the happy path step by step.
+Most AI diagram tools work **one way**: you write a prompt, the model regenerates the whole Mermaid block or Draw.io XML, and any manual layout work you did disappears.
 
-### Core Capabilities
+Real system design is **conversational and spatial**. You want to point at a node — *"Split **Computer Use Ingress** into CLI and MCP paths"* — have multiple agents critique edge cases on separate layers without touching your wiring, preview proposed additions as dashed drafts, and hand the agreed graph back to coding agents.
 
-- **Selection-as-Context**: Select any subgraph on the canvas; qbotdraw automatically extracts the selected nodes, edges, 1-hop neighbors, and `<object>` metadata (`code_ref`, `status`, `spec`) into a compact semantic context for AI agents.
-- **Deterministic Patch DSL (Non-Destructive)**: Agents emit structured `GraphPatch` operations (`add_node`, `update_node`, `add_edge`, `add_review_note`, `accept_proposal`, `reject_proposal`, `add_page`) instead of raw mxGraph XML — preserving your coordinates, waypoints, and untouched layers.
-- **Draft / Accept Workflow**: AI-proposed additions render with dashed proposal styling (`status="draft"`) so you can inspect, accept into solid confirmed elements, or reject in one click.
-- **Multi-Agent Review Layers**: Run parallel critiques from multiple models/agents (e.g., Claude, ChatGPT, DeepSeek, qbot); each reviewer writes to its own color-coded, toggleable overlay layer.
-- **Multi-Page Variant Comparison**: Clone and compare architectural options across Draw.io `<diagram>` pages.
-- **Dry-Run Walkthrough**: Step through a workflow on the live canvas with synchronized node/edge highlighting and explanations.
-- **Semantic Metadata (`<object>`)**: Bind diagram elements to `code_ref`, `status`, `spec`, and `owner` directly inside standard Draw.io `<object>` wrappers.
+| Capability | Typical One-Way AI Diagramming | **qbotdraw** |
+| :--- | :--- | :--- |
+| **Canvas Sync** | Prompt → regenerate full diagram or static image | **Live bidirectional WebSocket + `.drawio` file sync** |
+| **Context Scoping** | Sends entire XML/file every turn | **Selection-as-Context**: selected cells + 1-hop neighbors + `<object>` metadata |
+| **Edit Safety** | LLM writes raw XML, often breaking coordinates/routing | **Deterministic `GraphPatch` DSL** preserves untouched coords, waypoints, and layers |
+| **Reviewing Changes** | Overwrites shapes immediately | **Dashed Draft Proposals** with purpose summary, **"Inspect on Canvas"** spotlight, Accept/Reject, and Undo |
+| **Multi-Agent Critique** | One model at a time | **Parallel Review** onto isolated color-coded Draw.io layers (`Review: Claude`, `Review: Codex`, …) |
+| **Agent Connectivity** | Single vendor UI or passive MCP export | **MCP (HTTP + stdio) + Multi-LLM Router + ACP + `qbotd`** in one local bridge |
+
+---
+
+## Core Features
+
+- **Selection-as-Context & Agent Sync Clarity**
+  - Extracts primary selected nodes/edges, 1-hop neighbors, connecting edges, and Draw.io `<object>` attributes (`code_ref`, `status`, `spec`, `owner`).
+  - The sidebar explicitly displays **`已同步给 Agent：<nodes>`** (synced to Agent) so there is never guesswork between Draw.io iframe selection and what MCP agents actually see.
+- **Non-Destructive `GraphPatch` DSL & Draft Proposals**
+  - Agents never author raw `mxGraph` XML. They emit typed `GraphPatch` ops (`add_node`, `update_node`, `delete_node`, `add_edge`, `update_edge`, `delete_edge`, `add_review_note`, `accept_proposal`, `reject_proposal`, `add_page`).
+  - Drafts render with dashed violet styling (`status="draft"`, `proposal_summary`) and appear in the **Draft Proposals** inbox with:
+    - **Change purpose headline** + affected nodes/edges summary
+    - **Inspect on Canvas (`在图上查看`)**: selects the proposal items and projects a non-destructive amber spotlight frame without dirtying saved XML
+    - **One-click Accept / Reject** & **50-step Undo/Redo**
+- **Parallel Multi-Agent Review Layers**
+  - Fan out a design review concurrently across **Claude**, **ChatGPT**, **DeepSeek**, **Kimi**, **GLM**, **qbot**, and **ACP**; each reviewer writes callout notes onto its own toggleable `layer-review-<agent>` overlay layer.
+- **Multi-Page Variant Comparison & Dry-Run Walkthrough**
+  - Clone pages to compare `Option A` vs `Option B` side-by-side (`Roundtable`), or walk through failure/happy-path scenarios step-by-step with canvas node/edge highlighting (`Dry-Run`).
+- **Safe Multi-Tab Hydration**
+  - Opening a second browser tab immediately hydrates the authoritative canvas and selection state from the Bridge (`welcome.activeCanvas`) and rejects stale empty overwrites.
+
+---
 
 ## Architecture
 
-```text
-+--------------------------------------+     WebSocket (127.0.0.1)     +----------------------------------------+
-|  Draw.io Frontend (packages/plugin)  | <---------------------------> |   Local Bridge Daemon (packages/bridge)|
-|  - Local Embed Workbench (zero-CSP)  |   JSON-RPC 2.0 + GraphPatch   |   - Canvas State & Revision Manager    |
-|  - Self-Hosted Draw.loadPlugin bundle|                               |   - MCP Server (AGY / Claude / qbot)   |
-+--------------------------------------+                               |   - ACP Client Adapter                 |
-                                                                       |   - qbotd HTTP Adapter                 |
-                                                                       |   - Multi-LLM Router (OpenAI/Anthropic)|
-                                                                       +----------------------------------------+
-                                                                                        |
-                                                    Shared IR, XML Codec & Patch Engine (@qbotdraw/protocol)
+```mermaid
+flowchart LR
+  subgraph Frontend["packages/plugin (Browser / Draw.io)"]
+    EW["Local Embed Workbench\n(embed.diagrams.net / proto=json)"]
+    PL["Self-Hosted Draw.loadPlugin\n(selectionModel, overlays, embedLoaded)"]
+    UI["AI Collaboration Sidebar\n(Selection, Proposals, Review Layers, Dry-Run)"]
+    EW <--> UI
+    PL <-- "non-string postMessage" --> UI
+  end
+
+  subgraph Bridge["packages/bridge (127.0.0.1:17734)"]
+    WS["WebSocket JSON-RPC 2.0 Hub\nws://127.0.0.1:17734/ws"]
+    STATE["CanvasStore\nXML + Snapshot + Undo Ring + .drawio Watch"]
+    MCP["MCP Server\nStreamable HTTP /mcp + stdio"]
+    LLM["Multi-LLM Router\nChatGPT · Claude · GLM · DeepSeek · Kimi"]
+    QBOT["qbotd HTTP Adapter\n/v1/conversations · /live · /approvals"]
+    ACP["ACP Client Adapter\nstdio JSON-RPC"]
+    WS <--> STATE
+    MCP <--> STATE
+    LLM <--> STATE
+    QBOT <--> STATE
+    ACP <--> STATE
+  end
+
+  subgraph Agents["External Agents & APIs"]
+    AGY["Antigravity / Claude Code / Codex"]
+    QNODE["qbot-node ([[mcp]]) & qbotd"]
+    APIS["LLM Provider APIs"]
+    ACPA["Local ACP Subprocess"]
+  end
+
+  UI <-- "JSON-RPC 2.0" --> WS
+  AGY <-- "MCP" --> MCP
+  QNODE <-- "Streamable HTTP MCP" --> MCP
+  QBOT <-- "HTTPS / Loopback Bearer" --> QNODE
+  LLM <-- "HTTPS" --> APIS
+  ACP <-- "stdio" --> ACPA
 ```
 
-> **Draw.io Desktop Note**: Upstream `jgraph/drawio-desktop` removed external plugin support on 2026-07-27 (`92d25a1`) and enforces CSP `connect-src 'self'`. `qbotdraw` therefore targets (1) a zero-setup **Local Embed Workbench** (`embed.diagrams.net/?embed=1&proto=json`), (2) **Self-Hosted Draw.io Web + `Draw.loadPlugin`** for native selection & transient overlays, and (3) optional stock `drawio` CLI for offline export / `--layout libavoid` / `--normalize`. See [`docs/research-drawio-ai.md`](docs/research-drawio-ai.md).
+### Draw.io Host Strategy
 
-## Monorepo Structure
+| Mode | Setup | Live Canvas & Sync | Best For |
+| :--- | :--- | :--- | :--- |
+| **Local Embed Workbench** *(default)* | Built into `qbotdraw-bridge` at `http://127.0.0.1:17734/` | Zero-CSP iframe (`embed.diagrams.net/?embed=1&proto=json&lang=zh`) + offline SVG fallback + sidebar node/edge picker | Out-of-the-box daily whiteboard & MCP co-design |
+| **Self-Hosted Draw.io + `Draw.loadPlugin`** | Point `QBOTDRAW_DRAWIO_WEB_DIR` to local Draw.io web assets & load `/plugin/qbotdraw-plugin.js` | Native `selectionModel` auto-sync, `embedLoaded` hook, and view-only cell overlays | Full click-on-canvas selection sync & air-gapped setups |
+| **Stock `drawio-desktop` Note** | Optional `QBOTDRAW_DRAWIO_CLI` | Upstream `jgraph/drawio-desktop` removed external plugins (`92d25a1`) and blocks `ws://127.0.0.1` via CSP | Optional headless CLI export (`--layout libavoid`, `--normalize`, PNG/SVG/PDF) |
 
-| Package | Description |
-| --- | --- |
-| [`packages/protocol`](packages/protocol) | Isomorphic TypeScript + Zod schemas, Semantic Graph IR, deterministic `GraphPatch` DSL, pure-TS `mxGraph` XML codec & non-destructive patch applier, Selection-as-Context extractor, MCP tool specs, and WebSocket RPC protocol. |
-| [`packages/bridge`](packages/bridge) | Local Bridge daemon (`127.0.0.1`): WebSocket hub, Streamable HTTP + stdio MCP Server, ACP Client adapter, `qbotd` HTTP adapter, and Multi-LLM Router (ChatGPT, Claude, GLM, DeepSeek, Kimi). |
-| [`packages/plugin`](packages/plugin) | Local Draw.io Embed Workbench (zero-CSP web app) and Self-Hosted Draw.io `Draw.loadPlugin` bundle with AI chat drawer, multi-agent review layer toggles, proposal Accept/Reject bar, and Dry-Run highlighter. |
-
-## Documentation
-
-- [Requirements (`docs/requirements.md`)](docs/requirements.md)
-- [Architecture (`docs/architecture.md`)](docs/architecture.md)
-- [Draw.io AI & qbot Integration Research (`docs/research-drawio-ai.md`)](docs/research-drawio-ai.md)
-- [Development Conventions (`AGENTS.md`)](AGENTS.md)
+---
 
 ## Quick Start
 
+### Prerequisites
+
+- **Node.js** `>= 20.0.0` (tested on Node 20–26)
+- **pnpm** `>= 10` (`corepack enable` or `npm i -g pnpm`)
+
+### 1. Clone, Install, and Build
+
 ```bash
+git clone https://github.com/QCaine13/qbotdraw.git
+cd qbotdraw
 pnpm install
-pnpm -r typecheck
-pnpm -r test
 pnpm -r build
 ```
+
+### 2. Launch the Bridge + Workbench
+
+```bash
+# Start local bridge & workbench synced to a local .drawio file
+node packages/bridge/dist/cli.js --file ./my-architecture.drawio
+```
+
+Then open **`http://127.0.0.1:17734/`** in your browser.
+
+> Optional CLI flags: `--host 127.0.0.1` · `--port 17734` · `--file <path.drawio>` · `--help`
+
+### 3. (Optional) Enable Live LLM / `qbot` / ACP Providers
+
+Copy `.env.example` to `.env` (never commit `.env`), export only the providers you use, and start the bridge:
+
+```bash
+cp .env.example .env
+# Export the keys you want (example: DeepSeek & Anthropic)
+set -a && source .env && set +a
+node packages/bridge/dist/cli.js --file ./my-architecture.drawio
+```
+
+---
+
+## Connect Your AI Agents (MCP)
+
+Even without configuring any LLM API keys in `.env`, your coding agents can immediately read selections and propose draft patches via **MCP**:
+
+<details>
+<summary><strong>Antigravity / Claude Code / Cursor / Codex — Streamable HTTP MCP</strong></summary>
+
+Add to your MCP client config (or click **MCP 配置** in the Workbench header to copy):
+
+```json
+{
+  "mcpServers": {
+    "qbotdraw": {
+      "url": "http://127.0.0.1:17734/mcp"
+    }
+  }
+}
+```
+
+</details>
+
+<details>
+<summary><strong>CLI Hosts Preferring stdio MCP</strong></summary>
+
+```json
+{
+  "mcpServers": {
+    "qbotdraw": {
+      "command": "node",
+      "args": ["/path/to/qbotdraw/packages/bridge/dist/mcp-stdio.js"]
+    }
+  }
+}
+```
+
+Supports proxying to a running Bridge (`QBOTDRAW_BRIDGE_URL`, default `http://127.0.0.1:17734/mcp`) or standalone `--file <path.drawio>` mode.
+
+</details>
+
+<details>
+<summary><strong>qbot (`qbot-node` node.toml)</strong></summary>
+
+```toml
+[[mcp]]
+id = "qbotdraw"
+url = "http://127.0.0.1:17734/mcp"
+# bearer_env = "QBOTDRAW_MCP_BEARER_TOKEN"
+enabled = true
+timeout_secs = 60
+```
+
+Enable `mcp.qbotdraw.*` on the desired bots in `qbot`. Read-only tools carry `annotations.readOnlyHint = true` so `qbot` maps them to `replay = safe`; mutating tools carry `readOnlyHint = false` (`replay = never`) and require explicit approval.
+
+</details>
+
+---
+
+## MCP Tools Reference
+
+| Tool | `readOnlyHint` | Purpose |
+| :--- | :---: | :--- |
+| `get_canvas_snapshot` | `true` | Return parsed IR snapshot, Markdown summary, and optional uncompressed XML |
+| `get_selection_context` | `true` | Return currently selected nodes/edges + 1-hop neighbors + `<object>` metadata |
+| `list_pages` | `true` | List all `<diagram>` pages with node/edge/layer counts |
+| `get_review_notes` | `true` | Read existing review notes, optionally filtered by page or agent |
+| `export_canvas_image` | `true` | Request PNG from live frontend or render deterministic SVG fallback |
+| `propose_patch` | `false` | Apply a non-destructive `GraphPatch` forced into `draft` mode (with `patch.summary` purpose) |
+| `apply_patch` | `false` | Apply a `GraphPatch` directly (e.g., confirmed structural edits or `add_page`) |
+| `add_review_note` | `false` | Attach a severity-tagged review note & connector on `layer-review-<agent>` |
+| `accept_proposal` | `false` | Promote draft nodes/edges (by `proposalId` or `ids`) to `status="confirmed"` |
+| `reject_proposal` | `false` | Remove draft proposal cells safely without touching confirmed elements |
+| `highlight_cells` | `false` | Highlight specified nodes/edges on live connected canvas frontends |
+
+---
+
+## Configuration (Environment Variables)
+
+| Category | Variable | Default / Notes |
+| :--- | :--- | :--- |
+| **Bridge Server** | `QBOTDRAW_HOST`, `QBOTDRAW_PORT` | `127.0.0.1`, `17734` |
+| **Bridge Auth** | `QBOTDRAW_BRIDGE_TOKEN`, `QBOTDRAW_MCP_BEARER_TOKEN` | Optional bearer tokens (`QBOTDRAW_MCP_TOKEN` alias supported) |
+| **Canvas Host** | `QBOTDRAW_FILE`, `QBOTDRAW_DRAWIO_WEB_DIR`, `QBOTDRAW_DRAWIO_CLI` | Optional `.drawio` sync path, self-hosted Draw.io dir, desktop CLI |
+| **ChatGPT / OpenAI** | `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL` | `https://api.openai.com/v1`, `gpt-4.1` |
+| **Claude / Anthropic** | `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL` | `https://api.anthropic.com`, `claude-sonnet-4-5` |
+| **DeepSeek** | `DEEPSEEK_API_KEY`, `DEEPSEEK_BASE_URL` | `https://api.deepseek.com/v1` |
+| **Kimi (Moonshot)** | `KIMI_API_KEY`, `KIMI_BASE_URL` | `https://api.moonshot.cn/v1` |
+| **GLM (Zhipu AI)** | `GLM_API_KEY`, `GLM_BASE_URL` | `https://open.bigmodel.cn/api/paas/v4` |
+| **qbot (`qbotd`)** | `QBOT_URL` (`QBOT_BASE_URL`), `QBOT_TOKEN`, `QBOT_DEVICE_ID` | Enforces `https://` or loopback `http://`; optional `CF_ACCESS_CLIENT_ID`/`SECRET`, `QBOT_AGENT_BOTS` |
+| **ACP Agent** | `QBOTDRAW_ACP_CMD` | Command string to spawn a local stdio JSON-RPC ACP agent |
+
+---
+
+## Security & Privacy Model
+
+- **Loopback-Only by Default**: Bridge binds strictly to `127.0.0.1` and enforces loopback `Origin` checks on WebSocket upgrades and Streamable HTTP MCP requests to mitigate DNS-rebinding attacks.
+- **Secret Isolation**: API keys, bearer tokens, and Cloudflare Access credentials live strictly in Bridge memory — never sent to the browser, never stored in `.drawio` XML, never forwarded to ACP child processes, and automatically redacted from error responses.
+- **No Unintended `http://` Egress**: Outbound `qbotd` connections reject plain `http://` for any non-loopback host.
+
+---
+
+## Monorepo & Development
+
+| Package | Path | Responsibility |
+| :--- | :--- | :--- |
+| **`@qbotdraw/protocol`** | [`packages/protocol`](packages/protocol) | Isomorphic Semantic Graph IR, Zod schemas, deterministic `GraphPatch` DSL, pure-TS `mxGraph` XML codec, Selection-as-Context extractor, MCP specs & WS RPC |
+| **`@qbotdraw/bridge`** | [`packages/bridge`](packages/bridge) | Local HTTP/WS hub, `CanvasStore` + 50-step Undo/Redo + `.drawio` file sync, Streamable HTTP & stdio MCP Server, Multi-LLM Router, `qbotd` & ACP adapters |
+| **`@qbotdraw/plugin`** | [`packages/plugin`](packages/plugin) | Local Embed Workbench UI (`zh-CN` / dark & light themes / offline SVG fallback) + Self-Hosted Draw.io `Draw.loadPlugin` bundle |
+
+```bash
+pnpm -r build       # Build protocol -> bridge & plugin
+pnpm -r typecheck   # Strict TypeScript check across all packages
+pnpm -r test        # Run all 37 unit & integration tests (vitest)
+```
+
+### Documentation
+
+- [`docs/requirements.md`](docs/requirements.md) — Functional & non-functional requirements
+- [`docs/architecture.md`](docs/architecture.md) — System topology, data flows, and security boundaries
+- [`docs/research-drawio-ai.md`](docs/research-drawio-ai.md) — Draw.io AI ecosystem analysis (`jgraph/drawio`, `drawio-desktop`, `drawio-mcp`) & `qbot` integration spec
+- [`AGENTS.md`](AGENTS.md) — Repository engineering & security conventions
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).
