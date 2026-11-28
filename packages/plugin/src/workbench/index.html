@@ -84,6 +84,25 @@
         </header>
 
         <div class="sidebar-scroll">
+          <!-- 同步冲突横幅 -->
+          <section id="conflict-section" class="card conflict-card hidden">
+            <div class="section-header">
+              <h2>检测到共享画布更新</h2>
+              <span id="conflict-rev-badge" class="pill-count pill-warn">v0</span>
+            </div>
+            <div id="conflict-message" class="muted-text">
+              另一位协作者或 Agent 已更新共享画布。你的本地修改已保留，未覆盖他人内容。
+            </div>
+            <div class="conflict-actions">
+              <button type="button" class="btn btn-sm btn-primary" id="btn-conflict-accept-remote">
+                拉取共享最新版
+              </button>
+              <button type="button" class="btn btn-sm btn-danger-ghost" id="btn-conflict-force-local">
+                用本地覆盖共享版
+              </button>
+            </div>
+          </section>
+
           <!-- qbot 审批横幅 -->
           <section id="approval-section" class="card approval-card hidden">
             <div class="section-header">

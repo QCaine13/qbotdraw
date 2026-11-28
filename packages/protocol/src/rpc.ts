@@ -147,8 +147,21 @@ export const CanvasSyncParamsSchema = z.object({
   selectedIds: z.array(z.string()).default([]),
   revision: z.number().int().nonnegative(),
   baseRevision: z.number().int().nonnegative().optional(),
+  force: z.boolean().optional(),
 });
 export type CanvasSyncParams = z.infer<typeof CanvasSyncParamsSchema>;
+
+export const CanvasConflictEventSchema = z.object({
+  serverRevision: z.number().int().nonnegative(),
+  clientBaseRevision: z.number().int().nonnegative().optional(),
+  serverXml: z.string().min(1),
+  docId: z.string().optional(),
+  docTitle: z.string().optional(),
+  activePageId: z.string().optional(),
+  selectedIds: z.array(z.string()).default([]),
+  reason: z.string().optional(),
+});
+export type CanvasConflictEvent = z.infer<typeof CanvasConflictEventSchema>;
 
 export const CanvasSelectionChangedParamsSchema = z.object({
   pageId: z.string().min(1),
@@ -361,6 +374,7 @@ export const RPC_METHODS = {
   CANVAS_SET_LAYER_VISIBILITY: 'canvas.set_layer_visibility',
 
   // Server -> Client Notifications
+  CANVAS_CONFLICT: 'canvas.conflict',
   CHAT_DELTA: 'chat.delta',
   CHAT_COMPLETE: 'chat.complete',
   CHAT_ERROR: 'chat.error',

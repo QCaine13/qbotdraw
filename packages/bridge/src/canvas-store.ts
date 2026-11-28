@@ -322,6 +322,8 @@ export class CanvasStore extends EventEmitter {
   syncFromClient(params: CanvasSyncParams): {
     accepted: boolean;
     stale: boolean;
+    conflict: boolean;
+    emptyOverwrite: boolean;
     changed: boolean;
     revision: number;
     snapshot: CanvasSnapshot;
@@ -335,23 +337,6 @@ export class CanvasStore extends EventEmitter {
       capturedAt: new Date().toISOString(),
       decompress: decompressMxGraph,
     });
-
-    const incomingHasContent = snapshotHasContent(parsedSnapshot);
-    const serverHasContent = this.hasContent();
-    const isBehind =
-      params.baseRevision !== undefined
-        ? params.baseRevision < this.revision
-        : params.revision <= this.revision;
-
-    if (serverHasContent && !incomingHasContent && isBehind) {
-      return {
-        accepted: false,
-        stale: true,
-        changed: false,
-        revision: this.revision,
-        snapshot: this.snapshot,
-      };
-    }
 
     const nextActivePageId = parsedSnapshot.activePageId;
     const nextSelectedIds = params.selectedIds ?? [];
@@ -369,6 +354,27 @@ export class CanvasStore extends EventEmitter {
       return {
         accepted: true,
         stale: false,
+        conflict: false,
+        emptyOverwrite: false,
+        changed: false,
+        revision: this.revision,
+        snapshot: this.snapshot,
+      };
+    }
+
+    const incomingHasContent = snapshotHasContent(parsedSnapshot);
+    const serverHasContent = this.hasContent();
+    const isBehind =
+      params.baseRevision !== undefined
+        ? params.baseRevision < this.revision
+        : serverHasContent && params.revision <= this.revision;
+
+    if (!params.force && isBehind) {
+      return {
+        accepted: false,
+        stale: true,
+        conflict: incomingHasContent,
+        emptyOverwrite: serverHasContent && !incomingHasContent,
         changed: false,
         revision: this.revision,
         snapshot: this.snapshot,
@@ -398,6 +404,8 @@ export class CanvasStore extends EventEmitter {
     return {
       accepted: true,
       stale: false,
+      conflict: false,
+      emptyOverwrite: false,
       changed: true,
       revision: this.revision,
       snapshot: this.snapshot,

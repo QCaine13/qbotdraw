@@ -175,6 +175,12 @@ export function mountWorkbenchSidebar(
   const approvalCount = byId<HTMLElement>(doc, 'approval-count');
   const approvalList = byId<HTMLElement>(doc, 'approval-list');
 
+  const conflictSection = byId<HTMLElement>(doc, 'conflict-section');
+  const conflictRevBadge = byId<HTMLElement>(doc, 'conflict-rev-badge');
+  const conflictMessage = byId<HTMLElement>(doc, 'conflict-message');
+  const conflictAcceptRemoteBtn = byId<HTMLButtonElement>(doc, 'btn-conflict-accept-remote');
+  const conflictForceLocalBtn = byId<HTMLButtonElement>(doc, 'btn-conflict-force-local');
+
   const contextModeSelect = byId<HTMLSelectElement>(doc, 'context-mode-select');
   const clearSelectionBtn = byId<HTMLButtonElement>(doc, 'btn-clear-selection');
   const agentSelectionBanner = byId<HTMLElement>(doc, 'agent-selection-banner');
@@ -307,6 +313,8 @@ export function mountWorkbenchSidebar(
     controller.setContextMode(contextModeSelect.value as 'selection' | 'page' | 'full');
   });
   clearSelectionBtn?.addEventListener('click', () => controller.clearSelection());
+  conflictAcceptRemoteBtn?.addEventListener('click', () => controller.acceptRemoteConflict());
+  conflictForceLocalBtn?.addEventListener('click', () => controller.forcePushLocalConflict());
 
   refreshAgentsBtn?.addEventListener('click', () => {
     void controller.refreshAgents();
@@ -446,6 +454,20 @@ export function mountWorkbenchSidebar(
       comparePageB,
       comparePageB?.value || pages[1]?.id || pages[0]?.id || '',
     );
+
+    // Sync Conflict Banner
+    if (conflictSection && conflictRevBadge && conflictMessage) {
+      const conflict = state.syncConflict;
+      conflictSection.classList.toggle('hidden', conflict === null);
+      if (conflict) {
+        conflictRevBadge.textContent = `v${conflict.serverRevision}`;
+        const baseInfo =
+          conflict.clientBaseRevision !== undefined
+            ? `（共享版 v${conflict.serverRevision}，本地基于 v${conflict.clientBaseRevision}）`
+            : `（共享版 v${conflict.serverRevision}）`;
+        conflictMessage.textContent = `共享画布已更新${baseInfo} — 已保留你的本地编辑，未覆盖他人修改。`;
+      }
+    }
 
     // qbot Approval Banner
     if (approvalSection && approvalCount && approvalList) {

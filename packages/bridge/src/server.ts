@@ -629,20 +629,37 @@ export class BridgeServer {
           const synced = this.store.syncFromClient(params);
           if (!synced.accepted) {
             const state = this.store.getState();
-            this.sendToClient(
-              session,
-              makeRpcNotification(RPC_METHODS.CANVAS_SYNC, {
-                ...(state.docId ? { docId: state.docId } : {}),
-                ...(state.docTitle ? { docTitle: state.docTitle } : {}),
-                xml: state.xml,
-                activePageId: state.activePageId,
-                selectedIds: state.selectedIds,
-                revision: synced.revision,
-              }),
-            );
+            if (synced.emptyOverwrite) {
+              this.sendToClient(
+                session,
+                makeRpcNotification(RPC_METHODS.CANVAS_SYNC, {
+                  ...(state.docId ? { docId: state.docId } : {}),
+                  ...(state.docTitle ? { docTitle: state.docTitle } : {}),
+                  xml: state.xml,
+                  activePageId: state.activePageId,
+                  selectedIds: state.selectedIds,
+                  revision: synced.revision,
+                }),
+              );
+            } else {
+              this.sendToClient(
+                session,
+                makeRpcNotification(RPC_METHODS.CANVAS_CONFLICT, {
+                  serverRevision: synced.revision,
+                  clientBaseRevision: params.baseRevision ?? params.revision,
+                  serverXml: state.xml,
+                  ...(state.docId ? { docId: state.docId } : {}),
+                  ...(state.docTitle ? { docTitle: state.docTitle } : {}),
+                  activePageId: state.activePageId,
+                  selectedIds: state.selectedIds,
+                  reason: '共享画布已更新，你的本地修改尚未覆盖远端。',
+                }),
+              );
+            }
             replyResult({
               accepted: false,
               stale: true,
+              conflict: synced.conflict,
               revision: synced.revision,
               xml: state.xml,
               snapshot: synced.snapshot,
@@ -669,6 +686,7 @@ export class BridgeServer {
           replyResult({
             accepted: true,
             stale: false,
+            conflict: false,
             revision: synced.revision,
             snapshot: synced.snapshot,
             canUndo: this.store.canUndo(),
@@ -806,6 +824,7 @@ export class BridgeServer {
               activePageId: params.pageId,
               selectedIds: params.selectedIds ?? this.store.getSelectedIds(),
               revision: this.store.getRevision() + 1,
+              baseRevision: this.store.getRevision(),
             });
           }
           const result = await this.executeChatTurn(params);

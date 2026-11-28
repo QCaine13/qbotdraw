@@ -385,4 +385,103 @@ describe('BridgeServer WebSocket, CanvasStore, File Sync & Security', () => {
     ws1.close();
     ws2.close();
   });
+
+  it('rejects stale non-empty full-canvas syncs with canvas.conflict while preserving peer changes until force sync', async () => {
+    const dir = makeTempDir();
+    const bridge = createBridgeServer({
+      config: { port: 0, pluginDistDir: path.join(dir, 'plugin-dist') },
+      env: {},
+    });
+    servers.push(bridge);
+    const addr = await bridge.start();
+
+    const ws1 = await connectWs(addr.wsUrl);
+    const ws2 = await connectWs(addr.wsUrl);
+    const c1 = createWsClient(ws1);
+    const c2 = createWsClient(ws2);
+
+    await c1.call(RPC_METHODS.HELLO, { clientId: 'tab-1', frontendMode: 'embed-workbench' });
+    await c2.call(RPC_METHODS.HELLO, { clientId: 'tab-2', frontendMode: 'embed-workbench' });
+
+    // Both tabs start at rev 1 with node A
+    const { applyGraphPatchToXml } = await import('@qbotdraw/protocol');
+    const xmlWithA = applyGraphPatchToXml(createEmptyMxFileXml('Main', 'page-1'), {
+      schemaVersion: '1.0',
+      patchId: 'add-a',
+      mode: 'direct',
+      ops: [{ op: 'add_node', id: 'n-a', label: 'Node A', kind: 'service' }],
+    }).xml;
+
+    await c1.call(RPC_METHODS.CANVAS_SYNC, {
+      xml: xmlWithA,
+      activePageId: 'page-1',
+      selectedIds: [],
+      revision: 1,
+      baseRevision: 0,
+    });
+    await c2.waitForNotification(RPC_METHODS.CANVAS_SYNC);
+
+    // Tab 2 adds Node B -> Bridge advances to revision 2 containing [A, B]
+    const xmlWithAB = applyGraphPatchToXml(xmlWithA, {
+      schemaVersion: '1.0',
+      patchId: 'add-b',
+      mode: 'direct',
+      ops: [{ op: 'add_node', id: 'n-b', label: 'Node B', kind: 'service' }],
+    }).xml;
+
+    const sync2 = await c2.call(RPC_METHODS.CANVAS_SYNC, {
+      xml: xmlWithAB,
+      activePageId: 'page-1',
+      selectedIds: [],
+      revision: 2,
+      baseRevision: 1,
+    });
+    expect((sync2.result as { accepted: boolean; revision: number }).accepted).toBe(true);
+    expect((sync2.result as { accepted: boolean; revision: number }).revision).toBe(2);
+
+    // Tab 1 (still based on revision 1) edits A -> A' without B and sends full XML with baseRevision: 1
+    const staleXmlWithAPrime = applyGraphPatchToXml(xmlWithA, {
+      schemaVersion: '1.0',
+      patchId: 'edit-a',
+      mode: 'direct',
+      ops: [{ op: 'update_node', id: 'n-a', label: 'Node A Edited' }],
+    }).xml;
+
+    const conflictSync = await c1.call(RPC_METHODS.CANVAS_SYNC, {
+      xml: staleXmlWithAPrime,
+      activePageId: 'page-1',
+      selectedIds: [],
+      revision: 2,
+      baseRevision: 1,
+    });
+    expect(conflictSync.result).toMatchObject({
+      accepted: false,
+      stale: true,
+      conflict: true,
+      revision: 2,
+    });
+
+    // Bridge preserved Node B and sent canvas.conflict (NOT a clobbering canvas.sync) to Tab 1
+    expect(bridge.store.getSnapshot().pages[0]!.nodes.map((n) => n.id)).toEqual(
+      expect.arrayContaining(['n-a', 'n-b']),
+    );
+    const conflictNotif = await c1.waitForNotification(RPC_METHODS.CANVAS_CONFLICT);
+    expect((conflictNotif.params as { serverRevision: number; serverXml: string }).serverRevision).toBe(2);
+    expect((conflictNotif.params as { serverXml: string }).serverXml).toContain('Node B');
+
+    // Explicit force override on current serverRevision succeeds
+    const forced = await c1.call(RPC_METHODS.CANVAS_SYNC, {
+      xml: staleXmlWithAPrime,
+      activePageId: 'page-1',
+      selectedIds: [],
+      revision: 3,
+      baseRevision: 2,
+      force: true,
+    });
+    expect((forced.result as { accepted: boolean; revision: number }).accepted).toBe(true);
+    expect(bridge.store.getXml()).toContain('Node A Edited');
+
+    ws1.close();
+    ws2.close();
+  });
 });

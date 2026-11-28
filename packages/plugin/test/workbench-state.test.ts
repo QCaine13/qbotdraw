@@ -633,6 +633,10 @@ describe('WorkbenchStateController & BridgeWsClient', () => {
     expect(proposals[0]!.purpose).toBe('把接入方式拆成 CLI 和 MCP');
     expect(proposals[0]!.itemLabels).toEqual(['Computer Use 接入', 'CLI 接入']);
 
+    // Select an existing node BEFORE inspecting the proposal
+    controller.setSelection(['n-cua'], { notifyBridge: false });
+    expect(controller.getState().selectedIds).toEqual(['n-cua']);
+
     // "在图上查看" selects proposal items and pushes transient spotlight XML without dirtying stored XML or sending canvas.sync
     const syncCountBefore = mockWs.sent.filter((m) => m.method === RPC_METHODS.CANVAS_SYNC).length;
     controller.inspectProposal(proposals[0]!);
@@ -651,9 +655,131 @@ describe('WorkbenchStateController & BridgeWsClient', () => {
     controller.updateCanvasXml(echoedSpotlightXml, { pushUndo: false, syncToBridge: false });
     expect(controller.getState().xml).not.toContain(TRANSIENT_SPOTLIGHT_ID);
 
-    // Clicking inspect again toggles inspection off
+    // Clicking inspect again ("取消查看") restores pre-preview selection ('n-cua') and notifies Bridge
+    const selCountBeforeExit = mockWs.sent.filter(
+      (m) => m.method === RPC_METHODS.CANVAS_SELECTION_CHANGED,
+    ).length;
     controller.inspectProposal(controller.getState().pendingProposals[0]!);
     expect(controller.getState().inspectedProposalId).toBeNull();
+    expect(controller.getState().selectedIds).toEqual(['n-cua']);
+    const selMessages = mockWs.sent.filter(
+      (m) => m.method === RPC_METHODS.CANVAS_SELECTION_CHANGED,
+    );
+    expect(selMessages.length).toBeGreaterThan(selCountBeforeExit);
+    expect((selMessages[selMessages.length - 1]!.params as { selectedIds: string[] }).selectedIds).toEqual([
+      'n-cua',
+    ]);
+
+    controller.destroy();
+    wsClient.disconnect();
+  });
+
+  it('preserves local edits on canvas.conflict and lets user pull remote or force-push local', async () => {
+    const mockWs = new MockWebSocket();
+    const wsClient = new BridgeWsClient({
+      url: 'ws://127.0.0.1:17734/ws',
+      clientId: 'tab-conflict',
+      frontendMode: 'embed-workbench',
+      autoReconnect: false,
+      createWebSocket: () => mockWs,
+    });
+
+    const localXml = applyGraphPatchToXml(createEmptyMxFileXml('Page-1', 'page-1'), {
+      schemaVersion: '1.0',
+      patchId: 'local-edit',
+      mode: 'direct',
+      ops: [{ op: 'add_node', id: 'n-local', label: '本地修改', kind: 'service' }],
+    }).xml;
+    const remoteXml = applyGraphPatchToXml(createEmptyMxFileXml('Page-1', 'page-1'), {
+      schemaVersion: '1.0',
+      patchId: 'remote-edit',
+      mode: 'direct',
+      ops: [
+        { op: 'add_node', id: 'n-local', label: '旧节点', kind: 'service' },
+        { op: 'add_node', id: 'n-remote', label: '远端新增 B', kind: 'service' },
+      ],
+    }).xml;
+
+    const loadedXmls: string[] = [];
+    const controller = new WorkbenchStateController({
+      initialXml: localXml,
+      wsClient,
+      canvasBridge: {
+        loadXml: (xml) => loadedXmls.push(xml),
+      },
+    });
+
+    wsClient.connect();
+    mockWs.serverOpen();
+    mockWs.serverSend(
+      makeRpcResult(mockWs.sent[0]!.id as number, {
+        protocolVersion: PROTOCOL_VERSION,
+        bridgeVersion: '0.1.0',
+        sessionId: 'sess-conflict',
+        providers: [],
+        activeCanvas: {
+          docTitle: 'shared.drawio',
+          xml: localXml,
+          activePageId: 'page-1',
+          selectedIds: [],
+          revision: 1,
+          hasContent: true,
+        },
+      }),
+    );
+    await flushMicrotasks();
+
+    // Simulate receiving canvas.conflict while user holds local edits
+    const loadsBeforeConflict = loadedXmls.length;
+    mockWs.serverSend(
+      makeRpcNotification(RPC_METHODS.CANVAS_CONFLICT, {
+        serverRevision: 2,
+        clientBaseRevision: 1,
+        serverXml: remoteXml,
+        docTitle: 'shared.drawio',
+        activePageId: 'page-1',
+        selectedIds: ['n-remote'],
+        reason: '共享画布已更新',
+      }),
+    );
+    await flushMicrotasks();
+
+    expect(controller.getState().syncConflict?.serverRevision).toBe(2);
+    // Local XML was preserved and NOT clobbered
+    expect(controller.getState().xml).toContain('本地修改');
+    expect(controller.getState().xml).not.toContain('远端新增 B');
+    expect(loadedXmls.length).toBe(loadsBeforeConflict);
+
+    // Option 1: acceptRemoteConflict loads remote while keeping local edit undoable
+    controller.acceptRemoteConflict();
+    expect(controller.getState().syncConflict).toBeNull();
+    expect(controller.getState().xml).toContain('远端新增 B');
+    expect(controller.getState().revision).toBe(2);
+    expect(controller.getState().undoStackDepth).toBeGreaterThan(0);
+
+    // Trigger another conflict to verify Option 2: forcePushLocalConflict
+    mockWs.serverSend(
+      makeRpcNotification(RPC_METHODS.CANVAS_CONFLICT, {
+        serverRevision: 3,
+        clientBaseRevision: 2,
+        serverXml: remoteXml,
+        activePageId: 'page-1',
+        selectedIds: [],
+      }),
+    );
+    await flushMicrotasks();
+
+    controller.forcePushLocalConflict();
+    expect(controller.getState().syncConflict).toBeNull();
+    const forcedMsg = [...mockWs.sent]
+      .reverse()
+      .find((m) => m.method === RPC_METHODS.CANVAS_SYNC && (m.params as { force?: boolean }).force);
+    expect(forcedMsg).toBeDefined();
+    expect((forcedMsg!.params as { baseRevision: number; revision: number; force: boolean })).toMatchObject({
+      baseRevision: 3,
+      revision: 4,
+      force: true,
+    });
 
     controller.destroy();
     wsClient.disconnect();

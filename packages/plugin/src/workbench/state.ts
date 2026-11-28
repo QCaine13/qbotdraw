@@ -3,6 +3,8 @@ import {
   applyGraphPatchToXml,
   BridgeStatusEventSchema,
   CanvasApplyPatchParamsSchema,
+  CanvasConflictEvent,
+  CanvasConflictEventSchema,
   CanvasHighlightParams,
   CanvasHighlightParamsSchema,
   CanvasSelectionChangedParamsSchema,
@@ -82,6 +84,7 @@ export interface WorkbenchState {
   reviewProgress: Record<string, ReviewProgressEvent>;
   pendingProposals: DraftProposalGroup[];
   inspectedProposalId: string | null;
+  syncConflict: CanvasConflictEvent | null;
   pendingApprovals: QbotApprovalRequestEvent[];
   dryRunSteps: DryRunStep[];
   dryRunActiveIndex: number;
@@ -158,6 +161,7 @@ export class WorkbenchStateController {
   private readonly undoStack: string[] = [];
   private readonly cleanups: Array<() => void> = [];
   private hasHydratedFromBridge = false;
+  private preInspectSelection: { pageId: string; selectedIds: string[] } | null = null;
 
   constructor(options: WorkbenchControllerOptions = {}) {
     const bridgeHttpUrl = (options.bridgeHttpUrl ?? 'http://127.0.0.1:17734').replace(/\/+$/, '');
@@ -199,6 +203,7 @@ export class WorkbenchStateController {
       reviewProgress: {},
       pendingProposals: listPendingProposals(initialSnapshot, activePageId),
       inspectedProposalId: null,
+      syncConflict: null,
       pendingApprovals: [],
       dryRunSteps: [],
       dryRunActiveIndex: -1,
@@ -458,7 +463,12 @@ export class WorkbenchStateController {
     }
 
     const shouldDeferEmptySync = !this.hasHydratedFromBridge && !hasCanvasContent(snapshot);
-    if (options.syncToBridge && this.wsClient?.isConnected() && !shouldDeferEmptySync) {
+    if (
+      options.syncToBridge &&
+      this.wsClient?.isConnected() &&
+      !shouldDeferEmptySync &&
+      this.state.syncConflict === null
+    ) {
       this.wsClient.notify(RPC_METHODS.CANVAS_SYNC, {
         docTitle,
         xml: cleanXml,
@@ -496,6 +506,9 @@ export class WorkbenchStateController {
   }
 
   toggleSelectionId(cellId: string): void {
+    if (this.state.inspectedProposalId !== null) {
+      this.preInspectSelection = null;
+    }
     const set = new Set(this.state.selectedIds);
     if (set.has(cellId)) {
       set.delete(cellId);
@@ -506,7 +519,7 @@ export class WorkbenchStateController {
   }
 
   clearSelection(): void {
-    this.clearProposalInspection();
+    this.clearProposalInspection({ restoreSelection: false });
     this.setSelection([], { notifyBridge: true, pushToCanvas: this.state.nativePluginActive });
   }
 
@@ -565,8 +578,15 @@ export class WorkbenchStateController {
 
   inspectProposal(group: DraftProposalGroup): void {
     if (this.state.inspectedProposalId === group.proposalId) {
-      this.clearProposalInspection();
+      this.clearProposalInspection({ restoreSelection: true });
       return;
+    }
+
+    if (this.state.inspectedProposalId === null) {
+      this.preInspectSelection = {
+        pageId: this.state.activePageId,
+        selectedIds: [...this.state.selectedIds],
+      };
     }
 
     const targetIds = Array.from(new Set([...group.nodeIds, ...group.edgeIds]));
@@ -600,22 +620,47 @@ export class WorkbenchStateController {
     }
   }
 
-  clearProposalInspection(): void {
-    if (this.state.inspectedProposalId === null && this.state.activeHighlight === null) {
-      return;
+  clearProposalInspection(options: { restoreSelection?: boolean } = {}): void {
+    const savedSelection = this.preInspectSelection;
+    this.preInspectSelection = null;
+
+    const wasInspecting =
+      this.state.inspectedProposalId !== null || this.state.activeHighlight !== null;
+    if (wasInspecting) {
+      this.patchState({
+        inspectedProposalId: null,
+        activeHighlight: null,
+      });
+      this.canvasBridge?.highlightCells?.({
+        nodeIds: [],
+        edgeIds: [],
+        color: '#f59e0b',
+        clearPrevious: true,
+      });
+      if (!this.state.nativePluginActive && !this.state.offlineFallback) {
+        this.canvasBridge?.showTemporaryXml?.(this.state.xml);
+      }
     }
-    this.patchState({
-      inspectedProposalId: null,
-      activeHighlight: null,
-    });
-    this.canvasBridge?.highlightCells?.({
-      nodeIds: [],
-      edgeIds: [],
-      color: '#f59e0b',
-      clearPrevious: true,
-    });
-    if (!this.state.nativePluginActive && !this.state.offlineFallback) {
-      this.canvasBridge?.showTemporaryXml?.(this.state.xml);
+
+    if (options.restoreSelection !== false && savedSelection) {
+      const targetPageId =
+        savedSelection.pageId &&
+        this.state.snapshot?.pages.some((p) => p.id === savedSelection.pageId)
+          ? savedSelection.pageId
+          : this.state.activePageId;
+      if (targetPageId !== this.state.activePageId) {
+        this.setActivePage(targetPageId);
+      }
+      const page = getActivePage(this.state.snapshot, targetPageId);
+      const validIds = new Set<string>([
+        ...(page?.nodes.map((n) => n.id) ?? []),
+        ...(page?.edges.map((e) => e.id) ?? []),
+      ]);
+      const restoredIds = savedSelection.selectedIds.filter((id) => validIds.has(id));
+      this.setSelection(restoredIds, {
+        notifyBridge: true,
+        pushToCanvas: this.state.nativePluginActive,
+      });
     }
   }
 
@@ -752,6 +797,50 @@ export class WorkbenchStateController {
     });
     this.setBannerNotice('已撤销上一次 AI 补丁（本地历史）');
     return true;
+  }
+
+  // -------------------------------------------------------------------------
+  // Optimistic Sync Conflict Resolution
+  // -------------------------------------------------------------------------
+
+  acceptRemoteConflict(): void {
+    const conflict = this.state.syncConflict;
+    if (!conflict) return;
+    this.patchState({ syncConflict: null });
+    this.hasHydratedFromBridge = true;
+    this.updateCanvasXml(conflict.serverXml, {
+      pushUndo: true,
+      syncToBridge: false,
+      pushToCanvas: true,
+      revision: conflict.serverRevision,
+      docTitle: conflict.docTitle,
+      activePageId: conflict.activePageId,
+      selectedIds: conflict.selectedIds,
+    });
+    this.setBannerNotice(`已拉取共享画布最新版（v${conflict.serverRevision}）`);
+  }
+
+  forcePushLocalConflict(): void {
+    const conflict = this.state.syncConflict;
+    if (!conflict) return;
+    const nextRevision = Math.max(this.state.revision + 1, conflict.serverRevision + 1);
+    this.patchState({
+      syncConflict: null,
+      revision: nextRevision,
+    });
+    this.hasHydratedFromBridge = true;
+    if (this.wsClient?.isConnected()) {
+      this.wsClient.notify(RPC_METHODS.CANVAS_SYNC, {
+        docTitle: this.state.docTitle,
+        xml: this.state.xml,
+        activePageId: this.state.activePageId,
+        selectedIds: this.state.selectedIds,
+        revision: nextRevision,
+        baseRevision: conflict.serverRevision,
+        force: true,
+      });
+    }
+    this.setBannerNotice(`已将本地修改同步为共享画布最新版（v${nextRevision}）`);
   }
 
   // -------------------------------------------------------------------------
@@ -1118,6 +1207,20 @@ export class WorkbenchStateController {
         const parsed = CanvasSyncParamsSchema.safeParse(params);
         if (!parsed.success) return;
         this.hasHydratedFromBridge = true;
+        if (this.state.syncConflict !== null) {
+          this.patchState({
+            syncConflict: {
+              ...this.state.syncConflict,
+              serverRevision: parsed.data.revision,
+              serverXml: parsed.data.xml,
+              ...(parsed.data.docId ? { docId: parsed.data.docId } : {}),
+              ...(parsed.data.docTitle ? { docTitle: parsed.data.docTitle } : {}),
+              ...(parsed.data.activePageId ? { activePageId: parsed.data.activePageId } : {}),
+              selectedIds: parsed.data.selectedIds ?? [],
+            },
+          });
+          return;
+        }
         this.updateCanvasXml(parsed.data.xml, {
           pushUndo: false,
           syncToBridge: false,
@@ -1126,6 +1229,20 @@ export class WorkbenchStateController {
           docTitle: parsed.data.docTitle,
           activePageId: parsed.data.activePageId,
           selectedIds: parsed.data.selectedIds,
+        });
+        break;
+      }
+
+      case RPC_METHODS.CANVAS_CONFLICT: {
+        const parsed = CanvasConflictEventSchema.safeParse(params);
+        if (!parsed.success) return;
+        this.hasHydratedFromBridge = true;
+        this.patchState({
+          syncConflict: parsed.data,
+          ...(parsed.data.clientBaseRevision !== undefined
+            ? { revision: parsed.data.clientBaseRevision }
+            : {}),
+          bannerNotice: `共享画布已更新（v${parsed.data.serverRevision}），已保留你的本地修改`,
         });
         break;
       }

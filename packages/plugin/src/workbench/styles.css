@@ -816,3 +816,14 @@ body {
   color: var(--warn);
   background: rgba(245, 158, 11, 0.12);
 }
+
+.conflict-card {
+  border-color: var(--warn);
+  background: linear-gradient(180deg, rgba(245, 158, 11, 0.14), var(--surface));
+}
+
+.conflict-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
