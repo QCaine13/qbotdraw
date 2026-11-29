@@ -12,6 +12,9 @@ import { HumanAnnotationStateSchema, NodeMetadataSchema } from './ir.js';
 export const PlacementDirectionSchema = z.enum(['right', 'down', 'left', 'up']);
 export type PlacementDirection = z.infer<typeof PlacementDirectionSchema>;
 
+export const NodeZOrderSchema = z.enum(['back', 'front']);
+export type NodeZOrder = z.infer<typeof NodeZOrderSchema>;
+
 export const PointSchema = z.object({
   x: z.number(),
   y: z.number(),
@@ -47,6 +50,9 @@ export const AddNodeOpSchema = z.object({
   size: SizeSchema.optional().describe('{width,height}; defaults to the preset for kind'),
   style: z.string().optional(),
   stylePatch: StylePatchSchema.optional(),
+  zOrder: NodeZOrderSchema.optional().describe(
+    'stacking order among siblings: "back" sends behind sibling elements (for zone/backdrop blocks), "front" brings to top; omitted keeps default order (auto-placed behind overlapped non-group nodes only for group/container)',
+  ),
   proposal: z.boolean().optional(),
   proposalId: z.string().min(1).optional(),
   agent: z.string().optional(),
@@ -66,6 +72,9 @@ export const UpdateNodeOpSchema = z.object({
   size: SizeSchema.optional(),
   style: z.string().optional(),
   stylePatch: StylePatchSchema.optional(),
+  zOrder: NodeZOrderSchema.optional().describe(
+    'stacking order among siblings: "back" sends behind sibling elements (for zone/backdrop blocks), "front" brings to top; omitted leaves order unchanged',
+  ),
   metadata: NodeMetadataSchema.optional(),
 });
 export type UpdateNodeOp = z.infer<typeof UpdateNodeOpSchema>;
@@ -350,6 +359,14 @@ function hintForUnknownKey(entry: UnknownGraphPatchKey): string | undefined {
     NODE_GEOMETRY_KEYS.has(entry.key)
   ) {
     return 'use position {x,y} and size {width,height}';
+  }
+  if (
+    onOpObject &&
+    entry.op &&
+    NODE_GEOMETRY_OPS.has(entry.op) &&
+    /^(z_?order|z_?index|to_?back|send_?to_?back|bring_?to_?front|layer_?order)$/i.test(entry.key)
+  ) {
+    return 'use zOrder ("back" | "front")';
   }
   if (
     entry.key !== 'pageId' &&

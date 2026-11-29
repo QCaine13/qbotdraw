@@ -103,12 +103,13 @@ Based on the user's message, conversation history, and canvas context, automatic
        "author": "<agent>",
        "summary": "<same short summary>",
        "mode": "draft",
-       "ops": [
-         // Allowed ops: add_node, update_node, delete_node, add_edge, update_edge, delete_edge, add_page
-         // NEVER emit raw Draw.io XML. Only reference real IDs or IDs created earlier in ops.
-       ]
+         "ops": [
+           // Allowed ops: add_node, update_node, delete_node, add_edge, update_edge, delete_edge, add_page
+           // NEVER emit raw Draw.io XML. Only reference real IDs or IDs created earlier in ops.
+         ]
+       }
      }
-   }
+   - **Background Partitions / Zones**: When drawing shaded zone or partition blocks around existing nodes, use \`kind: "group"\` (or \`"container"\`) with \`"zOrder": "back"\` and a light/translucent fill (e.g. pastel \`fillColor\` or \`fillOpacity=30\`, optionally \`pointerEvents=0\`) so they stay behind nodes and edges. Regular elements (\`service\`, \`database\`, \`generic\`, \`note\`, etc.) remain on top by default; use \`"zOrder": "back" | "front"\` on \`add_node\` / \`update_node\` when explicit stacking order is needed.
 
 3. **Architecture Risk Review (When user asks to review, audit, find bugs/SPOFs, or annotate risks directly on the diagram)**:
    - Write a concise summary in prose, then append ONE \`\`\`qbotdraw-action ... \`\`\` block:

@@ -78,6 +78,13 @@ export const DRAFT_EDGE_STYLE_PATCH: Record<string, string> = {
   strokeWidth: '2',
 };
 
+export const DRAFT_GROUP_STYLE_PATCH: Record<string, string> = {
+  dashed: '1',
+  dashPattern: '6 4',
+  strokeColor: '#7c3aed',
+  strokeWidth: '2',
+};
+
 export interface NodeStylePreset {
   style: string;
   width: number;
@@ -152,8 +159,13 @@ export function getNodePreset(kind?: string): NodeStylePreset {
   return NODE_KIND_PRESETS[kind.toLowerCase()] ?? NODE_KIND_PRESETS.generic!;
 }
 
-export function applyDraftStyle(baseStyle: string, isEdge: boolean): string {
-  return mergeStyle(baseStyle, isEdge ? DRAFT_EDGE_STYLE_PATCH : DRAFT_STYLE_PATCH);
+export function applyDraftStyle(baseStyle: string, isEdge: boolean, isGroup = false): string {
+  const patch = isEdge
+    ? DRAFT_EDGE_STYLE_PATCH
+    : isGroup
+      ? DRAFT_GROUP_STYLE_PATCH
+      : DRAFT_STYLE_PATCH;
+  return mergeStyle(baseStyle, patch);
 }
 
 export function promoteDraftStyleToConfirmed(

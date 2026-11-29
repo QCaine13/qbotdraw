@@ -8,7 +8,9 @@ import {
   createEmptyMxFileXml,
   EmbedPluginMessageSchema,
   extractSelectionContext,
+  findUnknownGraphPatchKeys,
   formatSnapshotForLlm,
+  formatUnknownGraphPatchKeys,
   GraphPatchSchema,
   makeRpcError,
   makeRpcNotification,
@@ -524,5 +526,229 @@ describe('WebSocket JSON-RPC schemas & helpers', () => {
     const htmlLlmText = formatSnapshotForLlm(parseMxGraphXml(htmlEditedXml));
     expect(htmlLlmText).toContain('"把这个放大一些"');
     expect(htmlLlmText).not.toContain('<div>');
+  });
+
+  it('controls zOrder precisely for zones vs regular nodes, preserves nested zone ordering, and keeps custom draft group fills', () => {
+    const seeded = applyGraphPatch(createEmptyMxFileXml('Zones'), {
+      schemaVersion: '1.0',
+      patchId: 'seed',
+      mode: 'direct',
+      ops: [
+        {
+          op: 'add_node',
+          id: 'n-biz',
+          label: 'Business Service',
+          kind: 'service',
+          position: { x: 200, y: 200 },
+          size: { width: 160, height: 64 },
+        },
+        // 1. Overlapping regular node stays at top by default
+        {
+          op: 'add_node',
+          id: 'n-overlay',
+          label: 'Overlay Card',
+          kind: 'generic',
+          position: { x: 210, y: 210 },
+          size: { width: 100, height: 40 },
+        },
+        // 2. Group on empty canvas without zOrder stays in normal order (not pushed to back)
+        {
+          op: 'add_node',
+          id: 'zone-empty',
+          label: 'Empty Zone',
+          kind: 'group',
+          position: { x: 800, y: 800 },
+          size: { width: 200, height: 150 },
+        },
+      ],
+    });
+    expect(seeded.snapshot.pages[0]!.nodes.map((n) => n.id)).toEqual([
+      'n-biz',
+      'n-overlay',
+      'zone-empty',
+    ]);
+
+    // 3. Overlapping group without zOrder auto-places behind overlapped regular nodes
+    const autoZone = applyGraphPatch(seeded.xml, {
+      schemaVersion: '1.0',
+      patchId: 'auto-zone',
+      mode: 'direct',
+      ops: [
+        {
+          op: 'add_node',
+          id: 'zone-auto',
+          label: 'Auto Partition',
+          kind: 'group',
+          position: { x: 150, y: 150 },
+          size: { width: 300, height: 200 },
+        },
+      ],
+    });
+    expect(autoZone.snapshot.pages[0]!.nodes.map((n) => n.id)).toEqual([
+      'zone-auto',
+      'n-biz',
+      'n-overlay',
+      'zone-empty',
+    ]);
+
+    // 4a. Nested zones: outer first, then inner -> [outer, inner, n-biz]
+    const nestedOuterFirst = applyGraphPatch(seeded.xml, {
+      schemaVersion: '1.0',
+      patchId: 'nested-1',
+      mode: 'direct',
+      ops: [
+        {
+          op: 'add_node',
+          id: 'zone-outer',
+          label: 'Outer',
+          kind: 'group',
+          position: { x: 100, y: 100 },
+          size: { width: 500, height: 400 },
+        },
+        {
+          op: 'add_node',
+          id: 'zone-inner',
+          label: 'Inner',
+          kind: 'group',
+          position: { x: 160, y: 160 },
+          size: { width: 280, height: 200 },
+        },
+      ],
+    });
+    const orderOuterFirst = nestedOuterFirst.snapshot.pages[0]!.nodes.map((n) => n.id);
+    expect(orderOuterFirst.indexOf('zone-outer')).toBeLessThan(orderOuterFirst.indexOf('zone-inner'));
+    expect(orderOuterFirst.indexOf('zone-inner')).toBeLessThan(orderOuterFirst.indexOf('n-biz'));
+
+    // 4b. Nested zones: inner first, then outer -> still [outer, inner, n-biz]
+    const nestedInnerFirst = applyGraphPatch(seeded.xml, {
+      schemaVersion: '1.0',
+      patchId: 'nested-2',
+      mode: 'direct',
+      ops: [
+        {
+          op: 'add_node',
+          id: 'zone-inner',
+          label: 'Inner',
+          kind: 'group',
+          position: { x: 160, y: 160 },
+          size: { width: 280, height: 200 },
+        },
+        {
+          op: 'add_node',
+          id: 'zone-outer',
+          label: 'Outer',
+          kind: 'group',
+          position: { x: 100, y: 100 },
+          size: { width: 500, height: 400 },
+        },
+      ],
+    });
+    const orderInnerFirst = nestedInnerFirst.snapshot.pages[0]!.nodes.map((n) => n.id);
+    expect(orderInnerFirst.indexOf('zone-outer')).toBeLessThan(orderInnerFirst.indexOf('zone-inner'));
+    expect(orderInnerFirst.indexOf('zone-inner')).toBeLessThan(orderInnerFirst.indexOf('n-biz'));
+
+    // 5. Explicit zOrder front/back on add_node & update_node, and update_node without zOrder preserves order
+    const explicitOrder = applyGraphPatch(seeded.xml, {
+      schemaVersion: '1.0',
+      patchId: 'explicit-order',
+      mode: 'direct',
+      ops: [
+        {
+          op: 'add_node',
+          id: 'zone-front',
+          label: 'Front Highlight',
+          kind: 'group',
+          position: { x: 180, y: 180 },
+          size: { width: 200, height: 120 },
+          zOrder: 'front',
+        },
+        {
+          op: 'add_node',
+          id: 'backdrop-generic',
+          label: 'Generic Backdrop',
+          kind: 'generic',
+          position: { x: 140, y: 140 },
+          size: { width: 320, height: 220 },
+          zOrder: 'back',
+        },
+        // Update without zOrder should keep backdrop-generic at the back
+        {
+          op: 'update_node',
+          id: 'backdrop-generic',
+          label: 'Generic Backdrop Updated',
+        },
+      ],
+    });
+    expect(explicitOrder.snapshot.pages[0]!.nodes.map((n) => n.id)).toEqual([
+      'backdrop-generic',
+      'n-biz',
+      'n-overlay',
+      'zone-empty',
+      'zone-front',
+    ]);
+
+    const reordered = applyGraphPatch(explicitOrder.xml, {
+      schemaVersion: '1.0',
+      patchId: 'reorder-existing',
+      mode: 'direct',
+      ops: [
+        { op: 'update_node', id: 'zone-front', zOrder: 'back' },
+        { op: 'update_node', id: 'backdrop-generic', zOrder: 'front' },
+      ],
+    });
+    expect(reordered.snapshot.pages[0]!.nodes.map((n) => n.id)).toEqual([
+      'zone-front',
+      'n-biz',
+      'n-overlay',
+      'zone-empty',
+      'backdrop-generic',
+    ]);
+
+    // 6. Draft group with custom fillColor keeps its custom fill (not opaque #f5f3ff) before and after accept
+    const draftedGroup = applyGraphPatch(seeded.xml, {
+      schemaVersion: '1.0',
+      patchId: 'draft-zone',
+      mode: 'draft',
+      ops: [
+        {
+          op: 'add_node',
+          id: 'zone-draft',
+          label: 'DMZ Zone',
+          kind: 'group',
+          position: { x: 150, y: 150 },
+          size: { width: 300, height: 200 },
+          stylePatch: { fillColor: '#e0f2fe', fillOpacity: '40', strokeColor: '#0284c7' },
+          zOrder: 'back',
+        },
+      ],
+    });
+    const draftedNode = draftedGroup.snapshot.pages[0]!.nodes.find((n) => n.id === 'zone-draft')!;
+    expect(draftedNode.style).toContain('dashed=1');
+    expect(draftedNode.style).toContain('fillColor=#e0f2fe');
+    expect(draftedNode.style).not.toContain('#f5f3ff');
+
+    const acceptedGroup = applyGraphPatch(draftedGroup.xml, {
+      schemaVersion: '1.0',
+      patchId: 'acc-zone',
+      mode: 'direct',
+      ops: [{ op: 'accept_proposal', proposalId: 'draft-zone' }],
+    });
+    const acceptedNode = acceptedGroup.snapshot.pages[0]!.nodes.find((n) => n.id === 'zone-draft')!;
+    expect(acceptedNode.style).not.toContain('dashed=1');
+    expect(acceptedNode.style).toContain('fillColor=#e0f2fe');
+
+    // 7. Unknown-key hint suggests zOrder for zIndex / toBack
+    const unknownKeys = findUnknownGraphPatchKeys({
+      schemaVersion: '1.0',
+      patchId: 'bad-keys',
+      ops: [
+        { op: 'add_node', label: 'Z1', zIndex: 0 },
+        { op: 'update_node', id: 'n-biz', toBack: true },
+      ],
+    });
+    const hints = formatUnknownGraphPatchKeys(unknownKeys);
+    expect(hints).toHaveLength(2);
+    expect(hints[0]).toContain('use zOrder ("back" | "front")');
+    expect(hints[1]).toContain('use zOrder ("back" | "front")');
   });
 });

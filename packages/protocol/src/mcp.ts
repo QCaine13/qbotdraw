@@ -215,14 +215,14 @@ export const QBOTDRAW_MCP_TOOLS: readonly McpToolSpec[] = [
     name: 'propose_patch',
     title: 'Propose draft graph patch',
     description:
-      `Propose a non-destructive GraphPatch as draft elements (dashed nodes/edges, status=draft); mode is forced to draft and existing coordinates/layers are untouched. Required: patch.patchId and patch.ops; always set patch.summary and patch.author. Optional patch.pageId targets a page for ops without their own pageId (default: active page). Drafts are grouped by patchId (unless an op sets proposalId); the user or agent accepts/rejects them via accept_proposal / reject_proposal with proposalId = patchId. Allowed ops: ${MCP_AGENT_PATCH_OP_NAMES.join(', ')} (human annotation cards are the human's: answer them with reply_human_annotation; deleting/updating one is applied but warned). Unknown keys are rejected.`,
+      `Propose a non-destructive GraphPatch as draft elements (dashed nodes/edges, status=draft); mode is forced to draft and existing coordinates/layers are untouched. Required: patch.patchId and patch.ops; always set patch.summary and patch.author. Optional patch.pageId targets a page for ops without their own pageId (default: active page). On add_node / update_node, zOrder ("back" | "front") controls sibling stacking order — use kind: "group" with zOrder: "back" for background partition/zone color blocks. Drafts are grouped by patchId (unless an op sets proposalId); the user or agent accepts/rejects them via accept_proposal / reject_proposal with proposalId = patchId. Allowed ops: ${MCP_AGENT_PATCH_OP_NAMES.join(', ')} (human annotation cards are the human's: answer them with reply_human_annotation; deleting/updating one is applied but warned). Unknown keys are rejected.`,
     annotations: { readOnlyHint: false, destructiveHint: false },
   },
   {
     name: 'apply_patch',
     title: 'Apply direct graph patch',
     description:
-      `Apply a GraphPatch directly as confirmed elements: mode defaults to direct here (pass mode: draft for dashed drafts). Required: patch.patchId and patch.ops (each op has an op field: ${MCP_AGENT_PATCH_OP_NAMES.join(', ')}; human annotation cards are the human's: answer them with reply_human_annotation, deleting/updating one is applied but warned). Optional patch.pageId targets a page for ops without their own pageId (default: active page). Unknown keys are rejected.`,
+      `Apply a GraphPatch directly as confirmed elements: mode defaults to direct here (pass mode: draft for dashed drafts). Required: patch.patchId and patch.ops (each op has an op field: ${MCP_AGENT_PATCH_OP_NAMES.join(', ')}; human annotation cards are the human's: answer them with reply_human_annotation, deleting/updating one is applied but warned). Optional patch.pageId targets a page for ops without their own pageId (default: active page). On add_node / update_node, zOrder ("back" | "front") controls sibling stacking order — use kind: "group" with zOrder: "back" for background partition/zone color blocks. Unknown keys are rejected.`,
     annotations: { readOnlyHint: false, destructiveHint: true },
   },
   {

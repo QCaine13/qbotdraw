@@ -30,6 +30,7 @@ import {
   DeleteNodeOp,
   GraphPatch,
   GraphPatchSchema,
+  NodeZOrder,
   PatchApplyResult,
   RejectProposalOp,
   SetHumanAnnotationStateOp,
@@ -678,7 +679,9 @@ export function serializeCanvasSnapshot(snapshot: CanvasSnapshot): string {
       };
       const style =
         node.style ??
-        (node.isProposal ? applyDraftStyle(preset.style, false) : preset.style);
+        (node.isProposal
+          ? applyDraftStyle(preset.style, false, isZoneLikeKind(node.kind))
+          : preset.style);
 
       const cellEl: XmlElementNode = {
         type: 'element',
@@ -1246,6 +1249,131 @@ function hasHumanOpinionTag(handle: CellHandle): boolean {
   return Boolean(tags && tags.split(',').some((t) => t.trim() === HUMAN_OPINION_TAG));
 }
 
+function isZoneLikeKind(kind?: string): boolean {
+  if (!kind) return false;
+  const normalized = kind.toLowerCase();
+  return normalized === 'group' || normalized === 'container';
+}
+
+function isZoneLikeHandle(handle: CellHandle): boolean {
+  const kind = handle.wrapper?.attrs.qbotdraw_kind ?? inferNodeKindFromStyle(handle.cell.attrs.style);
+  return isZoneLikeKind(kind);
+}
+
+function rectsOverlap(a: Geometry, b: Geometry): boolean {
+  return (
+    a.x < b.x + b.width &&
+    a.x + a.width > b.x &&
+    a.y < b.y + b.height &&
+    a.y + a.height > b.y
+  );
+}
+
+function rectArea(g: Geometry): number {
+  return Math.max(0, g.width) * Math.max(0, g.height);
+}
+
+/**
+ * Inserts (or repositions) a cell element inside `<root>` according to explicit
+ * `zOrder` or safe anti-occlusion fallback for zone/container nodes overlapping
+ * existing business nodes. Regular nodes without `zOrder` keep default top order.
+ */
+function placeElementWithZOrder(
+  rootEl: XmlElementNode,
+  el: XmlElementNode,
+  options: {
+    parentId: string;
+    zOrder?: NodeZOrder;
+    isZoneLike: boolean;
+    geometry?: Geometry;
+    selfId?: string;
+  },
+): void {
+  const existingIdx = rootEl.children.indexOf(el);
+  if (existingIdx !== -1) {
+    rootEl.children.splice(existingIdx, 1);
+  }
+
+  if (options.zOrder === 'front') {
+    rootEl.children.push(el);
+    return;
+  }
+
+  const currentHandles = getCellHandles(rootEl);
+  const cell0 = currentHandles.find((h) => h.id === '0');
+  const cell0Floor = cell0 ? rootEl.children.indexOf(cell0.container) + 1 : 0;
+  const parentHandle = currentHandles.find((h) => h.id === options.parentId);
+  const parentFloor = parentHandle ? rootEl.children.indexOf(parentHandle.container) + 1 : 0;
+  const minIndex = Math.max(cell0Floor, parentFloor);
+
+  const siblings = currentHandles.filter(
+    (h) =>
+      h.id !== options.selfId &&
+      h.id !== '0' &&
+      h.cell.attrs.parent === options.parentId &&
+      (h.cell.attrs.vertex === '1' || h.cell.attrs.edge === '1'),
+  );
+
+  if (options.zOrder === 'back') {
+    let lastLargerOuterZone: CellHandle | undefined;
+    if (options.geometry) {
+      const targetGeo = options.geometry;
+      const targetArea = rectArea(targetGeo);
+      for (const s of siblings) {
+        if (!isZoneLikeHandle(s)) continue;
+        const sGeo = getGeometry(s.cell);
+        if (sGeo && rectsOverlap(sGeo, targetGeo) && rectArea(sGeo) > targetArea) {
+          lastLargerOuterZone = s;
+        }
+      }
+    }
+    const floorIdx = lastLargerOuterZone
+      ? Math.max(minIndex, rootEl.children.indexOf(lastLargerOuterZone.container) + 1)
+      : minIndex;
+    const firstSibling = siblings.find((s) => rootEl.children.indexOf(s.container) >= floorIdx);
+    if (firstSibling) {
+      rootEl.children.splice(rootEl.children.indexOf(firstSibling.container), 0, el);
+    } else if (lastLargerOuterZone) {
+      rootEl.children.splice(floorIdx, 0, el);
+    } else {
+      rootEl.children.push(el);
+    }
+    return;
+  }
+
+  if (!options.isZoneLike || !options.geometry) {
+    rootEl.children.push(el);
+    return;
+  }
+
+  const targetGeo = options.geometry;
+  const targetArea = rectArea(targetGeo);
+  const overlapsRegularVertex = siblings.some((s) => {
+    if (isZoneLikeHandle(s) || s.cell.attrs.vertex !== '1') return false;
+    const sGeo = getGeometry(s.cell);
+    return Boolean(sGeo && rectsOverlap(sGeo, targetGeo));
+  });
+
+  if (!overlapsRegularVertex) {
+    rootEl.children.push(el);
+    return;
+  }
+
+  const anchorSibling = siblings.find((s) => {
+    if (rootEl.children.indexOf(s.container) < minIndex) return false;
+    const sGeo = getGeometry(s.cell);
+    if (!sGeo || !rectsOverlap(sGeo, targetGeo)) return false;
+    if (!isZoneLikeHandle(s) && s.cell.attrs.vertex === '1') return true;
+    return isZoneLikeHandle(s) && rectArea(sGeo) < targetArea;
+  });
+
+  if (anchorSibling) {
+    rootEl.children.splice(rootEl.children.indexOf(anchorSibling.container), 0, el);
+  } else {
+    rootEl.children.push(el);
+  }
+}
+
 /** Same test the parser uses for `GraphNode.isHumanAnnotation`. */
 function isHumanAnnotationHandle(handles: CellHandle[], handle: CellHandle): boolean {
   if (handle.cell.attrs.vertex !== '1') return false;
@@ -1593,9 +1721,11 @@ export function applyGraphPatchToXml(
           );
 
         const isDraft = nodeOp.proposal ?? patch.mode === 'draft';
+        const isZoneLike =
+          isZoneLikeKind(nodeOp.kind) || isZoneLikeKind(inferNodeKindFromStyle(nodeOp.style));
         let style = nodeOp.style ?? preset.style;
         if (isDraft) {
-          style = applyDraftStyle(style, false);
+          style = applyDraftStyle(style, false, isZoneLike);
         }
         if (nodeOp.stylePatch) {
           style = mergeStyle(style, nodeOp.stylePatch);
@@ -1644,6 +1774,7 @@ export function applyGraphPatchToXml(
         const needsWrapper =
           isDraft || hasAnyMetadata(mergedMeta) || Boolean(nodeOp.kind);
 
+        let insertedEl: XmlElementNode;
         if (needsWrapper) {
           const wrapper: XmlElementNode = {
             type: 'element',
@@ -1657,11 +1788,18 @@ export function applyGraphPatchToXml(
           if (nodeOp.kind) wrapper.attrs.qbotdraw_kind = nodeOp.kind;
           if (isDraft) wrapper.attrs.qbotdraw_proposal = '1';
           writeMetadataToWrapper(wrapper, mergedMeta);
-          page.rootEl.children.push(wrapper);
+          insertedEl = wrapper;
         } else {
           cellEl.attrs = { id, value: nodeOp.label, ...cellEl.attrs };
-          page.rootEl.children.push(cellEl);
+          insertedEl = cellEl;
         }
+        placeElementWithZOrder(page.rootEl, insertedEl, {
+          parentId,
+          zOrder: nodeOp.zOrder,
+          isZoneLike,
+          geometry: { x: pos.x, y: pos.y, width, height },
+          selfId: id,
+        });
 
         createdIds.push(id);
         affectedPages.add(page.id);
@@ -1711,6 +1849,15 @@ export function applyGraphPatchToXml(
           const wrapper = promoteCellToObject(page.rootEl, handle);
           if (updateOp.kind) wrapper.attrs.qbotdraw_kind = updateOp.kind;
           writeMetadataToWrapper(wrapper, updateOp.metadata);
+        }
+        if (updateOp.zOrder !== undefined) {
+          placeElementWithZOrder(page.rootEl, handle.container, {
+            parentId: handle.cell.attrs.parent ?? '1',
+            zOrder: updateOp.zOrder,
+            isZoneLike: isZoneLikeHandle(handle),
+            geometry: getGeometry(handle.cell),
+            selfId: handle.id,
+          });
         }
         affectedPages.add(page.id);
         appliedOps++;

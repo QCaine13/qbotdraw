@@ -146,8 +146,8 @@ const GRAPH_PATCH_INSTRUCTIONS = `You MUST reply with a single JSON object (no m
     "mode": "draft",
     "ops": [
       // Allowed ops:
-      // { "op": "add_node", "id": "n-cache", "label": "Redis Cache", "kind": "database|service|queue|actor|decision|note|group|process|generic", "nearNodeId": "<existing-id>", "direction": "right|down|left|up", "proposal": true, "proposalId": "prop-1", "metadata": { "status": "draft", "spec": "...", "code_ref": "..." } }
-      // { "op": "update_node", "id": "<existing-id>", "label": "...", "metadata": { ... } }
+      // { "op": "add_node", "id": "n-cache", "label": "Redis Cache", "kind": "database|service|queue|actor|decision|note|group|process|generic", "nearNodeId": "<existing-id>", "direction": "right|down|left|up", "zOrder": "back|front", "proposal": true, "proposalId": "prop-1", "metadata": { "status": "draft", "spec": "...", "code_ref": "..." } }
+      // { "op": "update_node", "id": "<existing-id>", "label": "...", "zOrder": "back|front", "metadata": { ... } }
       // { "op": "delete_node", "id": "<existing-id>" }
       // { "op": "add_edge", "source": "<id>", "target": "<id>", "label": "...", "proposal": true, "proposalId": "prop-1" }
       // { "op": "update_edge", "id": "<id>", "label": "..." }
@@ -157,6 +157,7 @@ const GRAPH_PATCH_INSTRUCTIONS = `You MUST reply with a single JSON object (no m
     ]
   }
 }
+For background partitions/zones grouping existing nodes, set "kind": "group" and "zOrder": "back" with a light/translucent fill (e.g. pastel fillColor or fillOpacity=30) so they do not cover nodes/edges.
 NEVER emit raw Draw.io XML. Only emit GraphPatch JSON.`;
 
 const REVIEW_INSTRUCTIONS = `You are reviewing a Draw.io architecture diagram. Reply with a single JSON object:
