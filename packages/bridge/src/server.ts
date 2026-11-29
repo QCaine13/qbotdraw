@@ -9,6 +9,9 @@ import {
   buildHumanAnnotationStyle,
   buildHumanConnectorStyle,
   CanvasApplyPatchParamsSchema,
+  CanvasExportFormat,
+  CanvasExportParams,
+  CanvasExportResultSchema,
   CanvasHighlightParams,
   CanvasSelectionChangedParamsSchema,
   CanvasSetLayerVisibilityParamsSchema,
@@ -27,6 +30,7 @@ import {
   HelloParamsSchema,
   makeRpcError,
   makeRpcNotification,
+  makeRpcRequest,
   makeRpcResult,
   PagesCompareParamsSchema,
   ProposalDecisionParamsSchema,
@@ -39,6 +43,7 @@ import {
   RPC_METHODS,
   RpcId,
   RpcRequestEnvelope,
+  RpcResponseEnvelope,
   WelcomeResult,
   WsMessageSchema,
 } from '@qbotdraw/protocol';
@@ -70,7 +75,7 @@ import {
   loadBridgeConfig,
   sanitizeErrorMessage,
 } from './config.js';
-import { McpServerHandler } from './mcp.js';
+import { McpExportImageOutcome, McpServerHandler } from './mcp.js';
 
 export interface BridgeServerOptions {
   config?: BridgeConfigOverrides;
@@ -95,6 +100,34 @@ interface ClientSession {
   authenticated: boolean;
   clientId?: string;
   frontendMode?: string;
+  /** Last time this client sent the Bridge a request or notification (ms epoch). */
+  lastActiveAt: number;
+  /** Monotonic tie-breaker for clients active within the same millisecond. */
+  activitySeq: number;
+}
+
+/** A Bridge -> client JSON-RPC request waiting for that client's response. */
+interface PendingClientRequest {
+  session: ClientSession;
+  method: string;
+  resolve: (result: unknown) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+/** Frontend modes that embed a real Draw.io editor and can answer `canvas.export`. */
+const EXPORT_CAPABLE_FRONTENDS: ReadonlySet<string> = new Set([
+  'embed-workbench',
+  'self-hosted-plugin',
+]);
+
+const MAX_EXPORT_FAILURE_REASON_CHARS = 140;
+
+function clipReason(reason: string): string {
+  const flat = reason.replace(/\s+/g, ' ').trim();
+  return flat.length > MAX_EXPORT_FAILURE_REASON_CHARS
+    ? `${flat.slice(0, MAX_EXPORT_FAILURE_REASON_CHARS - 1)}…`
+    : flat;
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -169,6 +202,8 @@ export class BridgeServer {
   private readonly server: http.Server;
   private readonly wss: WebSocketServer;
   private readonly clients = new Set<ClientSession>();
+  private readonly pendingClientRequests = new Map<string, PendingClientRequest>();
+  private activityCounter = 0;
   private mcpConnected = false;
   private listeningPort?: number;
 
@@ -210,6 +245,7 @@ export class BridgeServer {
         onHighlightCells: (params) => {
           this.broadcastNotification(RPC_METHODS.CANVAS_HIGHLIGHT, params);
         },
+        onExportImage: (pageId, format) => this.exportPageViaFrontend(pageId, format),
         onClientActivity: () => {
           if (!this.mcpConnected) {
             this.mcpConnected = true;
@@ -345,6 +381,7 @@ export class BridgeServer {
   async stop(): Promise<void> {
     this.store.stopWatching();
     this.mcpHandler.close();
+    this.rejectPendingClientRequests(() => true, 'the Bridge is shutting down');
     for (const client of this.clients) {
       try {
         client.ws.close(1001, 'Bridge shutting down');
@@ -705,6 +742,8 @@ export class BridgeServer {
       id: crypto.randomUUID(),
       ws,
       authenticated,
+      lastActiveAt: Date.now(),
+      activitySeq: ++this.activityCounter,
     };
     this.clients.add(session);
     this.broadcastStatus();
@@ -725,8 +764,124 @@ export class BridgeServer {
 
     ws.on('close', () => {
       this.clients.delete(session);
+      this.rejectPendingClientRequests(
+        (pending) => pending.session === session,
+        'the Draw.io frontend disconnected before answering',
+      );
       this.broadcastStatus();
     });
+  }
+
+  /**
+   * Sends a JSON-RPC request to ONE client and resolves with its `result`. Rejects on a
+   * JSON-RPC error reply, on timeout, or when that client disconnects first. Only the
+   * client that was asked can settle the request.
+   */
+  private requestClient(
+    session: ClientSession,
+    method: string,
+    params: unknown,
+    timeoutMs: number,
+  ): Promise<unknown> {
+    return new Promise<unknown>((resolve, reject) => {
+      if (session.ws.readyState !== WebSocket.OPEN) {
+        reject(new Error('the Draw.io frontend is not connected'));
+        return;
+      }
+      const id = `bridge-${crypto.randomUUID()}`;
+      const timer = setTimeout(() => {
+        this.pendingClientRequests.delete(id);
+        reject(new Error(`the Draw.io frontend did not answer within ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.pendingClientRequests.set(id, { session, method, resolve, reject, timer });
+      try {
+        session.ws.send(JSON.stringify(makeRpcRequest(id, method, params)));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingClientRequests.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  private settleClientResponse(session: ClientSession, msg: RpcResponseEnvelope): void {
+    if (typeof msg.id !== 'string') return;
+    const pending = this.pendingClientRequests.get(msg.id);
+    if (!pending || pending.session !== session) return;
+    this.pendingClientRequests.delete(msg.id);
+    clearTimeout(pending.timer);
+    if (msg.error) {
+      pending.reject(new Error(msg.error.message));
+    } else {
+      pending.resolve(msg.result);
+    }
+  }
+
+  private rejectPendingClientRequests(
+    match: (pending: PendingClientRequest) => boolean,
+    reason: string,
+  ): void {
+    for (const [id, pending] of this.pendingClientRequests) {
+      if (!match(pending)) continue;
+      this.pendingClientRequests.delete(id);
+      clearTimeout(pending.timer);
+      pending.reject(new Error(reason));
+    }
+  }
+
+  /**
+   * Live export for the `export_canvas_image` MCP tool: asks connected Draw.io frontends
+   * (most recently active first) to render `pageId` and returns the image, or
+   * `{ unavailable }` so the tool falls back to the Bridge-rendered preview. The whole
+   * attempt shares one `exportTimeoutMs` budget, and a reply is only accepted when the
+   * frontend confirms it rendered exactly the requested page and format.
+   */
+  async exportPageViaFrontend(
+    pageId: string | undefined,
+    format: CanvasExportFormat,
+  ): Promise<McpExportImageOutcome> {
+    if (!pageId) return { unavailable: 'no page was specified' };
+    const candidates = [...this.clients]
+      .filter(
+        (client) =>
+          client.authenticated &&
+          client.frontendMode !== undefined &&
+          EXPORT_CAPABLE_FRONTENDS.has(client.frontendMode) &&
+          client.ws.readyState === WebSocket.OPEN,
+      )
+      .sort((a, b) => b.lastActiveAt - a.lastActiveAt || b.activitySeq - a.activitySeq);
+    if (candidates.length === 0) {
+      return { unavailable: 'no Draw.io frontend is connected to the Bridge' };
+    }
+
+    const timeoutMs = this.config.exportTimeoutMs;
+    const deadline = Date.now() + timeoutMs;
+    let reason = `the Draw.io frontend did not answer within ${timeoutMs}ms`;
+    for (const client of candidates) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      try {
+        const params: CanvasExportParams = { pageId, format };
+        const raw = await this.requestClient(client, RPC_METHODS.CANVAS_EXPORT, params, remaining);
+        const parsed = CanvasExportResultSchema.safeParse(raw);
+        if (!parsed.success) {
+          reason = 'the Draw.io frontend returned an invalid export result';
+          continue;
+        }
+        if (parsed.data.pageId !== pageId || parsed.data.format !== format) {
+          reason = 'the Draw.io frontend rendered a different page or format than requested';
+          continue;
+        }
+        return { mimeType: parsed.data.mimeType, data: parsed.data.data };
+      } catch (err) {
+        const message = sanitizeErrorMessage(err, this.getAllSecrets());
+        // A timeout reports the whole budget, not the slice left for the last client.
+        reason = /did not answer within/.test(message)
+          ? `the Draw.io frontend did not answer within ${timeoutMs}ms`
+          : clipReason(message);
+      }
+    }
+    return { unavailable: reason };
   }
 
   private sendToClient(session: ClientSession, payload: unknown): void {
@@ -778,9 +933,13 @@ export class BridgeServer {
 
     const msg = validated.data;
     if (!('method' in msg)) {
-      // Response from plugin (e.g. to a Bridge->Plugin request)
+      // Response from plugin to a Bridge->Plugin request (e.g. `canvas.export`)
+      this.settleClientResponse(session, msg);
       return;
     }
+
+    session.lastActiveAt = Date.now();
+    session.activitySeq = ++this.activityCounter;
 
     const isRequest = 'id' in msg;
     const reqId = isRequest ? (msg as RpcRequestEnvelope).id : undefined;

@@ -3,12 +3,16 @@ import {
   buildHumanAnnotationStyle,
   buildHumanConnectorStyle,
   CanvasApplyPatchParamsSchema,
+  CanvasExportParams,
+  CanvasExportParamsSchema,
+  CanvasExportResult,
   CanvasHighlightParams,
   CanvasHighlightParamsSchema,
   CanvasSelectParamsSchema,
   CanvasSetLayerVisibilityParamsSchema,
   CanvasSyncParamsSchema,
   cleanHumanAnnotationLabel,
+  encodeXmlAttr,
   EmbedPluginMessage,
   EmbedPluginMessageSchema,
   HUMAN_ANNOTATION_KIND,
@@ -18,6 +22,10 @@ import {
   HumanAnnotationState,
   RPC_METHODS,
 } from '@qbotdraw/protocol';
+import {
+  buildCanvasExportResult,
+  DEFAULT_EXPORT_BACKGROUND,
+} from '../shared/export-helpers.js';
 import { BridgeWsClient, WebSocketFactory } from '../shared/ws-client.js';
 
 /**
@@ -135,6 +143,10 @@ export interface MxGraphLike {
   isEditing?: () => boolean;
   isCellVisible?: (cell: MxCellLike) => boolean;
   getCellStyle(cell: MxCellLike, resolve?: boolean): Record<string, string>;
+  /** Page background colour (`'none'` / undefined when the page declares none). */
+  background?: string | null;
+  /** Draw.io `Graph.prototype.getSvg(background, scale, border, nocrop, crisp, ignoreSelection, showText, imgExport, linkTarget, hasShadow, incExtFonts, theme)`. */
+  getSvg?: (...args: unknown[]) => unknown;
   addCellOverlay?: (cell: MxCellLike, overlay: unknown) => unknown;
   removeCellOverlay?: (cell: MxCellLike, overlay: unknown) => unknown;
   refresh?: (cell?: MxCellLike) => void;
@@ -146,6 +158,8 @@ export interface DrawioEditorLike {
   graph: MxGraphLike;
   getGraphXml?: () => Element | string;
   setGraphXml?: (node: Element | string) => void;
+  /** Draw.io `Editor.prototype.exportToCanvas(callback, width, imageCache, background, error, limitHeight, ignoreSelection, scale, transparentBackground, addShadow, converter, graph, border)`. */
+  exportToCanvas?: (...args: unknown[]) => void;
 }
 
 export interface DrawioUiLike {
@@ -155,6 +169,8 @@ export interface DrawioUiLike {
   removeListener?: (fn: (sender: unknown, evt: unknown) => void) => void;
   getFileData?: (forceXml?: boolean) => string;
   setFileData?: (xml: string) => void;
+  /** Shows layers as stored in the file for an export; returns a restore function. */
+  showGraphAsStored?: (graph: MxGraphLike) => () => void;
 }
 
 export interface DrawioHostWindowLike {
@@ -240,6 +256,136 @@ function readSelectedIds(graph: MxGraphLike): string[] {
     }
   }
   return Array.from(new Set(ids));
+}
+
+/** The active page id, or null when Draw.io does not expose one (never guessed). */
+function readActivePageId(ui: DrawioUiLike): string | null {
+  if (typeof ui.currentPage?.getId === 'function') {
+    return ui.currentPage.getId() || null;
+  }
+  if (typeof ui.currentPage?.id === 'string' && ui.currentPage.id) {
+    return ui.currentPage.id;
+  }
+  return null;
+}
+
+const PLUGIN_EXPORT_TIMEOUT_MS = 10000;
+const PLUGIN_EXPORT_BORDER = 8;
+
+/**
+ * Renders the ACTIVE page with the live Draw.io editor for the Bridge's `canvas.export`.
+ * The plugin draws from `ui.editor.graph`, which only ever holds the active page, so a
+ * request for any other page is refused (the Bridge then falls back to its own preview)
+ * rather than answered with the wrong page.
+ */
+export async function exportActivePageForBridge(
+  ui: DrawioUiLike,
+  params: CanvasExportParams,
+  mxUtilsRef?: { getXml?: (node: unknown) => string },
+): Promise<CanvasExportResult> {
+  const graph = ui.editor.graph;
+  const activePageId = readActivePageId(ui);
+  if (activePageId === null) {
+    throw new Error('Draw.io did not report its active page, so the export cannot be confirmed');
+  }
+  if (activePageId !== params.pageId) {
+    throw new Error(
+      `The Draw.io plugin renders its active page only, and page "${params.pageId}" is not active`,
+    );
+  }
+  const ownBackground =
+    typeof graph.background === 'string' && graph.background && graph.background !== 'none'
+      ? graph.background
+      : undefined;
+  const background = ownBackground ?? DEFAULT_EXPORT_BACKGROUND;
+  const restoreView =
+    typeof ui.showGraphAsStored === 'function' ? ui.showGraphAsStored(graph) : undefined;
+
+  let data: string;
+  try {
+    if (params.format === 'svg') {
+      if (typeof graph.getSvg !== 'function' || typeof mxUtilsRef?.getXml !== 'function') {
+        throw new Error('This Draw.io build cannot export SVG from a plugin');
+      }
+      const svgRoot = graph.getSvg(
+        background,
+        1,
+        PLUGIN_EXPORT_BORDER,
+        null,
+        null,
+        true,
+        null,
+        null,
+        null,
+        false,
+        null,
+        'light',
+      );
+      data = mxUtilsRef.getXml(svgRoot);
+    } else {
+      const exportToCanvas = ui.editor.exportToCanvas;
+      if (typeof exportToCanvas !== 'function') {
+        throw new Error('This Draw.io build cannot export PNG from a plugin');
+      }
+      data = await new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error(`Draw.io export (png) timed out after ${PLUGIN_EXPORT_TIMEOUT_MS}ms`)),
+          PLUGIN_EXPORT_TIMEOUT_MS,
+        );
+        const settle = (fn: () => void) => {
+          clearTimeout(timer);
+          fn();
+        };
+        try {
+          exportToCanvas.call(
+            ui.editor,
+            (canvas: { toDataURL(type: string): string }) => {
+              settle(() => {
+                try {
+                  resolve(canvas.toDataURL('image/png'));
+                } catch (err) {
+                  reject(err instanceof Error ? err : new Error(String(err)));
+                }
+              });
+            },
+            null,
+            null,
+            background,
+            (err?: unknown) => {
+              settle(() =>
+                reject(
+                  new Error(
+                    err instanceof Error ? err.message : 'Draw.io could not render the page to PNG',
+                  ),
+                ),
+              );
+            },
+            null,
+            true,
+            1,
+            false,
+            false,
+            null,
+            graph,
+            PLUGIN_EXPORT_BORDER,
+          );
+        } catch (err) {
+          settle(() => reject(err instanceof Error ? err : new Error(String(err))));
+        }
+      });
+    }
+  } finally {
+    restoreView?.();
+  }
+
+  // The plugin drew from the active page's own graph, so that page is what was rendered.
+  return buildCanvasExportResult(params, {
+    data,
+    format: params.format,
+    xml: `<mxfile><diagram id="${encodeXmlAttr(activePageId)}"/></mxfile>`,
+    currentPageIndex: 0,
+    ...(typeof graph.view?.scale === 'number' ? { viewScale: graph.view.scale } : {}),
+  });
 }
 
 function readCurrentXml(
@@ -1196,6 +1342,9 @@ export function installQbotDrawPlugin(
           writeXmlToUi(ui, nextXml, mxUtilsRef);
           revision = parsed.revision ?? revision + 1;
           return { ok: true, revision };
+        }
+        case RPC_METHODS.CANVAS_EXPORT: {
+          return exportActivePageForBridge(ui, CanvasExportParamsSchema.parse(params), mxUtilsRef);
         }
         case RPC_METHODS.CANVAS_HIGHLIGHT: {
           const parsed = CanvasHighlightParamsSchema.parse(params);

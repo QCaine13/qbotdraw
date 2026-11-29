@@ -217,7 +217,7 @@ timeout_secs = 60
 | `get_selection_context` | `true` | 获取当前选中节点/连线 + 一跳邻居 + `<object>` 元数据 |
 | `list_pages` | `true` | 列出所有 `<diagram>` 页面及其节点/连线/图层统计 |
 | `get_review_notes` | `true` | 读取已有评审批注（可按页面或 Agent 过滤） |
-| `export_canvas_image` | `true` | 返回由 Bridge 渲染的简化 SVG 预览（实时 Draw.io / PNG 导出尚未接入） |
+| `export_canvas_image` | `true` | 返回已连接 Draw.io 前端的真实渲染图（PNG 或 SVG，`renderer: drawio`）；无前端应答时回退为 Bridge 渲染的简化 SVG 预览（`renderer: bridge-preview`） |
 | `propose_patch` | `false` | 强制以虚线草稿模式（`draft`）应用 `GraphPatch`（建议填写 `patch.summary` 说明改图目的） |
 | `apply_patch` | `false` | 以确认态应用 `GraphPatch`（`mode` 默认 `direct`；如结构修改或新增对比页面） |
 | `add_review_note` | `false` | 向独立批注图层 `layer-review-<agent>` 写入带严重级别的评审意见 |
@@ -234,6 +234,7 @@ timeout_secs = 60
 | **Bridge 服务** | `QBOTDRAW_HOST`, `QBOTDRAW_PORT` | `127.0.0.1`, `17734` |
 | **Bridge 鉴权** | `QBOTDRAW_BRIDGE_TOKEN`, `QBOTDRAW_MCP_BEARER_TOKEN` | 可选 Bearer 校验（兼容 `QBOTDRAW_MCP_TOKEN`） |
 | **画布与插件** | `QBOTDRAW_FILE`, `QBOTDRAW_DRAWIO_WEB_DIR`, `QBOTDRAW_DRAWIO_CLI` | 可选 `.drawio` 同步路径、自托管 Draw.io 静态目录、桌面 CLI |
+| **实时导出** | `QBOTDRAW_EXPORT_TIMEOUT_MS` | `5000` — `export_canvas_image` 等待 Draw.io 前端应答的时长，超时后回退为 Bridge 预览 |
 | **ChatGPT / OpenAI** | `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL` | `https://api.openai.com/v1`, `gpt-4.1` |
 | **Claude / Anthropic** | `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL` | `https://api.anthropic.com`, `claude-sonnet-4-5` |
 | **DeepSeek** | `DEEPSEEK_API_KEY`, `DEEPSEEK_BASE_URL` | `https://api.deepseek.com/v1` |

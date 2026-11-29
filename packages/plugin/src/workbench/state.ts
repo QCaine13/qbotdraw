@@ -5,6 +5,9 @@ import {
   CanvasApplyPatchParamsSchema,
   CanvasConflictEvent,
   CanvasConflictEventSchema,
+  CanvasExportParams,
+  CanvasExportParamsSchema,
+  CanvasExportResult,
   CanvasHighlightParams,
   CanvasHighlightParamsSchema,
   CanvasSelectionChangedParamsSchema,
@@ -40,6 +43,11 @@ import {
   WelcomeResult,
 } from '@qbotdraw/protocol';
 import { BridgeWsClient, ConnectionStatus } from '../shared/ws-client.js';
+import {
+  buildCanvasExportResult,
+  findPageBackground,
+  PageExportObservation,
+} from '../shared/export-helpers.js';
 import {
   clearReviewLayerInXml,
   createDemoArchitectureXml,
@@ -120,6 +128,12 @@ export interface CanvasSyncBridge {
   selectCells?: (ids: string[], center?: boolean) => void;
   setLayerVisibility?: (layerId: string, visible: boolean) => void;
   requestExport?: (format?: 'png' | 'svg') => Promise<string>;
+  /** Renders one page with the live Draw.io editor for the Bridge's `canvas.export`. */
+  requestPageExport?: (
+    format: 'png' | 'svg',
+    pageId: string,
+    options?: { background?: string },
+  ) => Promise<PageExportObservation>;
   requestXml?: () => Promise<string | null>;
 }
 
@@ -1562,6 +1576,34 @@ export class WorkbenchStateController {
     );
   }
 
+  /**
+   * Answers the Bridge's `canvas.export` with a real Draw.io render of one page.
+   * Throws (-> JSON-RPC error -> Bridge falls back to its own preview) whenever the
+   * live canvas cannot be shown to match exactly the requested page.
+   */
+  private async exportPageForBridge(params: CanvasExportParams): Promise<CanvasExportResult> {
+    if (!this.canvasBridge?.requestPageExport) {
+      throw new Error('Canvas export is unavailable');
+    }
+    if (this.state.offlineFallback) {
+      throw new Error('Draw.io is offline (fallback canvas), so there is no live render');
+    }
+    if (this.state.inspectedProposalId !== null && !this.state.nativePluginActive) {
+      // The iframe currently shows a transient proposal spotlight, not the saved canvas.
+      throw new Error('A proposal preview is on screen, so the live canvas is not the saved one');
+    }
+    if (this.state.snapshot && !this.state.snapshot.pages.some((p) => p.id === params.pageId)) {
+      throw new Error(`The open diagram has no page "${params.pageId}"`);
+    }
+    const background = findPageBackground(this.state.xml, params.pageId);
+    const observed = await this.canvasBridge.requestPageExport(
+      params.format,
+      params.pageId,
+      background ? { background } : {},
+    );
+    return buildCanvasExportResult(params, observed);
+  }
+
   async handleInboundRpc(method: string, params: unknown): Promise<unknown> {
     switch (method) {
       case RPC_METHODS.CANVAS_GET_SNAPSHOT: {
@@ -1574,16 +1616,8 @@ export class WorkbenchStateController {
         };
       }
 
-      case 'canvas.export_image': {
-        const format =
-          typeof params === 'object' && params !== null && (params as { format?: string }).format === 'svg'
-            ? 'svg'
-            : 'png';
-        if (!this.canvasBridge?.requestExport) {
-          throw new Error('Canvas export is unavailable');
-        }
-        const dataUrl = await this.canvasBridge.requestExport(format);
-        return { dataUrl, format };
+      case RPC_METHODS.CANVAS_EXPORT: {
+        return this.exportPageForBridge(CanvasExportParamsSchema.parse(params));
       }
 
       case RPC_METHODS.CANVAS_APPLY_PATCH: {

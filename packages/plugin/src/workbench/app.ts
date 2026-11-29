@@ -147,6 +147,8 @@ async function bootstrapWorkbench(): Promise<void> {
         }
       },
       requestExport: (format) => embedBridge.requestExport(format),
+      requestPageExport: (format, pageId, options) =>
+        embedBridge.requestPageExport(format, pageId, options),
       requestXml: () => embedBridge.requestCurrentXml(),
     },
   });

@@ -218,7 +218,7 @@ Enable `mcp.qbotdraw.*` on the desired bots in `qbot`. Read-only tools carry `an
 | `get_selection_context` | `true` | Return currently selected nodes/edges + 1-hop neighbors + `<object>` metadata |
 | `list_pages` | `true` | List all `<diagram>` pages with node/edge/layer counts |
 | `get_review_notes` | `true` | Read existing review notes, optionally filtered by page or agent |
-| `export_canvas_image` | `true` | Return a simplified Bridge-rendered SVG preview (live Draw.io / PNG export is not wired yet) |
+| `export_canvas_image` | `true` | Return the connected Draw.io frontend's real render of a page (PNG or SVG, `renderer: drawio`); falls back to a simplified Bridge-rendered SVG preview (`renderer: bridge-preview`) when no frontend answers |
 | `propose_patch` | `false` | Apply a non-destructive `GraphPatch` forced into `draft` mode (with `patch.summary` purpose) |
 | `apply_patch` | `false` | Apply a `GraphPatch` as confirmed elements (`mode` defaults to `direct`; e.g. structural edits or `add_page`) |
 | `add_review_note` | `false` | Attach a severity-tagged review note & connector on `layer-review-<agent>` |
@@ -235,6 +235,7 @@ Enable `mcp.qbotdraw.*` on the desired bots in `qbot`. Read-only tools carry `an
 | **Bridge Server** | `QBOTDRAW_HOST`, `QBOTDRAW_PORT` | `127.0.0.1`, `17734` |
 | **Bridge Auth** | `QBOTDRAW_BRIDGE_TOKEN`, `QBOTDRAW_MCP_BEARER_TOKEN` | Optional bearer tokens (`QBOTDRAW_MCP_TOKEN` alias supported) |
 | **Canvas Host** | `QBOTDRAW_FILE`, `QBOTDRAW_DRAWIO_WEB_DIR`, `QBOTDRAW_DRAWIO_CLI` | Optional `.drawio` sync path, self-hosted Draw.io dir, desktop CLI |
+| **Live Export** | `QBOTDRAW_EXPORT_TIMEOUT_MS` | `5000` — how long `export_canvas_image` waits for a Draw.io frontend before falling back to the Bridge preview |
 | **ChatGPT / OpenAI** | `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL` | `https://api.openai.com/v1`, `gpt-4.1` |
 | **Claude / Anthropic** | `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL` | `https://api.anthropic.com`, `claude-sonnet-4-5` |
 | **DeepSeek** | `DEEPSEEK_API_KEY`, `DEEPSEEK_BASE_URL` | `https://api.deepseek.com/v1` |

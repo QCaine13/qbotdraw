@@ -340,6 +340,48 @@ export const CanvasSetLayerVisibilityParamsSchema = z.object({
 });
 export type CanvasSetLayerVisibilityParams = z.infer<typeof CanvasSetLayerVisibilityParamsSchema>;
 
+/** Image formats a Draw.io frontend can render for the Bridge (`canvas.export`). */
+export const CanvasExportFormatSchema = z.enum(['png', 'svg']);
+export type CanvasExportFormat = z.infer<typeof CanvasExportFormatSchema>;
+
+export const CANVAS_EXPORT_MIME_TYPES = {
+  png: 'image/png',
+  svg: 'image/svg+xml',
+} as const satisfies Record<CanvasExportFormat, string>;
+
+/**
+ * Bridge -> Plugin request (`canvas.export`): render one page with the real Draw.io
+ * engine. Sent to a single connected frontend as a JSON-RPC request; the frontend
+ * answers with `CanvasExportResultSchema`, or with a JSON-RPC error when it cannot
+ * render exactly that page (editor not ready, unknown page, or the page is not the
+ * active one for a format Draw.io can only render from the active page).
+ */
+export const CanvasExportParamsSchema = z.object({
+  pageId: z.string().min(1),
+  format: CanvasExportFormatSchema.default('png'),
+});
+export type CanvasExportParams = z.infer<typeof CanvasExportParamsSchema>;
+
+/**
+ * Reply to `canvas.export`. `pageId` is the page the frontend confirmed it rendered;
+ * `data` is plain base64 (no `data:<mime>;base64,` prefix).
+ */
+export const CanvasExportResultSchema = z
+  .object({
+    pageId: z.string().min(1),
+    format: CanvasExportFormatSchema,
+    mimeType: z.enum(['image/png', 'image/svg+xml']),
+    data: z
+      .string()
+      .min(1)
+      .regex(/^[A-Za-z0-9+/]+={0,2}$/, 'data must be plain base64 without a data: URL prefix'),
+  })
+  .refine((value) => value.mimeType === CANVAS_EXPORT_MIME_TYPES[value.format], {
+    message: 'mimeType does not match format',
+    path: ['mimeType'],
+  });
+export type CanvasExportResult = z.infer<typeof CanvasExportResultSchema>;
+
 export const ChatDeltaEventSchema = z.object({
   requestId: z.string().min(1),
   threadId: z.string().optional(),
@@ -435,6 +477,8 @@ export const RPC_METHODS = {
   CANVAS_HIGHLIGHT: 'canvas.highlight',
   CANVAS_SELECT: 'canvas.select',
   CANVAS_SET_LAYER_VISIBILITY: 'canvas.set_layer_visibility',
+  /** Request answered by one frontend with a real Draw.io render of a page. */
+  CANVAS_EXPORT: 'canvas.export',
 
   // Server -> Client Notifications
   CANVAS_CONFLICT: 'canvas.conflict',

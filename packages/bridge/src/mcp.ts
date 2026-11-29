@@ -46,12 +46,21 @@ export interface McpToolCallResult {
   isError?: boolean;
 }
 
+/**
+ * Outcome of a live Draw.io export attempt: the rendered image (plain base64), or
+ * `{ unavailable }` / `undefined` to make the tool fall back to the Bridge preview.
+ */
+export type McpExportImageOutcome =
+  | { mimeType: string; data: string }
+  | { unavailable: string }
+  | undefined;
+
 export interface McpServerHooks {
   onHighlightCells?: (params: CanvasHighlightParams) => void;
   onExportImage?: (
     pageId: string | undefined,
     format: 'png' | 'svg',
-  ) => Promise<{ mimeType: string; data: string } | undefined>;
+  ) => Promise<McpExportImageOutcome>;
   onClientActivity?: () => void;
   getSecrets?: () => Iterable<string>;
 }
@@ -566,10 +575,26 @@ export class McpServerHandler {
           const requestedFormat = input.format ?? 'png';
           // Validate before rendering: renderFallbackSvg silently falls back to the first page.
           const { page } = this.resolvePage(input.pageId);
-          let renderer: 'drawio' | 'bridge-preview' = 'drawio';
-          let exported = await this.hooks.onExportImage?.(page.id, requestedFormat);
+          let fallbackReason: string | undefined;
+          let exported: { mimeType: string; data: string } | undefined;
+          let live: McpExportImageOutcome;
+          try {
+            live = await this.hooks.onExportImage?.(page.id, requestedFormat);
+          } catch (err) {
+            live = { unavailable: sanitizeErrorMessage(err, this.hooks.getSecrets?.() ?? []) };
+          }
+          if (live && 'data' in live) {
+            if (live.data.length > MAX_MCP_IMAGE_BASE64_CHARS) {
+              fallbackReason = `the Draw.io ${requestedFormat.toUpperCase()} render is too large for an MCP result (${live.data.length} > ${MAX_MCP_IMAGE_BASE64_CHARS} base64 chars)`;
+            } else {
+              exported = live;
+            }
+          } else {
+            fallbackReason = live?.unavailable ?? 'no Draw.io frontend is connected to the Bridge';
+          }
+
+          const renderer: 'drawio' | 'bridge-preview' = exported ? 'drawio' : 'bridge-preview';
           if (!exported) {
-            renderer = 'bridge-preview';
             const svg = this.store.renderFallbackSvg(page.id);
             exported = {
               mimeType: 'image/svg+xml',
@@ -583,7 +608,7 @@ export class McpServerHandler {
           }
           const text =
             renderer === 'bridge-preview'
-              ? `Live Draw.io export is unavailable; returning a simplified SVG preview rendered by the Bridge for page "${page.name}" (${page.id}).${requestedFormat === 'png' ? ' PNG is not available in this mode.' : ''}`
+              ? `Live Draw.io export is unavailable (${fallbackReason}); returning a simplified SVG preview rendered by the Bridge for page "${page.name}" (${page.id}).${requestedFormat === 'png' ? ' PNG is not available in this mode.' : ''}`
               : `Exported page "${page.name}" (${page.id}) as ${exported.mimeType} via Draw.io (${exported.data.length} base64 chars).`;
           return {
             content: [
@@ -600,6 +625,7 @@ export class McpServerHandler {
               requestedFormat,
               mimeType: exported.mimeType,
               base64Length: exported.data.length,
+              ...(renderer === 'bridge-preview' && fallbackReason ? { fallbackReason } : {}),
             },
           };
         }

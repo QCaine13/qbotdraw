@@ -3,6 +3,10 @@ import {
   EmbedPluginMessage,
   EmbedPluginMessageSchema,
 } from '@qbotdraw/protocol';
+import {
+  DEFAULT_EXPORT_BACKGROUND,
+  PageExportObservation,
+} from '../shared/export-helpers.js';
 
 export const DEFAULT_DRAWIO_EMBED_URL =
   'https://embed.diagrams.net/?embed=1&proto=json&spin=1&ui=min&libraries=1&configure=1&lang=zh';
@@ -57,11 +61,22 @@ export interface EmbedBridgeOptions {
 }
 
 interface PendingExport {
-  resolve: (dataUrl: string) => void;
+  resolve: (dataUrl: string, payload: DrawioEmbedEvent) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
   format: string;
+  /** Correlation token echoed back by Draw.io in `payload.message` (page exports only). */
+  exportId?: string;
 }
+
+export interface PageExportOptions {
+  /** Background used when the page declares none (default white). */
+  background?: string;
+  timeoutMs?: number;
+}
+
+/** Key Draw.io echoes back inside `message`, used to pair an export reply with its request. */
+const EXPORT_ID_KEY = 'qbotdrawExportId';
 
 export function extractXmlFromExportPayload(payload: DrawioEmbedEvent): string | null {
   const tryDecode = (raw: unknown): string | null => {
@@ -123,6 +138,7 @@ export class EmbedBridgeController {
   private nativePluginDetected = false;
   private loadTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingExports: PendingExport[] = [];
+  private nextExportId = 1;
   private attached = false;
 
   private readonly boundOnMessage: (ev: { data: unknown; origin?: string; source?: unknown }) => void;
@@ -265,6 +281,71 @@ export class EmbedBridgeController {
         format,
         xml: this.currentXml,
         spinKey: 'exporting',
+      });
+      if (!sent) {
+        clearTimeout(timer);
+        this.pendingExports = this.pendingExports.filter((p) => p.timer !== timer);
+        reject(new Error('Draw.io iframe contentWindow is unavailable'));
+      }
+    });
+  }
+
+  /**
+   * Renders ONE page with the real Draw.io engine for the Bridge (`canvas.export`).
+   *
+   * Unlike `requestExport`, this sends no `xml` (which would make Draw.io reload the
+   * file) and no spinner, names the page via `pageId`, and resolves with Draw.io's own
+   * file XML and selected page index so the caller can confirm which page was rendered:
+   * PNG honours `pageId` (falling back to the active page when the id is unknown),
+   * while SVG is always rendered from the active page.
+   */
+  requestPageExport(
+    format: 'png' | 'svg',
+    pageId: string,
+    options: PageExportOptions = {},
+  ): Promise<PageExportObservation> {
+    if (this.phase === 'offline_fallback') {
+      return Promise.reject(new Error('Export unavailable in offline fallback mode'));
+    }
+    if (this.phase !== 'ready') {
+      return Promise.reject(new Error('Draw.io editor is not ready yet'));
+    }
+    const timeoutMs = options.timeoutMs ?? 10000;
+    const background = options.background ?? DEFAULT_EXPORT_BACKGROUND;
+    const exportId = `page-export-${this.nextExportId++}`;
+
+    return new Promise<PageExportObservation>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingExports = this.pendingExports.filter((p) => p.timer !== timer);
+        reject(new Error(`Draw.io export (${format}) timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      this.pendingExports.push({
+        resolve: (data, payload) =>
+          resolve({
+            data,
+            format: typeof payload.format === 'string' ? payload.format : format,
+            ...(typeof payload.xml === 'string' ? { xml: payload.xml } : {}),
+            ...(typeof payload.currentPage === 'number'
+              ? { currentPageIndex: payload.currentPage }
+              : {}),
+            ...(typeof payload.scale === 'number' ? { viewScale: payload.scale } : {}),
+          }),
+        reject,
+        timer,
+        format,
+        exportId,
+      });
+
+      const sent = this.postDrawioAction({
+        action: 'export',
+        format,
+        pageId,
+        background,
+        scale: 1,
+        border: 8,
+        ...(format === 'png' ? { transparent: false } : { theme: 'light', embedImages: true }),
+        [EXPORT_ID_KEY]: exportId,
       });
       if (!sent) {
         clearTimeout(timer);
@@ -431,12 +512,24 @@ export class EmbedBridgeController {
         if (data) {
           this.callbacks.onExport?.(data, format);
         }
-        const idx = this.pendingExports.findIndex((p) => p.format === format);
-        const match = idx !== -1 ? this.pendingExports.splice(idx, 1)[0] : this.pendingExports.shift();
+        // Page exports are paired by the token Draw.io echoes back; a reply whose
+        // request already timed out is dropped instead of settling someone else's.
+        const echoed =
+          payload.message && typeof payload.message === 'object'
+            ? (payload.message as Record<string, unknown>)[EXPORT_ID_KEY]
+            : undefined;
+        let idx: number;
+        if (typeof echoed === 'string') {
+          idx = this.pendingExports.findIndex((p) => p.exportId === echoed);
+        } else {
+          idx = this.pendingExports.findIndex((p) => !p.exportId && p.format === format);
+          if (idx === -1) idx = this.pendingExports.findIndex((p) => !p.exportId);
+        }
+        const match = idx !== -1 ? this.pendingExports.splice(idx, 1)[0] : undefined;
         if (match) {
           clearTimeout(match.timer);
           if (data) {
-            match.resolve(data);
+            match.resolve(data, payload);
           } else {
             match.reject(new Error('Draw.io returned empty export payload'));
           }

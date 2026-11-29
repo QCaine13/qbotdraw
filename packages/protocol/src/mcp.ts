@@ -158,9 +158,9 @@ export const QBOTDRAW_MCP_TOOLS: readonly McpToolSpec[] = [
   },
   {
     name: 'export_canvas_image',
-    title: 'Export canvas preview',
+    title: 'Export canvas image',
     description:
-      'Return a visual preview of one page (pageId or the active page). Live Draw.io export is not wired yet: the Bridge currently always returns a simplified SVG preview it renders itself (structuredContent.renderer = bridge-preview); format png is not available in this mode.',
+      'Return an image of one page (pageId or the active page). When a Draw.io frontend (the Embed Workbench or the self-hosted plugin) is connected to the Bridge, this is the real Draw.io render: PNG by default, SVG with format svg, and structuredContent.renderer = drawio. Otherwise the Bridge returns a simplified SVG preview it renders itself (structuredContent.renderer = bridge-preview, mimeType image/svg+xml even when png was requested, with structuredContent.fallbackReason). That happens when no frontend is connected, it does not answer within a few seconds, the render is too large for an MCP result, or the page is not the one open in Draw.io and the format is svg (PNG can be rendered for any page from the Embed Workbench).',
     annotations: { readOnlyHint: true, idempotentHint: true },
   },
   {

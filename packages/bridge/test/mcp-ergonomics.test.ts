@@ -300,6 +300,33 @@ describe('MCP export_canvas_image honesty', () => {
     const res = await handler.callTool('export_canvas_image', {});
     expect(sc(res)).toMatchObject({ renderer: 'drawio', mimeType: 'image/png', requestedFormat: 'png' });
   });
+
+  it('explains why it fell back when the export hook cannot deliver', async () => {
+    const outcomes: Array<() => Promise<{ mimeType: string; data: string } | { unavailable: string } | undefined>> = [
+      async () => ({ unavailable: 'the Draw.io frontend did not answer within 5000ms' }),
+      async () => undefined,
+      async () => {
+        throw new Error('hook exploded');
+      },
+      async () => ({ mimeType: 'image/png', data: 'A'.repeat(1_400_001) }),
+    ];
+    const { handler } = setup({ onExportImage: async () => outcomes.shift()!() });
+    const reasons = [
+      'did not answer within 5000ms',
+      'no Draw.io frontend is connected',
+      'hook exploded',
+      'too large for an MCP result (1400001 > 1400000 base64 chars)',
+    ];
+    for (const reason of reasons) {
+      const res = await handler.callTool('export_canvas_image', { pageId: 'page-two' });
+      expect(res.isError).toBeUndefined();
+      expect(sc(res)).toMatchObject({ renderer: 'bridge-preview', mimeType: 'image/svg+xml', pageId: 'page-two' });
+      expect(sc<{ fallbackReason: string }>(res).fallbackReason).toContain(reason);
+      expect(text(res)).toContain('Live Draw.io export is unavailable');
+      expect(text(res).length).toBeLessThanOrEqual(380);
+      expect(res.content[1]).toMatchObject({ type: 'image', mimeType: 'image/svg+xml' });
+    }
+  });
 });
 
 describe('MCP patch modes and pages', () => {

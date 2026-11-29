@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 export const BRIDGE_VERSION = '0.1.0' as const;
 export const DEFAULT_HOST = '127.0.0.1' as const;
 export const DEFAULT_PORT = 17734 as const;
+/** How long `export_canvas_image` waits for a Draw.io frontend before falling back. */
+export const DEFAULT_EXPORT_TIMEOUT_MS = 5000 as const;
 
 export interface BridgeConfig {
   host: string;
@@ -16,6 +18,8 @@ export interface BridgeConfig {
   pluginDistDir: string;
   drawioWebDir?: string;
   drawioCli?: string;
+  /** Total budget (ms) for a live `canvas.export` round-trip to a Draw.io frontend. */
+  exportTimeoutMs: number;
 }
 
 export interface BridgeConfigOverrides {
@@ -27,6 +31,7 @@ export interface BridgeConfigOverrides {
   pluginDistDir?: string;
   drawioWebDir?: string;
   drawioCli?: string;
+  exportTimeoutMs?: number;
 }
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -71,9 +76,23 @@ export function loadBridgeConfig(
     }
   }
 
+  let exportTimeoutMs: number = DEFAULT_EXPORT_TIMEOUT_MS;
+  if (overrides.exportTimeoutMs !== undefined) {
+    exportTimeoutMs = overrides.exportTimeoutMs;
+  } else {
+    const rawTimeout = cleanEnvValue(env.QBOTDRAW_EXPORT_TIMEOUT_MS);
+    if (rawTimeout !== undefined) {
+      const parsed = Number(rawTimeout);
+      if (Number.isInteger(parsed) && parsed > 0 && parsed <= 60000) {
+        exportTimeoutMs = parsed;
+      }
+    }
+  }
+
   return {
     host,
     port,
+    exportTimeoutMs,
     bridgeToken: overrides.bridgeToken ?? cleanEnvValue(env.QBOTDRAW_BRIDGE_TOKEN),
     mcpBearerToken:
       overrides.mcpBearerToken ??
