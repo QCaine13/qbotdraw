@@ -739,7 +739,14 @@ export function installQbotDrawPlugin(
       const cell = graph.model.getCell(id);
       if (cell) cells.push(cell);
     }
-    graph.setSelectionCells?.(cells);
+    // mxGraphSelectionModel fires CHANGE even when the selection is identical, and
+    // every CHANGE is reported back to the host. Re-applying an unchanged
+    // selection would therefore echo forever between two connected frontends.
+    const current = new Set(readSelectedIds(graph));
+    const unchanged = current.size === cells.length && cells.every((cell) => current.has(cell.id));
+    if (!unchanged) {
+      graph.setSelectionCells?.(cells);
+    }
     if (center && cells[0]) {
       graph.scrollCellToVisible?.(cells[0], true);
     }

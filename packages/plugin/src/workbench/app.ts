@@ -85,7 +85,7 @@ async function bootstrapWorkbench(): Promise<void> {
         if (msg.type === 'qbotdraw:plugin_ready') {
           controller.setNativePluginActive(true);
         } else if (msg.type === 'qbotdraw:selection_changed') {
-          controller.setSelection(msg.selectedIds, { notifyBridge: true, pushToCanvas: false });
+          controller.setSelectionFromCanvas(msg.selectedIds);
         } else if (msg.type === 'qbotdraw:annotate_drag_hover') {
           onDragHoverUpdate?.(msg.targetId, msg.targetLabel);
         } else if (msg.type === 'qbotdraw:send_annotation_to_agent') {

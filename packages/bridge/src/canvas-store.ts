@@ -773,7 +773,14 @@ export class CanvasStore extends EventEmitter {
   reloadFromFile(): boolean {
     if (!this.filePath || !fs.existsSync(this.filePath)) return false;
     const content = fs.readFileSync(this.filePath, 'utf8').trim();
-    if (!content || content === this.xml || content === this.lastWrittenXml) {
+    // Compare trimmed on both sides: Draw.io's XML ends with a newline, so a
+    // one-sided trim made the Bridge's own save look like an external edit and
+    // reloaded every connected editor after each change.
+    if (
+      !content ||
+      content === this.xml.trim() ||
+      content === this.lastWrittenXml?.trim()
+    ) {
       return false;
     }
     try {

@@ -9,6 +9,7 @@ import {
   makeRpcRequest,
   RPC_METHODS,
 } from '@qbotdraw/protocol';
+import { CanvasStore } from '../src/canvas-store.js';
 import { BridgeServer, createBridgeServer } from '../src/server.js';
 
 const servers: BridgeServer[] = [];
@@ -483,5 +484,33 @@ describe('BridgeServer WebSocket, CanvasStore, File Sync & Security', () => {
 
     ws1.close();
     ws2.close();
+  });
+  it('does not mistake its own save for an external edit when the XML ends with a newline', () => {
+    const dir = makeTempDir();
+    const diagramPath = path.join(dir, 'self-write.drawio');
+    const store = new CanvasStore({ filePath: diagramPath });
+    const reloads: number[] = [];
+    store.on('file_reload', (evt: { revision: number }) => reloads.push(evt.revision));
+
+    // Draw.io serialises with a trailing newline; the Bridge saves it verbatim.
+    const xml = `${createEmptyMxFileXml('Page-1', 'page-1').trim()}\n`;
+    const synced = store.syncFromClient({ xml, activePageId: 'page-1', selectedIds: [], revision: 1 });
+    expect(synced.accepted).toBe(true);
+    expect(fs.readFileSync(diagramPath, 'utf8')).toBe(xml);
+    const revisionAfterSync = store.getRevision();
+
+    // The watcher fires for the Bridge's own write: nothing to reload.
+    expect(store.reloadFromFile()).toBe(false);
+    expect(reloads).toEqual([]);
+    expect(store.getRevision()).toBe(revisionAfterSync);
+
+    // A real external edit is still picked up.
+    const external = xml.replace('Page-1', 'Renamed externally');
+    expect(external).not.toBe(xml);
+    fs.writeFileSync(diagramPath, external, 'utf8');
+    expect(store.reloadFromFile()).toBe(true);
+    expect(reloads).toEqual([revisionAfterSync + 1]);
+
+    store.stopWatching();
   });
 });

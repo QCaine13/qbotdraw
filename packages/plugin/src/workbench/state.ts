@@ -837,7 +837,26 @@ export class WorkbenchStateController {
     }
   }
 
-  setSelection(selectedIds: string[], options: { notifyBridge?: boolean; pushToCanvas?: boolean } = {}): void {
+  /**
+   * Selection reported by the Draw.io canvas itself. A report that matches the
+   * current state is the echo of a selection we just pushed into the canvas
+   * (e.g. mirrored from another frontend) and must not be re-broadcast, or two
+   * connected Workbenches bounce it between each other forever.
+   */
+  setSelectionFromCanvas(selectedIds: string[]): boolean {
+    const deduped = Array.from(new Set(selectedIds));
+    const current = this.state.selectedIds;
+    if (deduped.length === current.length && deduped.every((id) => current.includes(id))) {
+      return false;
+    }
+    this.setSelection(deduped, { notifyBridge: true, pushToCanvas: false });
+    return true;
+  }
+
+  setSelection(
+    selectedIds: string[],
+    options: { notifyBridge?: boolean; pushToCanvas?: boolean; center?: boolean } = {},
+  ): void {
     const deduped = Array.from(new Set(selectedIds));
     const snapshot = this.state.snapshot;
     const selectionContext = snapshot
@@ -850,7 +869,7 @@ export class WorkbenchStateController {
     });
 
     if (options.pushToCanvas) {
-      this.canvasBridge?.selectCells?.(deduped, true);
+      this.canvasBridge?.selectCells?.(deduped, options.center ?? true);
     }
 
     if ((options.notifyBridge ?? true) && this.wsClient?.isConnected()) {
@@ -1927,9 +1946,12 @@ export class WorkbenchStateController {
         ) {
           this.setActivePage(parsed.data.pageId);
         }
+        // Mirror another frontend's selection, but never move this viewport for it:
+        // re-centering on every remote click yanks the canvas away mid-drag.
         this.setSelection(parsed.data.selectedIds, {
           notifyBridge: false,
           pushToCanvas: this.state.nativePluginActive,
+          center: false,
         });
         break;
       }
