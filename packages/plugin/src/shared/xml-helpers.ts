@@ -46,6 +46,31 @@ export interface McpConfigSnippets {
   qbotNodeToml: string;
 }
 
+export function stripHtmlForDisplay(raw: string, maxLength = 42): string {
+  if (!raw) return '';
+  const normalized = raw
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:div|p|li|h[1-6])>/gi, '\n')
+    .replace(/<[^>]*>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'");
+
+  const firstLine =
+    normalized
+      .split(/\r?\n/)
+      .map((line) => line.replace(/\s+/g, ' ').trim())
+      .find((line) => line.length > 0) ?? '';
+
+  if (maxLength > 0 && firstLine.length > maxLength) {
+    return `${firstLine.slice(0, Math.max(1, maxLength - 1))}…`;
+  }
+  return firstLine;
+}
+
 export function getActivePage(snapshot: CanvasSnapshot | null, pageId?: string): GraphPage | null {
   if (!snapshot || snapshot.pages.length === 0) return null;
   const targetId = pageId ?? snapshot.activePageId;
@@ -101,7 +126,7 @@ export function listPendingProposals(
       const g = ensureGroup(key, !hasProposalId, node.metadata.agent, purpose);
       g.nodeIds.push(node.id);
       g.nodes.push(node);
-      if (node.label) g.itemLabels.push(node.label);
+      if (node.label) g.itemLabels.push(stripHtmlForDisplay(node.label));
     }
   }
 
@@ -113,16 +138,17 @@ export function listPendingProposals(
       const g = ensureGroup(key, !hasProposalId, edge.metadata.agent, purpose);
       g.edgeIds.push(edge.id);
       g.edges.push(edge);
-      if (edge.label) g.itemLabels.push(edge.label);
+      if (edge.label) g.itemLabels.push(stripHtmlForDisplay(edge.label));
     }
   }
 
   const list = Array.from(groups.values());
   for (const group of list) {
-    const firstLabel =
+    const rawFirst =
       group.nodes[0]?.label ||
       group.edges[0]?.label ||
       (group.edges[0] ? `${group.edges[0].source} → ${group.edges[0].target}` : group.proposalId);
+    const firstLabel = stripHtmlForDisplay(rawFirst) || group.proposalId;
     const total = group.nodeIds.length + group.edgeIds.length;
     group.summaryLabel = total > 1 ? `${firstLabel} (+${total - 1})` : firstLabel;
   }

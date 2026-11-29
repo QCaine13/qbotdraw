@@ -16,8 +16,12 @@ import {
   ChatCompleteEventSchema,
   ChatDeltaEventSchema,
   ChatErrorEventSchema,
+  ChatThreadSchema,
+  ChatThreadSummary,
+  ChatThreadSummarySchema,
   ContextMode,
   createEmptyMxFileXml,
+  DetectedAction,
   DryRunStep,
   extractSelectionContext,
   GraphPatch,
@@ -57,6 +61,8 @@ export interface ChatMessageEntry {
   requestId?: string;
   role: 'user' | 'assistant' | 'system' | 'error';
   agent?: string;
+  model?: string;
+  detectedAction?: DetectedAction;
   text: string;
   streaming?: boolean;
   timestamp: number;
@@ -76,6 +82,7 @@ export interface WorkbenchState {
   selectionContext: SelectionContext | null;
   providers: ProviderInfo[];
   selectedAgentId: string;
+  selectedModel: string;
   multiReviewAgentIds: string[];
   workflowMode: WorkflowMode;
   chatSubMode: Extract<ChatActionMode, 'propose' | 'ask'>;
@@ -90,6 +97,8 @@ export interface WorkbenchState {
   dryRunActiveIndex: number;
   activeHighlight: CanvasHighlightParams | null;
   undoStackDepth: number;
+  threads: ChatThreadSummary[];
+  activeThreadId: string | null;
   chatMessages: ChatMessageEntry[];
   sidebarCollapsed: boolean;
   theme: ThemeMode;
@@ -119,11 +128,10 @@ export interface WorkbenchControllerOptions {
 }
 
 const DEFAULT_FALLBACK_PROVIDERS: ProviderInfo[] = [
-  { id: 'anthropic', provider: 'llm', vendor: 'anthropic', label: 'Claude', models: ['claude-sonnet-4-5'], available: false, reason: '尚未从 Bridge 拉取' },
-  { id: 'openai', provider: 'llm', vendor: 'openai', label: 'ChatGPT', models: ['gpt-4.1'], available: false },
-  { id: 'deepseek', provider: 'llm', vendor: 'deepseek', label: 'DeepSeek', models: ['deepseek-reasoner'], available: false },
-  { id: 'kimi', provider: 'llm', vendor: 'kimi', label: 'Kimi', models: ['kimi-k2'], available: false },
-  { id: 'glm', provider: 'llm', vendor: 'glm', label: 'GLM', models: ['glm-4.5'], available: false },
+  { id: 'cli:claude', provider: 'cli', vendor: 'claude', label: 'Claude Code (本机)', models: [], available: false, reason: '尚未从 Bridge 检测' },
+  { id: 'cli:agy', provider: 'cli', vendor: 'agy', label: 'Antigravity (本机)', models: [], available: false, reason: '尚未从 Bridge 检测' },
+  { id: 'cli:codex', provider: 'cli', vendor: 'codex', label: 'Codex (本机)', models: [], available: false, reason: '尚未从 Bridge 检测' },
+  { id: 'cli:kimi', provider: 'cli', vendor: 'kimi', label: 'Kimi Code (本机)', models: [], available: false, reason: '尚未从 Bridge 检测' },
   { id: 'qbot', provider: 'qbot', label: 'qbot', models: [], available: false },
   { id: 'acp', provider: 'acp', label: 'ACP 代理', models: [], available: false },
 ];
@@ -194,8 +202,9 @@ export class WorkbenchStateController {
       selectedIds: [],
       selectionContext: initialSnapshot ? extractSelectionContext(initialSnapshot, []) : null,
       providers: DEFAULT_FALLBACK_PROVIDERS,
-      selectedAgentId: 'anthropic',
-      multiReviewAgentIds: ['anthropic', 'openai', 'deepseek'],
+      selectedAgentId: 'cli:claude',
+      selectedModel: '',
+      multiReviewAgentIds: ['cli:claude', 'cli:agy', 'cli:kimi'],
       workflowMode: 'chat_patch',
       chatSubMode: 'propose',
       contextMode: 'selection',
@@ -209,6 +218,8 @@ export class WorkbenchStateController {
       dryRunActiveIndex: -1,
       activeHighlight: null,
       undoStackDepth: 0,
+      threads: [],
+      activeThreadId: null,
       chatMessages: [],
       sidebarCollapsed: false,
       theme: 'dark',
@@ -346,7 +357,14 @@ export class WorkbenchStateController {
   }
 
   setSelectedAgent(agentId: string): void {
-    this.patchState({ selectedAgentId: agentId });
+    this.patchState({
+      selectedAgentId: agentId,
+      ...(agentId !== this.state.selectedAgentId ? { selectedModel: '' } : {}),
+    });
+  }
+
+  setSelectedModel(model: string): void {
+    this.patchState({ selectedModel: model });
   }
 
   toggleMultiReviewAgent(agentId: string): void {
@@ -372,10 +390,19 @@ export class WorkbenchStateController {
       info.provider === 'qbot'
         ? (info.models[0] ?? (info.id !== 'qbot' ? info.id : undefined))
         : undefined;
+    const cliId =
+      info.provider === 'cli'
+        ? (info.vendor ?? info.id.replace(/^cli:/, ''))
+        : undefined;
+    const explicitModel = this.state.selectedModel.trim() || undefined;
+    const resolvedModel =
+      explicitModel ??
+      (info.provider !== 'qbot' && info.provider !== 'cli' ? info.models[0] : undefined);
     return {
       provider: info.provider,
+      ...(cliId ? { cliId } : {}),
       ...(info.vendor ? { vendor: info.vendor } : {}),
-      ...(info.provider !== 'qbot' && info.models[0] ? { model: info.models[0] } : {}),
+      ...(resolvedModel ? { model: resolvedModel } : {}),
       ...(qbotBotId ? { botId: qbotBotId } : {}),
       ...(info.provider === 'acp' ? { agentId: info.id } : {}),
       label: info.label,
@@ -847,12 +874,19 @@ export class WorkbenchStateController {
   // AI Workflows: Chat/Patch, Parallel Review, Roundtable, Dry-Run
   // -------------------------------------------------------------------------
 
-  async sendChatPrompt(prompt: string): Promise<string> {
+  async sendChatPrompt(prompt: string, explicitMode?: ChatActionMode): Promise<string> {
     const trimmed = prompt.trim();
     if (!trimmed) throw new Error('提示词不能为空');
 
     const requestId = makeId('req');
     const target = this.buildAgentTarget();
+    const history = this.state.chatMessages
+      .filter((m) => (m.role === 'user' || m.role === 'assistant') && !m.streaming && m.text.trim().length > 0)
+      .slice(-6)
+      .map((m) => ({
+        role: m.role as 'user' | 'assistant',
+        text: m.text,
+      }));
 
     this.appendChatMessage({
       id: makeId('msg'),
@@ -888,13 +922,142 @@ export class WorkbenchStateController {
       prompt: trimmed,
       target,
       contextMode: this.state.contextMode,
-      mode: this.state.chatSubMode,
+      mode: explicitMode ?? 'auto',
       pageId: this.state.activePageId,
       selectedIds: this.state.selectedIds,
       xml: this.state.xml,
+      ...(this.state.activeThreadId ? { threadId: this.state.activeThreadId } : {}),
+      ...(history.length > 0 ? { history } : {}),
     });
 
     return requestId;
+  }
+
+  async refreshThreads(): Promise<ChatThreadSummary[]> {
+    if (!this.fetchFn) return this.state.threads;
+    try {
+      const res = await this.fetchFn(`${this.state.bridgeHttpUrl}/api/threads`, {
+        headers: { Accept: 'application/json' },
+      });
+      if (!res.ok) return this.state.threads;
+      const body = (await res.json()) as { threads?: unknown };
+      const parsed: ChatThreadSummary[] = [];
+      if (Array.isArray(body.threads)) {
+        for (const item of body.threads) {
+          const check = ChatThreadSummarySchema.safeParse(item);
+          if (check.success) parsed.push(check.data);
+        }
+      }
+      this.patchState({ threads: parsed });
+      return parsed;
+    } catch {
+      return this.state.threads;
+    }
+  }
+
+  async selectThread(threadId: string): Promise<void> {
+    if (!this.fetchFn || !threadId) return;
+    try {
+      const res = await this.fetchFn(
+        `${this.state.bridgeHttpUrl}/api/threads/${encodeURIComponent(threadId)}`,
+        { headers: { Accept: 'application/json' } },
+      );
+      if (!res.ok) return;
+      const body = (await res.json()) as { thread?: unknown };
+      const parsed = ChatThreadSchema.safeParse(body.thread);
+      if (!parsed.success) return;
+      this.patchState({
+        activeThreadId: parsed.data.id,
+        chatMessages: parsed.data.messages.map((m) => ({
+          id: m.id,
+          requestId: m.requestId,
+          role: m.role,
+          agent: m.agent,
+          model: m.model,
+          detectedAction: m.detectedAction,
+          text: m.text,
+          streaming: false,
+          timestamp: m.timestamp,
+        })),
+      });
+    } catch {
+      // Ignore fetch failure cleanly
+    }
+  }
+
+  async createNewThread(): Promise<void> {
+    if (!this.fetchFn) {
+      this.patchState({ activeThreadId: null, chatMessages: [] });
+      return;
+    }
+    try {
+      const res = await this.fetchFn(`${this.state.bridgeHttpUrl}/api/threads`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({}),
+      });
+      if (!res.ok) return;
+      const body = (await res.json()) as { thread?: unknown; threads?: unknown };
+      const parsedThread = ChatThreadSchema.safeParse(body.thread);
+      const threads: ChatThreadSummary[] = [];
+      if (Array.isArray(body.threads)) {
+        for (const item of body.threads) {
+          const check = ChatThreadSummarySchema.safeParse(item);
+          if (check.success) threads.push(check.data);
+        }
+      }
+      if (parsedThread.success) {
+        this.patchState({
+          activeThreadId: parsedThread.data.id,
+          threads,
+          chatMessages: [],
+        });
+      }
+    } catch {
+      this.patchState({ activeThreadId: null, chatMessages: [] });
+    }
+  }
+
+  async deleteActiveThread(): Promise<void> {
+    const id = this.state.activeThreadId;
+    if (!id) return;
+    if (!this.fetchFn) {
+      this.patchState({ activeThreadId: null, chatMessages: [] });
+      return;
+    }
+    try {
+      const res = await this.fetchFn(
+        `${this.state.bridgeHttpUrl}/api/threads/${encodeURIComponent(id)}`,
+        { method: 'DELETE', headers: { Accept: 'application/json' } },
+      );
+      if (!res.ok) return;
+      const body = (await res.json()) as { threads?: unknown; activeThread?: unknown };
+      const threads: ChatThreadSummary[] = [];
+      if (Array.isArray(body.threads)) {
+        for (const item of body.threads) {
+          const check = ChatThreadSummarySchema.safeParse(item);
+          if (check.success) threads.push(check.data);
+        }
+      }
+      const nextActive = body.activeThread
+        ? ChatThreadSchema.safeParse(body.activeThread)
+        : null;
+      if (nextActive && nextActive.success) {
+        this.patchState({
+          threads,
+          activeThreadId: nextActive.data.id,
+          chatMessages: nextActive.data.messages.map((m) => ({ ...m, streaming: false })),
+        });
+      } else {
+        this.patchState({
+          threads,
+          activeThreadId: null,
+          chatMessages: [],
+        });
+      }
+    } catch {
+      // Ignore error
+    }
   }
 
   async runParallelReview(focusPrompt?: string): Promise<string> {
@@ -1027,6 +1190,7 @@ export class WorkbenchStateController {
 
   async stopDryRun(): Promise<void> {
     this.patchState({
+      dryRunSteps: [],
       dryRunActiveIndex: -1,
       activeHighlight: null,
     });
@@ -1097,6 +1261,21 @@ export class WorkbenchStateController {
         }
         if (welcome.mcpEndpoint) {
           this.patchState({ mcpEndpoint: welcome.mcpEndpoint });
+        }
+        if (welcome.threads || welcome.activeThread) {
+          const activeThread = welcome.activeThread;
+          this.patchState({
+            ...(welcome.threads ? { threads: welcome.threads } : {}),
+            ...(activeThread
+              ? {
+                  activeThreadId: activeThread.id,
+                  chatMessages: activeThread.messages.map((m) => ({
+                    ...m,
+                    streaming: false,
+                  })),
+                }
+              : {}),
+          });
         }
         const remote = welcome.activeCanvas;
         const localHasContent = hasCanvasContent(this.state.snapshot);
@@ -1326,13 +1505,15 @@ export class WorkbenchStateController {
       case RPC_METHODS.CHAT_COMPLETE: {
         const parsed = ChatCompleteEventSchema.safeParse(params);
         if (!parsed.success) return;
-        const { requestId, text, agent, dryRunSteps } = parsed.data;
+        const { requestId, threadId, text, agent, model, detectedAction, dryRunSteps } = parsed.data;
         const msgs = [...this.state.chatMessages];
         const idx = msgs.findIndex((m) => m.requestId === requestId && m.role === 'assistant');
         if (idx !== -1) {
           msgs[idx] = {
             ...msgs[idx]!,
             agent: agent ?? msgs[idx]!.agent,
+            model: model ?? msgs[idx]!.model,
+            detectedAction: detectedAction ?? msgs[idx]!.detectedAction,
             text: text || msgs[idx]!.text,
             streaming: false,
           };
@@ -1342,12 +1523,20 @@ export class WorkbenchStateController {
             requestId,
             role: 'assistant',
             agent,
+            model,
+            detectedAction,
             text,
             streaming: false,
             timestamp: Date.now(),
           });
         }
-        this.patchState({ chatMessages: msgs });
+        this.patchState({
+          chatMessages: msgs,
+          ...(threadId ? { activeThreadId: threadId } : {}),
+        });
+        if (threadId) {
+          void this.refreshThreads();
+        }
         if (dryRunSteps && dryRunSteps.length > 0) {
           this.setDryRunSteps(dryRunSteps, 0);
         }
@@ -1424,10 +1613,11 @@ export class WorkbenchStateController {
 
   private applyProviders(providers: ProviderInfo[]): void {
     const availableFirst = providers.find((p) => p.available);
-    const keepSelected = providers.some((p) => p.id === this.state.selectedAgentId);
-    const selectedAgentId = keepSelected
-      ? this.state.selectedAgentId
-      : (availableFirst?.id ?? providers[0]?.id ?? this.state.selectedAgentId);
+    const current = providers.find((p) => p.id === this.state.selectedAgentId);
+    const selectedAgentId =
+      current && (current.available || !availableFirst)
+        ? current.id
+        : (availableFirst?.id ?? providers[0]?.id ?? this.state.selectedAgentId);
 
     const existingMulti = this.state.multiReviewAgentIds.filter((id) =>
       providers.some((p) => p.id === id),
@@ -1440,9 +1630,11 @@ export class WorkbenchStateController {
             .slice(0, 3)
             .map((p) => p.id);
 
+    const agentChanged = selectedAgentId !== this.state.selectedAgentId;
     this.patchState({
       providers,
       selectedAgentId,
+      ...(agentChanged ? { selectedModel: '' } : {}),
       multiReviewAgentIds:
         multiReviewAgentIds.length > 0
           ? multiReviewAgentIds

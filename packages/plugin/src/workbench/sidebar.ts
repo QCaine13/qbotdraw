@@ -1,5 +1,5 @@
 import { getAgentReviewTheme, GraphNode } from '@qbotdraw/protocol';
-import { buildMcpConfigSnippets, getActivePage } from '../shared/xml-helpers.js';
+import { buildMcpConfigSnippets, getActivePage, stripHtmlForDisplay } from '../shared/xml-helpers.js';
 import { EmbedBridgeController } from './embed-bridge.js';
 import { WorkbenchState, WorkbenchStateController, WorkflowMode } from './state.js';
 
@@ -10,6 +10,78 @@ function escapeHtml(value: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+/**
+ * Minimal, XSS-safe Markdown formatter for assistant prose (always escapes HTML first).
+ */
+export function renderChatMarkdown(raw: string): string {
+  if (!raw) return '';
+  const codeBlocks: string[] = [];
+  const withPlaceholders = raw.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_m, _lang, code) => {
+    const idx = codeBlocks.length;
+    codeBlocks.push(`<pre class="chat-md-pre"><code>${escapeHtml(String(code).trimEnd())}</code></pre>`);
+    return `\u0000CODEBLOCK${idx}\u0000`;
+  });
+
+  const formatInline = (text: string): string =>
+    escapeHtml(text)
+      .replace(/`([^`\n]+)`/g, '<code class="chat-md-code">$1</code>')
+      .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+
+  const lines = withPlaceholders.split(/\r?\n/);
+  const out: string[] = [];
+  let inList = false;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const blockMatch = /^\u0000CODEBLOCK(\d+)\u0000$/.exec(trimmed);
+    if (blockMatch) {
+      if (inList) {
+        out.push('</ul>');
+        inList = false;
+      }
+      out.push(codeBlocks[Number(blockMatch[1])] ?? '');
+      continue;
+    }
+
+    if (!trimmed) {
+      if (inList) {
+        out.push('</ul>');
+        inList = false;
+      }
+      continue;
+    }
+
+    const bulletMatch = /^[-*]\s+(.+)$/.exec(trimmed);
+    if (bulletMatch) {
+      if (!inList) {
+        out.push('<ul class="chat-md-list">');
+        inList = true;
+      }
+      out.push(`<li>${formatInline(bulletMatch[1]!)}</li>`);
+      continue;
+    }
+
+    if (inList) {
+      out.push('</ul>');
+      inList = false;
+    }
+
+    const headingMatch = /^#{1,4}\s+(.+)$/.exec(trimmed);
+    if (headingMatch) {
+      out.push(`<div class="chat-md-heading">${formatInline(headingMatch[1]!)}</div>`);
+      continue;
+    }
+
+    out.push(`<p class="chat-md-p">${formatInline(trimmed)}</p>`);
+  }
+
+  if (inList) {
+    out.push('</ul>');
+  }
+
+  return out.join('') || `<p class="chat-md-p">${escapeHtml(raw)}</p>`;
 }
 
 function byId<T extends HTMLElement>(doc: Document, id: string): T | null {
@@ -83,10 +155,11 @@ export function renderOfflineCanvasSvg(
       const strokeWidth = isHighlighted ? 3 : 1.75;
       const midX = (x1 + x2) / 2;
       const midY = (y1 + y2) / 2;
+      const cleanEdgeLabel = e.label ? stripHtmlForDisplay(e.label, 32) : '';
       return `
         <g data-cell-id="${escapeHtml(e.id)}" style="cursor:pointer">
           <line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${stroke}" stroke-width="${strokeWidth}" ${dash} />
-          ${e.label ? `<text x="${midX}" y="${midY - 6}" text-anchor="middle" font-size="11" fill="currentColor">${escapeHtml(e.label)}</text>` : ''}
+          ${cleanEdgeLabel ? `<text x="${midX}" y="${midY - 6}" text-anchor="middle" font-size="11" fill="currentColor">${escapeHtml(cleanEdgeLabel)}</text>` : ''}
         </g>`;
     })
     .join('');
@@ -117,7 +190,7 @@ export function renderOfflineCanvasSvg(
       const dash = isDraft ? 'stroke-dasharray="6 4"' : '';
       const strokeWidth = isHighlighted || isSelected ? 3 : 1.6;
       const textFill = reviewTheme ? reviewTheme.font : '#0f172a';
-      const label = n.label.length > 36 ? `${n.label.slice(0, 35)}…` : n.label;
+      const label = stripHtmlForDisplay(n.label, 36);
 
       return `
         <g data-cell-id="${escapeHtml(n.id)}" style="cursor:pointer">
@@ -175,6 +248,10 @@ export function mountWorkbenchSidebar(
   const approvalCount = byId<HTMLElement>(doc, 'approval-count');
   const approvalList = byId<HTMLElement>(doc, 'approval-list');
 
+  const sidebarAlerts = byId<HTMLElement>(doc, 'sidebar-alerts');
+  const proposalsSection = byId<HTMLElement>(doc, 'proposals-section');
+  const reviewLayersSection = byId<HTMLElement>(doc, 'review-layers-section');
+
   const conflictSection = byId<HTMLElement>(doc, 'conflict-section');
   const conflictRevBadge = byId<HTMLElement>(doc, 'conflict-rev-badge');
   const conflictMessage = byId<HTMLElement>(doc, 'conflict-message');
@@ -183,6 +260,8 @@ export function mountWorkbenchSidebar(
 
   const contextModeSelect = byId<HTMLSelectElement>(doc, 'context-mode-select');
   const clearSelectionBtn = byId<HTMLButtonElement>(doc, 'btn-clear-selection');
+  const togglePickerBtn = byId<HTMLButtonElement>(doc, 'btn-toggle-picker');
+  const pickerDrawer = byId<HTMLElement>(doc, 'picker-drawer');
   const agentSelectionBanner = byId<HTMLElement>(doc, 'agent-selection-banner');
   const selectionSyncNote = byId<HTMLElement>(doc, 'selection-sync-note');
   const selectionChips = byId<HTMLElement>(doc, 'selection-chips');
@@ -199,6 +278,7 @@ export function mountWorkbenchSidebar(
   const refreshAgentsBtn = byId<HTMLButtonElement>(doc, 'btn-refresh-agents');
   const singleAgentBar = byId<HTMLElement>(doc, 'single-agent-bar');
   const agentSelect = byId<HTMLSelectElement>(doc, 'agent-select');
+  const modelSelect = byId<HTMLSelectElement>(doc, 'model-select');
   const multiAgentGrid = byId<HTMLElement>(doc, 'multi-agent-grid');
 
   const chatPromptInput = byId<HTMLTextAreaElement>(doc, 'chat-prompt-input');
@@ -224,6 +304,9 @@ export function mountWorkbenchSidebar(
   const dryRunStepCounter = byId<HTMLElement>(doc, 'dryrun-step-counter');
   const dryRunStepCard = byId<HTMLElement>(doc, 'dryrun-step-card');
 
+  const threadSelect = byId<HTMLSelectElement>(doc, 'thread-select');
+  const newThreadBtn = byId<HTMLButtonElement>(doc, 'btn-new-thread');
+  const deleteThreadBtn = byId<HTMLButtonElement>(doc, 'btn-delete-thread');
   const chatCount = byId<HTMLElement>(doc, 'chat-count');
   const chatLog = byId<HTMLElement>(doc, 'chat-log');
 
@@ -234,6 +317,25 @@ export function mountWorkbenchSidebar(
   const closeMcpModalBtn = byId<HTMLButtonElement>(doc, 'btn-close-mcp-modal');
   const copyMcpJsonBtn = byId<HTMLButtonElement>(doc, 'btn-copy-mcp-json');
   const copyMcpTomlBtn = byId<HTMLButtonElement>(doc, 'btn-copy-mcp-toml');
+
+  let pickerOpen = false;
+  let lastBannerNotice: string | null = null;
+  let bannerTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const updatePickerDrawerUi = () => {
+    pickerDrawer?.classList.toggle('hidden', !pickerOpen);
+    if (togglePickerBtn) {
+      togglePickerBtn.setAttribute('aria-expanded', pickerOpen ? 'true' : 'false');
+      togglePickerBtn.classList.toggle('btn-active', pickerOpen);
+      togglePickerBtn.textContent = pickerOpen ? '收起节点' : '+ 选节点';
+    }
+  };
+  updatePickerDrawerUi();
+
+  togglePickerBtn?.addEventListener('click', () => {
+    pickerOpen = !pickerOpen;
+    updatePickerDrawerUi();
+  });
 
   // Wire static event listeners once
   collapseBtn?.addEventListener('click', () => controller.toggleSidebar(true));
@@ -324,6 +426,10 @@ export function mountWorkbenchSidebar(
     if (agentSelect.value) controller.setSelectedAgent(agentSelect.value);
   });
 
+  modelSelect?.addEventListener('change', () => {
+    controller.setSelectedModel(modelSelect.value);
+  });
+
   doc.querySelectorAll<HTMLButtonElement>('.mode-tab').forEach((btn) => {
     btn.addEventListener('click', () => {
       const mode = btn.dataset.mode as WorkflowMode | undefined;
@@ -347,6 +453,13 @@ export function mountWorkbenchSidebar(
       await controller.sendChatPrompt(text);
     } catch (err) {
       controller.setBannerNotice(err instanceof Error ? err.message : '发送失败');
+    }
+  });
+
+  chatPromptInput?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
+      ev.preventDefault();
+      sendChatBtn?.click();
     }
   });
 
@@ -396,6 +509,19 @@ export function mountWorkbenchSidebar(
     void controller.stopDryRun();
   });
 
+  threadSelect?.addEventListener('change', () => {
+    const val = threadSelect.value;
+    if (val) {
+      void controller.selectThread(val);
+    }
+  });
+  newThreadBtn?.addEventListener('click', () => {
+    void controller.createNewThread();
+  });
+  deleteThreadBtn?.addEventListener('click', () => {
+    void controller.deleteActiveThread();
+  });
+
   function render(state: Readonly<WorkbenchState>): void {
     // Theme & collapse
     doc.documentElement.setAttribute('data-theme', state.theme);
@@ -408,7 +534,7 @@ export function mountWorkbenchSidebar(
       offlineReason.textContent = state.bannerNotice ?? '';
     }
     if (toggleOfflineBtn) {
-      toggleOfflineBtn.textContent = state.offlineFallback ? '在线画布' : '离线画布';
+      toggleOfflineBtn.textContent = state.offlineFallback ? '在线' : '离线';
     }
     if (state.offlineFallback && offlineSvgHost) {
       renderOfflineCanvasSvg(offlineSvgHost, state, (id) => controller.toggleSelectionId(id));
@@ -435,6 +561,19 @@ export function mountWorkbenchSidebar(
     if (bannerNotice) {
       bannerNotice.classList.toggle('hidden', !state.bannerNotice);
       bannerNotice.textContent = state.bannerNotice ?? '';
+    }
+    if (state.bannerNotice !== lastBannerNotice) {
+      lastBannerNotice = state.bannerNotice;
+      if (bannerTimer) {
+        clearTimeout(bannerTimer);
+        bannerTimer = null;
+      }
+      if (state.bannerNotice) {
+        bannerTimer = setTimeout(() => {
+          bannerTimer = null;
+          controller.setBannerNotice(null);
+        }, 3500);
+      }
     }
 
     // Pages dropdowns
@@ -543,54 +682,54 @@ export function mountWorkbenchSidebar(
     const resolvedLabels = state.selectedIds.map((id) => {
       const node = activePage?.nodes.find((n) => n.id === id);
       const edge = activePage?.edges.find((e) => e.id === id);
-      return node?.label || edge?.label || id;
+      return stripHtmlForDisplay(node?.label || edge?.label || id, 28);
     });
 
     if (agentSelectionBanner) {
       if (resolvedLabels.length === 0) {
-        agentSelectionBanner.className = 'agent-sync-banner empty';
-        agentSelectionBanner.textContent = '已同步给 Agent：暂无选中节点';
+        agentSelectionBanner.className = 'agent-sync-pill empty';
+        agentSelectionBanner.textContent = '未选节点';
       } else {
         const preview =
-          resolvedLabels.length <= 3
+          resolvedLabels.length <= 2
             ? resolvedLabels.join('、')
-            : `${resolvedLabels.slice(0, 3).join('、')} 等 ${resolvedLabels.length} 项`;
+            : `${resolvedLabels.slice(0, 2).join('、')} 等 ${resolvedLabels.length} 项`;
         const neighborCount =
           state.contextMode === 'selection'
             ? (state.selectionContext?.neighborNodes.length ?? 0)
             : 0;
-        const neighborSuffix = neighborCount > 0 ? `（附带 ${neighborCount} 个相邻节点）` : '';
+        const neighborSuffix = neighborCount > 0 ? ` +${neighborCount}` : '';
         if (state.connectionStatus === 'connected') {
-          agentSelectionBanner.className = 'agent-sync-banner synced';
-          agentSelectionBanner.textContent = `已同步给 Agent：${preview}${neighborSuffix}`;
+          agentSelectionBanner.className = 'agent-sync-pill synced';
+          agentSelectionBanner.textContent = `已同步：${preview}${neighborSuffix}`;
         } else {
-          agentSelectionBanner.className = 'agent-sync-banner local';
-          agentSelectionBanner.textContent = `本地已选（未连 Bridge）：${preview}${neighborSuffix}`;
+          agentSelectionBanner.className = 'agent-sync-pill local';
+          agentSelectionBanner.textContent = `已选：${preview}${neighborSuffix}`;
         }
       }
     }
+
+    clearSelectionBtn?.classList.toggle('hidden', state.selectedIds.length === 0);
 
     if (selectionSyncNote) {
       selectionSyncNote.textContent = state.nativePluginActive
         ? '原生插件模式：在左侧画布点选图形会自动同步给 Agent。'
         : state.offlineFallback
           ? '离线画布模式：点击左侧图形或在下方点选节点，均会同步给 Agent。'
-          : '当前为 Draw.io 嵌入模式：点击左侧图形不会自动同步选区，请在下方点选节点以同步给 Agent。';
+          : '嵌入模式需从下方点选节点同步给 Agent。';
     }
 
     const selectedNodes: GraphNode[] = state.selectionContext?.primaryNodes ?? [];
     if (selectionChips) {
+      selectionChips.classList.toggle('hidden', state.selectedIds.length === 0);
       if (state.selectedIds.length === 0) {
-        selectionChips.innerHTML =
-          state.nativePluginActive || state.offlineFallback
-            ? '<span class="muted-text">未选中元素 — 可在下方勾选节点或在画布中点击。</span>'
-            : '<span class="muted-text">未选中节点 — 请在下方点击节点以同步给 Agent。</span>';
+        selectionChips.innerHTML = '';
       } else {
         selectionChips.innerHTML = state.selectedIds
           .map((id) => {
             const node = activePage?.nodes.find((n) => n.id === id);
             const edge = activePage?.edges.find((e) => e.id === id);
-            const label = node?.label || edge?.label || id;
+            const label = stripHtmlForDisplay(node?.label || edge?.label || id, 24);
             const draftClass = node?.isProposal || edge?.isProposal ? ' chip-draft' : '';
             return `<button type="button" class="chip chip-active${draftClass}" data-unselect-id="${escapeHtml(id)}">${escapeHtml(label)} ✕</button>`;
           })
@@ -613,7 +752,7 @@ export function mountWorkbenchSidebar(
         .map(
           (n) => `
           <div>
-            <strong>${escapeHtml(n.label)}</strong>
+            <strong>${escapeHtml(stripHtmlForDisplay(n.label, 36))}</strong>
             <div class="meta-kv">
               ${n.metadata.status ? `<span class="meta-tag">状态=${escapeHtml(n.metadata.status)}</span>` : ''}
               ${n.metadata.code_ref ? `<span class="meta-tag">代码=${escapeHtml(n.metadata.code_ref)}</span>` : ''}
@@ -634,10 +773,11 @@ export function mountWorkbenchSidebar(
           .map((n) => {
             const active = selectedSet.has(n.id) ? ' chip-active' : '';
             const draft = n.isProposal ? ' chip-draft' : '';
+            const cleanLabel = stripHtmlForDisplay(n.label || n.id, 30) || n.id;
             const title = [n.metadata.code_ref, n.metadata.status, n.metadata.spec]
               .filter(Boolean)
               .join(' · ');
-            return `<button type="button" class="chip${active}${draft}" data-pick-id="${escapeHtml(n.id)}" title="${escapeHtml(title)}">${escapeHtml(n.label || n.id)}</button>`;
+            return `<button type="button" class="chip${active}${draft}" data-pick-id="${escapeHtml(n.id)}" title="${escapeHtml(title)}">${escapeHtml(cleanLabel)}</button>`;
           })
           .join('');
         nodePickerList.querySelectorAll<HTMLButtonElement>('[data-pick-id]').forEach((btn) => {
@@ -657,26 +797,28 @@ export function mountWorkbenchSidebar(
         '<option value="">（自动：优先选中节点 / 首个节点）</option>',
         ...nodes.map(
           (n) =>
-            `<option value="${escapeHtml(n.id)}" ${n.id === currentVal ? 'selected' : ''}>${escapeHtml(n.label || n.id)}</option>`,
+            `<option value="${escapeHtml(n.id)}" ${n.id === currentVal ? 'selected' : ''}>${escapeHtml(stripHtmlForDisplay(n.label || n.id, 32) || n.id)}</option>`,
         ),
       ].join('');
     }
 
-    // Draft Proposal Inbox
+    // Draft Proposal Inbox (auto-hide when 0)
+    proposalsSection?.classList.toggle('hidden', state.pendingProposals.length === 0);
     if (proposalCount && proposalList) {
       proposalCount.textContent = String(state.pendingProposals.length);
       if (state.pendingProposals.length === 0) {
-        proposalList.innerHTML = '<span class="muted-text">暂无待处理的草稿提案。</span>';
+        proposalList.innerHTML = '';
       } else {
         proposalList.innerHTML = state.pendingProposals
           .map((group, idx) => {
             const headline = group.purpose || group.summaryLabel;
             const totalItems = group.nodeIds.length + group.edgeIds.length;
+            const cleanItemLabels = group.itemLabels.map((l) => stripHtmlForDisplay(l, 24)).filter(Boolean);
             const labelsPreview =
-              group.itemLabels.length > 0
-                ? group.itemLabels.length <= 3
-                  ? group.itemLabels.join('、')
-                  : `${group.itemLabels.slice(0, 3).join('、')} 等 ${totalItems} 项`
+              cleanItemLabels.length > 0
+                ? cleanItemLabels.length <= 3
+                  ? cleanItemLabels.join('、')
+                  : `${cleanItemLabels.slice(0, 3).join('、')} 等 ${totalItems} 项`
                 : '';
             const showItemsLine =
               Boolean(labelsPreview) && (Boolean(group.purpose) || totalItems > 1);
@@ -724,11 +866,12 @@ export function mountWorkbenchSidebar(
       }
     }
 
-    // Review Layer Toggles
+    // Review Layer Toggles (auto-hide when 0)
+    reviewLayersSection?.classList.toggle('hidden', state.reviewLayers.length === 0);
     if (reviewLayerCount && reviewLayerList) {
       reviewLayerCount.textContent = String(state.reviewLayers.length);
       if (state.reviewLayers.length === 0) {
-        reviewLayerList.innerHTML = '<span class="muted-text">暂无 Agent 评审图层。</span>';
+        reviewLayerList.innerHTML = '';
       } else {
         reviewLayerList.innerHTML = state.reviewLayers
           .map(
@@ -768,26 +911,73 @@ export function mountWorkbenchSidebar(
       }
     }
 
-    // Workflow Mode Panels & Agent Selector
-    doc.querySelectorAll<HTMLButtonElement>('.mode-tab').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.mode === state.workflowMode);
-    });
-    singleAgentBar?.classList.toggle('hidden', state.workflowMode === 'parallel_review');
-    byId(doc, 'panel-chat-patch')?.classList.toggle('hidden', state.workflowMode !== 'chat_patch');
-    byId(doc, 'panel-parallel-review')?.classList.toggle('hidden', state.workflowMode !== 'parallel_review');
-    byId(doc, 'panel-roundtable')?.classList.toggle('hidden', state.workflowMode !== 'roundtable');
-    byId(doc, 'panel-dry-run')?.classList.toggle('hidden', state.workflowMode !== 'dry_run');
+    // Collapse the entire alerts wrapper when nothing needs user action
+    const hasAlerts =
+      state.syncConflict !== null ||
+      state.pendingApprovals.length > 0 ||
+      state.pendingProposals.length > 0 ||
+      state.reviewLayers.length > 0 ||
+      state.dryRunSteps.length > 0;
+    sidebarAlerts?.classList.toggle('hidden', !hasAlerts);
 
     if (agentSelect) {
-      const providerTypeLabel = (provider: string): string =>
-        provider === 'llm' ? '模型' : provider === 'acp' ? 'ACP' : provider;
-      agentSelect.innerHTML = state.providers
-        .map((p) => {
-          const status = p.available ? '●' : '○';
-          const label = p.id === 'acp' && p.label === 'ACP Agent' ? 'ACP 代理' : p.label;
-          return `<option value="${escapeHtml(p.id)}" ${p.id === state.selectedAgentId ? 'selected' : ''}>${status} ${escapeHtml(label)} (${escapeHtml(providerTypeLabel(p.provider))})</option>`;
-        })
-        .join('');
+      const formatLabel = (p: (typeof state.providers)[number]) =>
+        p.id === 'acp' && p.label === 'ACP Agent' ? 'ACP 代理' : p.label;
+      const availableProviders = state.providers.filter((p) => p.available);
+      const unavailableClis = state.providers.filter((p) => !p.available && p.provider === 'cli');
+
+      if (availableProviders.length > 0) {
+        const availableOpts = availableProviders
+          .map(
+            (p) =>
+              `<option value="${escapeHtml(p.id)}" ${p.id === state.selectedAgentId ? 'selected' : ''}>● ${escapeHtml(formatLabel(p))}</option>`,
+          )
+          .join('');
+        const unavailableGroup =
+          unavailableClis.length > 0
+            ? `<optgroup label="未检测到本机 CLI">${unavailableClis
+                .map(
+                  (p) =>
+                    `<option value="${escapeHtml(p.id)}" ${p.id === state.selectedAgentId ? 'selected' : ''}>○ ${escapeHtml(formatLabel(p))}</option>`,
+                )
+                .join('')}</optgroup>`
+            : '';
+        agentSelect.innerHTML = `${availableOpts}${unavailableGroup}`;
+      } else {
+        const fallbackList = unavailableClis.length > 0 ? unavailableClis : state.providers;
+        agentSelect.innerHTML = fallbackList
+          .map(
+            (p) =>
+              `<option value="${escapeHtml(p.id)}" ${p.id === state.selectedAgentId ? 'selected' : ''}>○ ${escapeHtml(formatLabel(p))}（未检测到）</option>`,
+          )
+          .join('');
+      }
+    }
+
+    if (modelSelect) {
+      const currentProvider = state.providers.find((p) => p.id === state.selectedAgentId);
+      const shortModelName = (m: string) => {
+        const slashIdx = m.indexOf('/');
+        return slashIdx !== -1 && slashIdx < m.length - 1 ? m.slice(slashIdx + 1) : m;
+      };
+      const defaultModel = currentProvider?.defaultModel;
+      const defaultOptLabel = defaultModel
+        ? `默认 (${shortModelName(defaultModel)})`
+        : '默认模型';
+      const extraModels = (currentProvider?.models ?? []).filter((m) => m !== defaultModel);
+
+      modelSelect.innerHTML = [
+        `<option value="" ${state.selectedModel === '' ? 'selected' : ''}>${escapeHtml(defaultOptLabel)}</option>`,
+        ...extraModels.map(
+          (m) =>
+            `<option value="${escapeHtml(m)}" ${state.selectedModel === m ? 'selected' : ''}>${escapeHtml(shortModelName(m))}</option>`,
+        ),
+      ].join('');
+      modelSelect.title = state.selectedModel
+        ? `当前指定模型：${state.selectedModel}`
+        : defaultModel
+          ? `CLI 当前默认模型：${defaultModel}`
+          : '使用该本机 CLI 当前配置/账号默认模型';
     }
 
     if (multiAgentGrid) {
@@ -848,7 +1038,29 @@ export function mountWorkbenchSidebar(
       }
     }
 
-    // Chat & Activity Stream
+    // Thread selector & Chat Stream
+    if (threadSelect) {
+      const threads = state.threads;
+      if (threads.length === 0) {
+        threadSelect.innerHTML = '<option value="">当前对话</option>';
+      } else {
+        const hasActiveInList =
+          state.activeThreadId !== null && threads.some((t) => t.id === state.activeThreadId);
+        const options: string[] = [];
+        if (!hasActiveInList) {
+          options.push('<option value="">当前对话（新）</option>');
+        }
+        for (const t of threads) {
+          const selected = t.id === state.activeThreadId ? ' selected' : '';
+          options.push(
+            `<option value="${escapeHtml(t.id)}"${selected}>${escapeHtml(t.title)} (${t.messageCount})</option>`,
+          );
+        }
+        threadSelect.innerHTML = options.join('');
+      }
+    }
+    deleteThreadBtn?.classList.toggle('hidden', !state.activeThreadId);
+
     if (chatCount && chatLog) {
       const roleLabel = (role: string): string =>
         role === 'user'
@@ -862,16 +1074,44 @@ export function mountWorkbenchSidebar(
                 : role;
       chatCount.textContent = String(state.chatMessages.length);
       if (state.chatMessages.length === 0) {
-        chatLog.innerHTML = '<span class="muted-text">发送指令或通过 MCP 接入 Agent 即可开始协作。</span>';
+        chatLog.innerHTML = `<div class="chat-welcome"><div class="chat-welcome-title">直接对话，自动驱动画布协作</div><div class="chat-welcome-desc">不用切模式：想聊架构直接问，需要改图会自动生成虚线草稿，要求评审会贴上批注，也能对比多页或推演流程。</div><div class="quick-prompts"><button type="button" class="quick-prompt-chip" data-quick-prompt="先聊聊这套架构里最容易出问题的瓶颈在哪">聊聊架构瓶颈</button><button type="button" class="quick-prompt-chip" data-quick-prompt="帮我把高可用和限流容灾方案直接画成草稿补丁">画成草稿补丁</button><button type="button" class="quick-prompt-chip" data-quick-prompt="请全面评审当前架构并在图上标出风险批注">评审标出风险</button><button type="button" class="quick-prompt-chip" data-quick-prompt="按步骤推演 5000 人同时断线重连的请求路径">推演重连流程</button></div></div>`;
+        chatLog.querySelectorAll<HTMLButtonElement>('[data-quick-prompt]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const prompt = btn.dataset.quickPrompt;
+            if (prompt && chatPromptInput) {
+              chatPromptInput.value = prompt;
+              chatPromptInput.focus();
+            }
+          });
+        });
       } else {
+        const actionBadgeLabel = (action?: string): string => {
+          switch (action) {
+            case 'propose_patch':
+              return '✦ 已生成草稿';
+            case 'review_notes':
+              return '✎ 已添加评审批注';
+            case 'compare_pages':
+              return '⚖ 方案对比';
+            case 'dry_run':
+              return '▶ 流程推演';
+            default:
+              return '';
+          }
+        };
         chatLog.innerHTML = state.chatMessages
-          .map(
-            (m) => `
-            <div class="chat-bubble role-${escapeHtml(m.role)}">
-              <div class="chat-meta">${escapeHtml(m.agent ?? roleLabel(m.role))}${m.streaming ? ' · 生成中…' : ''}</div>
-              <div>${escapeHtml(m.text)}</div>
-            </div>`,
-          )
+          .map((m) => {
+            const actionBadge = m.role === 'assistant' ? actionBadgeLabel(m.detectedAction) : '';
+            const modelTag =
+              m.role === 'assistant' && m.model
+                ? `<span class="chat-model-tag" title="${escapeHtml(m.model)}">· ${escapeHtml(m.model)}</span>`
+                : '';
+            const bodyHtml =
+              m.role === 'assistant'
+                ? `<div class="chat-body chat-body-md">${renderChatMarkdown(m.text)}</div>`
+                : `<div class="chat-body chat-body-plain">${escapeHtml(m.text)}</div>`;
+            return `<div class="chat-bubble role-${escapeHtml(m.role)}"><div class="chat-meta"><span class="chat-meta-left">${escapeHtml(m.agent ?? roleLabel(m.role))}${modelTag}${m.streaming ? ' · 生成中…' : ''}</span>${actionBadge ? `<span class="chat-action-pill">${escapeHtml(actionBadge)}</span>` : ''}</div>${bodyHtml}</div>`;
+          })
           .join('');
         chatLog.scrollTop = chatLog.scrollHeight;
       }
@@ -879,5 +1119,9 @@ export function mountWorkbenchSidebar(
   }
 
   render(controller.getState());
-  return controller.subscribe(render);
+  const unsubscribe = controller.subscribe(render);
+  return () => {
+    if (bannerTimer) clearTimeout(bannerTimer);
+    unsubscribe();
+  };
 }

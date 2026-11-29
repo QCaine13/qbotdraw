@@ -51,6 +51,7 @@ export interface LlmChatRequest {
 export interface LlmChatResult {
   text: string;
   agent: string;
+  model?: string;
   patch?: GraphPatch;
   dryRunSteps?: DryRunStep[];
   selectionContext?: SelectionContext;
@@ -708,6 +709,20 @@ export class LlmRouter {
     };
   }
 
+  async completeRawPrompt(
+    target: AgentTarget,
+    userPrompt: string,
+    onDelta?: (delta: string) => void,
+    systemPrompt = 'You are a senior software architect collaborating on a live Draw.io diagram via qbotdraw.',
+  ): Promise<{ text: string; agent: string; model: string }> {
+    const profile = this.resolveProfile(target.vendor);
+    const model = target.model ?? profile.defaultModel;
+    const agentLabel = target.label ?? profile.label;
+    const text = await this.completeText(profile, model, systemPrompt, userPrompt);
+    if (text && onDelta) onDelta(text);
+    return { text, agent: agentLabel, model };
+  }
+
   async runChat(req: LlmChatRequest): Promise<LlmChatResult> {
     const profile = this.resolveProfile(req.target.vendor);
     const model = req.target.model ?? profile.defaultModel;
@@ -744,6 +759,7 @@ export class LlmRouter {
       return {
         text: parsed.text,
         agent: agentLabel,
+        model,
         patch: parsed.patch,
         selectionContext,
         fallbackUsed: parsed.fallbackUsed,
@@ -755,6 +771,7 @@ export class LlmRouter {
       return {
         text: parsed.summary,
         agent: agentLabel,
+        model,
         patch: parsed.patch,
         selectionContext,
       };
@@ -765,6 +782,7 @@ export class LlmRouter {
       return {
         text: parsed.summary,
         agent: agentLabel,
+        model,
         dryRunSteps: parsed.steps,
         selectionContext,
       };
@@ -773,6 +791,7 @@ export class LlmRouter {
     return {
       text: rawText,
       agent: agentLabel,
+      model,
       selectionContext,
     };
   }

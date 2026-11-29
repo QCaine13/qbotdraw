@@ -6,6 +6,7 @@ import {
   makeRpcNotification,
   makeRpcRequest,
   makeRpcResult,
+  parseMxGraphXml,
   PROTOCOL_VERSION,
   RPC_METHODS,
 } from '@qbotdraw/protocol';
@@ -16,9 +17,12 @@ import {
 } from '../src/shared/ws-client.js';
 import {
   createDemoArchitectureXml,
+  listPendingProposals,
+  stripHtmlForDisplay,
   stripTransientSpotlightFromXml,
   TRANSIENT_SPOTLIGHT_ID,
 } from '../src/shared/xml-helpers.js';
+import { renderChatMarkdown } from '../src/workbench/sidebar.js';
 import { WorkbenchStateController } from '../src/workbench/state.js';
 
 class MockWebSocket implements WebSocketLike {
@@ -780,6 +784,249 @@ describe('WorkbenchStateController & BridgeWsClient', () => {
       revision: 4,
       force: true,
     });
+
+    controller.destroy();
+    wsClient.disconnect();
+  });
+
+  it('strips HTML markup cleanly for sidebar labels and pending proposal item lists', () => {
+    expect(
+      stripHtmlForDisplay(
+        '<b>Phone App</b><br/>iOS / Android 客户端<br/><font style="font-size:10px;">WSS 长连接</font>',
+      ),
+    ).toBe('Phone App');
+    expect(stripHtmlForDisplay('<b>A &amp; B</b> &lt;网关&gt;')).toBe('A & B <网关>');
+    expect(stripHtmlForDisplay('<b>超长标题会被截断</b>', 6)).toBe('超长标题会…');
+
+    const xml = applyGraphPatchToXml(createEmptyMxFileXml('Page-1', 'page-1'), {
+      schemaVersion: '1.0',
+      patchId: 'html-draft',
+      mode: 'draft',
+      summary: '升级隧道池',
+      ops: [
+        {
+          op: 'add_node',
+          id: 'n-html-draft',
+          proposal: true,
+          proposalId: 'html-draft',
+          label: '<b>[升级] 多活穿透隧道池</b><br/><font style="font-size:10px;">2+ Agent</font>',
+          metadata: {
+            status: 'draft',
+            proposal_id: 'html-draft',
+            proposal_summary: '升级隧道池',
+          },
+        },
+      ],
+    }).xml;
+
+    const proposals = listPendingProposals(parseMxGraphXml(xml));
+    expect(proposals).toHaveLength(1);
+    expect(proposals[0]!.itemLabels).toEqual(['[升级] 多活穿透隧道池']);
+    expect(proposals[0]!.summaryLabel).toBe('[升级] 多活穿透隧道池');
+  });
+
+  it('prefers available local CLI provider and sends unified auto mode with chat history', async () => {
+    const mockWs = new MockWebSocket();
+    const wsClient = new BridgeWsClient({
+      url: 'ws://127.0.0.1:17734/ws',
+      clientId: 'tab-cli-auto',
+      frontendMode: 'embed-workbench',
+      autoReconnect: false,
+      createWebSocket: () => mockWs,
+    });
+
+    const controller = new WorkbenchStateController({ wsClient });
+    wsClient.connect();
+    mockWs.serverOpen();
+    mockWs.serverSend(
+      makeRpcResult(mockWs.sent[0]!.id as number, {
+        protocolVersion: PROTOCOL_VERSION,
+        bridgeVersion: '0.1.0',
+        sessionId: 'sess-cli',
+        providers: [
+          {
+            id: 'cli:claude',
+            provider: 'cli',
+            vendor: 'claude',
+            label: 'Claude Code (本机)',
+            models: ['sonnet', 'opus'],
+            available: false,
+          },
+          {
+            id: 'cli:agy',
+            provider: 'cli',
+            vendor: 'agy',
+            label: 'Antigravity (本机)',
+            defaultModel: 'gemini-3-pro',
+            models: ['gemini-3-pro', 'claude-sonnet'],
+            available: true,
+          },
+        ],
+      }),
+    );
+    await flushMicrotasks();
+
+    // Auto-switched from unavailable cli:claude to available cli:agy
+    expect(controller.getState().selectedAgentId).toBe('cli:agy');
+    expect(controller.getState().selectedModel).toBe('');
+
+    controller.setSelectedModel('claude-sonnet');
+    const reqPromise = controller.sendChatPrompt('分析下目前的架构风险');
+    const chatSendMsg = mockWs.sent.find((m) => m.method === RPC_METHODS.CHAT_SEND);
+    expect(chatSendMsg?.params).toMatchObject({
+      mode: 'auto',
+      target: {
+        provider: 'cli',
+        cliId: 'agy',
+        vendor: 'agy',
+        model: 'claude-sonnet',
+        label: 'Antigravity (本机)',
+      },
+    });
+    const chatReqId = chatSendMsg!.id as number;
+    const reqId = (chatSendMsg!.params as { requestId: string }).requestId;
+    mockWs.serverSend(makeRpcResult(chatReqId, { ok: true }));
+    mockWs.serverSend(
+      makeRpcNotification(RPC_METHODS.CHAT_COMPLETE, {
+        requestId: reqId,
+        text: '已经为你添上批注。',
+        agent: 'Antigravity (本机)',
+        model: 'claude-sonnet',
+        detectedAction: 'review_notes',
+      }),
+    );
+    await reqPromise;
+    await flushMicrotasks();
+
+    const assistantMsg = controller.getState().chatMessages.find((m) => m.role === 'assistant');
+    expect(assistantMsg?.detectedAction).toBe('review_notes');
+    expect(assistantMsg?.model).toBe('claude-sonnet');
+
+    // Switching provider resets selectedModel back to ''
+    controller.setSelectedAgent('cli:claude');
+    expect(controller.getState().selectedModel).toBe('');
+    controller.setSelectedAgent('cli:agy');
+
+    // Second turn carries recent history automatically
+    const reqPromise2 = controller.sendChatPrompt('把刚才提到的点直接画成草稿');
+    const allChatSends = mockWs.sent.filter((m) => m.method === RPC_METHODS.CHAT_SEND);
+    const secondParams = allChatSends[1]!.params as {
+      mode: string;
+      history?: Array<{ role: string; text: string }>;
+    };
+    expect(secondParams.mode).toBe('auto');
+    expect(secondParams.history).toEqual([
+      { role: 'user', text: '分析下目前的架构风险' },
+      { role: 'assistant', text: '已经为你添上批注。' },
+    ]);
+    mockWs.serverSend(makeRpcResult(allChatSends[1]!.id as number, { ok: true }));
+    await reqPromise2;
+
+    controller.destroy();
+    wsClient.disconnect();
+  });
+
+  it('hydrates active thread on welcome, switches/creates/deletes threads, and formats Markdown safely', async () => {
+    const mdHtml = renderChatMarkdown('**重点**：`edge-lb` 问题\n- 第一点\n<script>alert(1)</script>');
+    expect(mdHtml).toContain('<strong>重点</strong>');
+    expect(mdHtml).toContain('<code class="chat-md-code">edge-lb</code>');
+    expect(mdHtml).toContain('<ul class="chat-md-list"><li>第一点</li></ul>');
+    expect(mdHtml).not.toContain('<script>');
+    expect(mdHtml).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
+
+    const mockWs = new MockWebSocket();
+    const wsClient = new BridgeWsClient({
+      url: 'ws://127.0.0.1:17734/ws',
+      clientId: 'tab-threads',
+      frontendMode: 'embed-workbench',
+      autoReconnect: false,
+      createWebSocket: () => mockWs,
+    });
+
+    const mockFetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      const target = String(url);
+      if (target.endsWith('/api/threads') && init?.method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            thread: { id: 'thread-new', title: '新对话', createdAt: 3000, updatedAt: 3000, messages: [] },
+            threads: [
+              { id: 'thread-new', title: '新对话', messageCount: 0, createdAt: 3000, updatedAt: 3000 },
+              { id: 'thread-1', title: '旧讨论', messageCount: 2, createdAt: 1000, updatedAt: 2000 },
+            ],
+          }),
+          { status: 201 },
+        );
+      }
+      if (target.endsWith('/api/threads/thread-1') && (!init?.method || init.method === 'GET')) {
+        return new Response(
+          JSON.stringify({
+            thread: {
+              id: 'thread-1',
+              title: '旧讨论',
+              createdAt: 1000,
+              updatedAt: 2000,
+              messages: [
+                { id: 'm1', role: 'user', text: '历史提问', timestamp: 1000 },
+                { id: 'm2', role: 'assistant', agent: 'Claude', model: 'claude-sonnet-4-6', text: '历史回复', timestamp: 2000 },
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (target.endsWith('/api/threads/thread-1') && init?.method === 'DELETE') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            threads: [{ id: 'thread-new', title: '新对话', messageCount: 0, createdAt: 3000, updatedAt: 3000 }],
+            activeThread: { id: 'thread-new', title: '新对话', createdAt: 3000, updatedAt: 3000, messages: [] },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const controller = new WorkbenchStateController({
+      wsClient,
+      fetchFn: mockFetch as unknown as typeof fetch,
+    });
+    wsClient.connect();
+    mockWs.serverOpen();
+    mockWs.serverSend(
+      makeRpcResult(mockWs.sent[0]!.id as number, {
+        protocolVersion: PROTOCOL_VERSION,
+        bridgeVersion: '0.1.0',
+        sessionId: 'sess-threads',
+        providers: [],
+        threads: [{ id: 'thread-1', title: '旧讨论', messageCount: 2, createdAt: 1000, updatedAt: 2000 }],
+        activeThread: {
+          id: 'thread-1',
+          title: '旧讨论',
+          createdAt: 1000,
+          updatedAt: 2000,
+          messages: [
+            { id: 'm1', role: 'user', text: '历史提问', timestamp: 1000 },
+            { id: 'm2', role: 'assistant', agent: 'Claude', text: '历史回复', timestamp: 2000 },
+          ],
+        },
+      }),
+    );
+    await flushMicrotasks();
+
+    expect(controller.getState().activeThreadId).toBe('thread-1');
+    expect(controller.getState().chatMessages.map((m) => m.text)).toEqual(['历史提问', '历史回复']);
+
+    await controller.createNewThread();
+    expect(controller.getState().activeThreadId).toBe('thread-new');
+    expect(controller.getState().chatMessages).toEqual([]);
+
+    await controller.selectThread('thread-1');
+    expect(controller.getState().activeThreadId).toBe('thread-1');
+    expect(controller.getState().chatMessages[1]?.model).toBe('claude-sonnet-4-6');
+
+    await controller.deleteActiveThread();
+    expect(controller.getState().activeThreadId).toBe('thread-new');
 
     controller.destroy();
     wsClient.disconnect();

@@ -11,10 +11,14 @@ import {
   CanvasSelectionChangedParamsSchema,
   CanvasSetLayerVisibilityParamsSchema,
   CanvasSyncParamsSchema,
+  ChatActionMode,
   ChatCompleteEvent,
   ChatDeltaEvent,
   ChatErrorEvent,
+  ChatHistoryItem,
   ChatSendParamsSchema,
+  ContextMode,
+  DetectedAction,
   DryRunStartParamsSchema,
   GraphPatch,
   GraphPatchSchema,
@@ -44,8 +48,18 @@ import {
   parsePatchOrFallback,
   parseReviewOrFallback,
 } from './adapters/llm-router.js';
+import { LocalCliAdapter, LocalCliAdapterOptions } from './adapters/local-cli.js';
 import { QbotAdapter, QbotAdapterConfig } from './adapters/qbot.js';
+import {
+  buildUnifiedTurnPrompt,
+  parseUnifiedActionResponse,
+} from './adapters/unified-action.js';
 import { CanvasStore, CanvasStoreOptions } from './canvas-store.js';
+import {
+  resolveDefaultThreadStorePath,
+  ThreadStore,
+  ThreadStoreOptions,
+} from './thread-store.js';
 import {
   BRIDGE_VERSION,
   BridgeConfig,
@@ -61,8 +75,12 @@ export interface BridgeServerOptions {
   env?: Record<string, string | undefined>;
   store?: CanvasStore;
   storeOptions?: CanvasStoreOptions;
+  threadStore?: ThreadStore;
+  threadStoreOptions?: ThreadStoreOptions;
   llmRouter?: LlmRouter;
   llmOptions?: LlmRouterOptions;
+  localCliAdapter?: LocalCliAdapter;
+  localCliOptions?: LocalCliAdapterOptions;
   qbotAdapter?: QbotAdapter;
   qbotOptions?: QbotAdapterConfig;
   acpAdapter?: AcpAdapter;
@@ -131,7 +149,9 @@ function renderWorkbenchPlaceholderHtml(host: string, port: number): string {
 export class BridgeServer {
   readonly config: BridgeConfig;
   readonly store: CanvasStore;
+  readonly threadStore: ThreadStore;
   readonly llmRouter: LlmRouter;
+  readonly localCliAdapter: LocalCliAdapter;
   readonly qbotAdapter: QbotAdapter;
   readonly acpAdapter: AcpAdapter;
   readonly mcpHandler: McpServerHandler;
@@ -151,7 +171,25 @@ export class BridgeServer {
         filePath: this.config.filePath,
         ...options.storeOptions,
       });
+    const useDiskThreads =
+      options.threadStoreOptions !== undefined ||
+      Boolean(this.config.filePath) ||
+      Boolean(env.QBOTDRAW_DATA_DIR) ||
+      this.config.port !== 0;
+    this.threadStore =
+      options.threadStore ??
+      new ThreadStore(
+        options.threadStoreOptions ??
+          (useDiskThreads
+            ? {
+                filePath: resolveDefaultThreadStorePath(this.config.filePath, env),
+                persist: true,
+              }
+            : { persist: false }),
+      );
     this.llmRouter = options.llmRouter ?? new LlmRouter({ env, ...options.llmOptions });
+    this.localCliAdapter =
+      options.localCliAdapter ?? new LocalCliAdapter({ env, ...options.localCliOptions });
     this.qbotAdapter = options.qbotAdapter ?? new QbotAdapter(options.qbotOptions, env);
     this.acpAdapter = options.acpAdapter ?? new AcpAdapter(options.acpOptions, env);
 
@@ -252,10 +290,17 @@ export class BridgeServer {
   }
 
   getProviders(): ProviderInfo[] {
-    return [
-      ...this.llmRouter.listProviders(),
+    const cliProviders = this.localCliAdapter.listProviders();
+    const otherProviders = [
       this.qbotAdapter.getProviderInfo(),
       this.acpAdapter.getProviderInfo(),
+      ...this.llmRouter.listProviders(),
+    ];
+    return [
+      ...cliProviders.filter((p) => p.available),
+      ...otherProviders.filter((p) => p.available),
+      ...cliProviders.filter((p) => !p.available),
+      ...otherProviders.filter((p) => !p.available),
     ];
   }
 
@@ -303,6 +348,28 @@ export class BridgeServer {
       this.wss.close(() => {
         this.server.close(() => resolve());
       });
+    });
+  }
+
+  private readOptionalJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+    return new Promise((resolve) => {
+      const chunks: Buffer[] = [];
+      let total = 0;
+      req.on('data', (chunk: Buffer) => {
+        total += chunk.length;
+        if (total <= 64 * 1024) chunks.push(chunk);
+      });
+      req.on('end', () => {
+        try {
+          const text = Buffer.concat(chunks).toString('utf8').trim();
+          if (!text) return resolve({});
+          const parsed = JSON.parse(text);
+          resolve(parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {});
+        } catch {
+          resolve({});
+        }
+      });
+      req.on('error', () => resolve({}));
     });
   }
 
@@ -360,6 +427,7 @@ export class BridgeServer {
     }
 
     if (url.pathname === '/api/agents' && method === 'GET') {
+      this.localCliAdapter.refresh();
       const providers = this.getProviders();
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(
@@ -369,6 +437,51 @@ export class BridgeServer {
         }),
       );
       return;
+    }
+
+    if (url.pathname === '/api/threads' && method === 'GET') {
+      const threads = this.threadStore.listSummaries();
+      const activeThread = this.threadStore.getLatestThread() ?? null;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ threads, activeThread }));
+      return;
+    }
+
+    if (url.pathname === '/api/threads' && method === 'POST') {
+      const body = await this.readOptionalJsonBody(req);
+      const title = typeof body.title === 'string' ? body.title : undefined;
+      const thread = this.threadStore.createThread(title);
+      res.writeHead(201, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ thread, threads: this.threadStore.listSummaries() }));
+      return;
+    }
+
+    if (url.pathname.startsWith('/api/threads/')) {
+      const threadId = decodeURIComponent(url.pathname.slice('/api/threads/'.length)).trim();
+      if (!threadId) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Missing thread id' }));
+        return;
+      }
+      if (method === 'GET') {
+        const thread = this.threadStore.getThread(threadId);
+        if (!thread) {
+          res.writeHead(404, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Thread not found' }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ thread }));
+        return;
+      }
+      if (method === 'DELETE') {
+        const deleted = this.threadStore.deleteThread(threadId);
+        const threads = this.threadStore.listSummaries();
+        const activeThread = this.threadStore.getLatestThread() ?? null;
+        res.writeHead(deleted ? 200 : 404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: deleted, threads, activeThread }));
+        return;
+      }
     }
 
     if (url.pathname === '/mcp') {
@@ -586,6 +699,7 @@ export class BridgeServer {
 
           const addr = this.getAddress();
           const storeState = this.store.getState();
+          const latestThread = this.threadStore.getLatestThread();
           const welcome: WelcomeResult = {
             protocolVersion: PROTOCOL_VERSION,
             bridgeVersion: BRIDGE_VERSION,
@@ -601,6 +715,8 @@ export class BridgeServer {
               revision: storeState.revision,
               hasContent: this.store.hasContent(),
             },
+            threads: this.threadStore.listSummaries(),
+            ...(latestThread ? { activeThread: latestThread } : {}),
           };
           replyResult(welcome);
           this.broadcastStatus();
@@ -996,6 +1112,12 @@ export class BridgeServer {
     content: string,
     onDelta?: (delta: string) => void,
   ): Promise<string> {
+    if (target.provider === 'cli') {
+      const cliId = target.cliId ?? target.vendor ?? 'claude';
+      const res = await this.localCliAdapter.runPrompt({ cliId, prompt: content, onDelta });
+      return res.text;
+    }
+
     if (target.provider === 'qbot') {
       const turn = await this.qbotAdapter.runTurn({
         botId: target.botId,
@@ -1022,31 +1144,170 @@ export class BridgeServer {
     requestId: string;
     prompt: string;
     target: AgentTarget;
-    contextMode: 'selection' | 'page' | 'full';
-    mode: 'ask' | 'propose' | 'review' | 'dry_run';
+    contextMode: ContextMode;
+    mode: ChatActionMode;
     pageId?: string;
     selectedIds?: string[];
+    threadId?: string;
+    history?: ChatHistoryItem[];
   }): Promise<{
     text: string;
     agent: string;
+    threadId?: string;
+    model?: string;
+    detectedAction?: DetectedAction;
     patch?: GraphPatch;
     dryRunSteps?: ReturnType<typeof parseDryRunSteps>['steps'];
     conversationId?: string;
   }> {
     const agentLabel =
       params.target.label ??
+      params.target.cliId ??
       params.target.vendor ??
       params.target.botId ??
       params.target.agentId ??
       params.target.provider;
 
+    const persistThreadTurn = params.mode !== 'dry_run';
+    let resolvedThreadId = params.threadId;
+    if (persistThreadTurn) {
+      const updatedThread = this.threadStore.appendMessage(resolvedThreadId, {
+        id: `msg-${crypto.randomUUID().slice(0, 8)}`,
+        requestId: params.requestId,
+        role: 'user',
+        text: params.prompt,
+        timestamp: Date.now(),
+      });
+      resolvedThreadId = updatedThread.id;
+    }
+
     const onDelta = (delta: string) => {
       this.broadcastNotification(RPC_METHODS.CHAT_DELTA, {
         requestId: params.requestId,
+        ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
         delta,
         agent: agentLabel,
       } satisfies ChatDeltaEvent);
     };
+
+    if (params.mode === 'auto') {
+      const snapshot = this.store.getSnapshot();
+      const { promptText, activePageId, selectionContext } = buildUnifiedTurnPrompt({
+        snapshot,
+        pageId: params.pageId,
+        selectedIds: params.selectedIds,
+        contextMode: params.contextMode,
+        prompt: params.prompt,
+        history: params.history,
+        agentLabel,
+      });
+
+      let rawText: string;
+      let resolvedAgent = agentLabel;
+      let resolvedModel: string | undefined = params.target.model;
+      let conversationId: string | undefined;
+
+      if (params.target.provider === 'cli') {
+        const cliId = params.target.cliId ?? params.target.vendor ?? 'claude';
+        const res = await this.localCliAdapter.runPrompt({
+          cliId,
+          prompt: promptText,
+          model: params.target.model,
+          onDelta,
+        });
+        rawText = res.text;
+        resolvedAgent = params.target.label ?? res.agent;
+        resolvedModel = res.model ?? resolvedModel;
+      } else if (params.target.provider === 'llm') {
+        const res = await this.llmRouter.completeRawPrompt(
+          params.target,
+          promptText,
+          onDelta,
+        );
+        rawText = res.text;
+        resolvedAgent = params.target.label ?? res.agent;
+        resolvedModel = res.model ?? resolvedModel;
+      } else if (params.target.provider === 'qbot') {
+        const turn = await this.qbotAdapter.runTurn({
+          botId: params.target.botId,
+          conversationId: params.target.conversationId,
+          title: snapshot.docTitle ?? 'qbotdraw Whiteboard',
+          content: promptText,
+          attachments: selectionContext
+            ? [
+                {
+                  name: 'selection.json',
+                  media_type: 'application/json',
+                  text: JSON.stringify(selectionContext),
+                },
+              ]
+            : undefined,
+          onDelta,
+          onApproval: (evt) => {
+            this.broadcastNotification(RPC_METHODS.QBOT_APPROVAL_REQUESTED, evt);
+          },
+        });
+        rawText = turn.text;
+        conversationId = turn.conversationId;
+      } else if (params.target.provider === 'acp') {
+        const res = await this.acpAdapter.runPrompt({ prompt: promptText, onDelta });
+        rawText = res.text;
+      } else {
+        throw new Error(`Unsupported target provider "${params.target.provider}"`);
+      }
+
+      const fallbackTargetId = selectionContext?.selectedNodeIds[0];
+      const parsed = parseUnifiedActionResponse(
+        rawText,
+        resolvedAgent,
+        activePageId,
+        fallbackTargetId,
+      );
+
+      if (parsed.patch) {
+        this.store.applyPatch(parsed.patch, {
+          enforceDraft: parsed.detectedAction === 'propose_patch',
+          highlightCreated: parsed.detectedAction === 'propose_patch',
+        });
+      }
+
+      if (persistThreadTurn && resolvedThreadId) {
+        this.threadStore.appendMessage(resolvedThreadId, {
+          id: `msg-${crypto.randomUUID().slice(0, 8)}`,
+          requestId: params.requestId,
+          role: 'assistant',
+          agent: resolvedAgent,
+          ...(resolvedModel ? { model: resolvedModel } : {}),
+          detectedAction: parsed.detectedAction,
+          text: parsed.text,
+          timestamp: Date.now(),
+        });
+      }
+
+      this.broadcastNotification(RPC_METHODS.CHAT_COMPLETE, {
+        requestId: params.requestId,
+        ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
+        text: parsed.text,
+        agent: resolvedAgent,
+        ...(resolvedModel ? { model: resolvedModel } : {}),
+        detectedAction: parsed.detectedAction,
+        patch: parsed.patch,
+        dryRunSteps: parsed.dryRunSteps,
+        conversationId,
+        selectionContext,
+      } satisfies ChatCompleteEvent);
+
+      return {
+        text: parsed.text,
+        agent: resolvedAgent,
+        ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
+        ...(resolvedModel ? { model: resolvedModel } : {}),
+        detectedAction: parsed.detectedAction,
+        patch: parsed.patch,
+        dryRunSteps: parsed.dryRunSteps,
+        conversationId,
+      };
+    }
 
     if (params.target.provider === 'llm') {
       const res = await this.llmRouter.runChat({
@@ -1067,10 +1328,24 @@ export class BridgeServer {
         });
       }
 
+      if (persistThreadTurn && resolvedThreadId) {
+        this.threadStore.appendMessage(resolvedThreadId, {
+          id: `msg-${crypto.randomUUID().slice(0, 8)}`,
+          requestId: params.requestId,
+          role: 'assistant',
+          agent: res.agent,
+          ...(res.model ? { model: res.model } : {}),
+          text: res.text,
+          timestamp: Date.now(),
+        });
+      }
+
       this.broadcastNotification(RPC_METHODS.CHAT_COMPLETE, {
         requestId: params.requestId,
+        ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
         text: res.text,
         agent: res.agent,
+        ...(res.model ? { model: res.model } : {}),
         patch: res.patch,
         dryRunSteps: res.dryRunSteps,
         selectionContext: res.selectionContext,
@@ -1079,12 +1354,14 @@ export class BridgeServer {
       return {
         text: res.text,
         agent: res.agent,
+        ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
+        ...(res.model ? { model: res.model } : {}),
         patch: res.patch,
         dryRunSteps: res.dryRunSteps,
       };
     }
 
-    // qbot or ACP target
+    // cli, qbot, or ACP target in explicit mode
     const activePageId = params.pageId ?? this.store.getActivePageId();
     const selectionContext = this.store.getSelectionContext(params.selectedIds, {
       pageId: activePageId,
@@ -1100,8 +1377,19 @@ export class BridgeServer {
 
     let text: string;
     let conversationId: string | undefined;
+    let resolvedModel: string | undefined = params.target.model;
 
-    if (params.target.provider === 'qbot') {
+    if (params.target.provider === 'cli') {
+      const cliId = params.target.cliId ?? params.target.vendor ?? 'claude';
+      const res = await this.localCliAdapter.runPrompt({
+        cliId,
+        prompt: fullPrompt,
+        model: params.target.model,
+        onDelta,
+      });
+      text = res.text;
+      resolvedModel = res.model ?? resolvedModel;
+    } else if (params.target.provider === 'qbot') {
       const turn = await this.qbotAdapter.runTurn({
         botId: params.target.botId,
         conversationId: params.target.conversationId,
@@ -1154,17 +1442,39 @@ export class BridgeServer {
       dryRunSteps = parsed.steps;
     }
 
+    if (persistThreadTurn && resolvedThreadId) {
+      this.threadStore.appendMessage(resolvedThreadId, {
+        id: `msg-${crypto.randomUUID().slice(0, 8)}`,
+        requestId: params.requestId,
+        role: 'assistant',
+        agent: agentLabel,
+        ...(resolvedModel ? { model: resolvedModel } : {}),
+        text,
+        timestamp: Date.now(),
+      });
+    }
+
     this.broadcastNotification(RPC_METHODS.CHAT_COMPLETE, {
       requestId: params.requestId,
+      ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
       text,
       agent: agentLabel,
+      ...(resolvedModel ? { model: resolvedModel } : {}),
       patch,
       dryRunSteps,
       conversationId,
       selectionContext,
     } satisfies ChatCompleteEvent);
 
-    return { text, agent: agentLabel, patch, dryRunSteps, conversationId };
+    return {
+      text,
+      agent: agentLabel,
+      ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
+      ...(resolvedModel ? { model: resolvedModel } : {}),
+      patch,
+      dryRunSteps,
+      conversationId,
+    };
   }
 }
 

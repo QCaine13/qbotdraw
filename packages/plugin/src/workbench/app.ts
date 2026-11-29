@@ -53,7 +53,7 @@ function bootstrapWorkbench(): void {
     callbacks: {
       onReady() {
         controller.setOfflineFallback(false);
-        controller.setBannerNotice('Draw.io 画布已就绪');
+        controller.setBannerNotice(null);
       },
       onXmlChanged(xml) {
         controller.updateCanvasXml(stripTransientSpotlightFromXml(xml), {

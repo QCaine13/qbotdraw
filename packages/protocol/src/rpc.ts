@@ -56,11 +56,13 @@ export type WsMessage = z.infer<typeof WsMessageSchema>;
 // Shared Target & Mode Schemas
 // ---------------------------------------------------------------------------
 
-export const ProviderKindSchema = z.enum(['llm', 'qbot', 'acp', 'mcp']);
+export const ProviderKindSchema = z.enum(['cli', 'llm', 'qbot', 'acp', 'mcp']);
 export type ProviderKind = z.infer<typeof ProviderKindSchema>;
 
 export const AgentTargetSchema = z.object({
   provider: ProviderKindSchema,
+  /** Local CLI id when provider === 'cli' (e.g. `claude`, `agy`, `codex`, `kimi`, `gemini`, `opencode`, `grok`). */
+  cliId: z.string().optional(),
   /** LLM vendor/profile id (e.g. `openai`, `anthropic`, `glm`, `deepseek`, `kimi`). */
   vendor: z.string().optional(),
   /** Model identifier (e.g. `claude-sonnet-4-5`, `gpt-4.1`, `deepseek-reasoner`, `glm-4.5`, `kimi-k2`). */
@@ -79,8 +81,23 @@ export type AgentTarget = z.infer<typeof AgentTargetSchema>;
 export const ContextModeSchema = z.enum(['selection', 'page', 'full']);
 export type ContextMode = z.infer<typeof ContextModeSchema>;
 
-export const ChatActionModeSchema = z.enum(['ask', 'propose', 'review', 'dry_run']);
+export const ChatActionModeSchema = z.enum(['auto', 'ask', 'propose', 'review', 'dry_run']);
 export type ChatActionMode = z.infer<typeof ChatActionModeSchema>;
+
+export const ChatHistoryItemSchema = z.object({
+  role: z.enum(['user', 'assistant']),
+  text: z.string(),
+});
+export type ChatHistoryItem = z.infer<typeof ChatHistoryItemSchema>;
+
+export const DetectedActionSchema = z.enum([
+  'answer',
+  'propose_patch',
+  'review_notes',
+  'compare_pages',
+  'dry_run',
+]);
+export type DetectedAction = z.infer<typeof DetectedActionSchema>;
 
 export const FrontendModeSchema = z.enum([
   'embed-workbench',
@@ -108,9 +125,13 @@ export const ProviderInfoSchema = z.object({
   provider: ProviderKindSchema,
   label: z.string(),
   vendor: z.string().optional(),
+  defaultModel: z.string().optional(),
   models: z.array(z.string()).default([]),
   available: z.boolean(),
   reason: z.string().optional(),
+  binaryPath: z.string().optional(),
+  version: z.string().optional(),
+  source: z.string().optional(),
 });
 export type ProviderInfo = z.infer<typeof ProviderInfoSchema>;
 
@@ -125,6 +146,36 @@ export const WelcomeCanvasStateSchema = z.object({
 });
 export type WelcomeCanvasState = z.infer<typeof WelcomeCanvasStateSchema>;
 
+export const PersistedChatMessageSchema = z.object({
+  id: z.string().min(1),
+  requestId: z.string().optional(),
+  role: z.enum(['user', 'assistant', 'system', 'error']),
+  agent: z.string().optional(),
+  model: z.string().optional(),
+  detectedAction: DetectedActionSchema.optional(),
+  text: z.string(),
+  timestamp: z.number().int().nonnegative(),
+});
+export type PersistedChatMessage = z.infer<typeof PersistedChatMessageSchema>;
+
+export const ChatThreadSummarySchema = z.object({
+  id: z.string().min(1),
+  title: z.string(),
+  messageCount: z.number().int().nonnegative(),
+  createdAt: z.number().int().nonnegative(),
+  updatedAt: z.number().int().nonnegative(),
+});
+export type ChatThreadSummary = z.infer<typeof ChatThreadSummarySchema>;
+
+export const ChatThreadSchema = z.object({
+  id: z.string().min(1),
+  title: z.string(),
+  createdAt: z.number().int().nonnegative(),
+  updatedAt: z.number().int().nonnegative(),
+  messages: z.array(PersistedChatMessageSchema).default([]),
+});
+export type ChatThread = z.infer<typeof ChatThreadSchema>;
+
 export const WelcomeResultSchema = z.object({
   protocolVersion: z.literal(PROTOCOL_VERSION),
   bridgeVersion: z.string(),
@@ -132,6 +183,8 @@ export const WelcomeResultSchema = z.object({
   providers: z.array(ProviderInfoSchema),
   mcpEndpoint: z.string().optional(),
   activeCanvas: WelcomeCanvasStateSchema.optional(),
+  threads: z.array(ChatThreadSummarySchema).optional(),
+  activeThread: ChatThreadSchema.optional(),
 });
 export type WelcomeResult = z.infer<typeof WelcomeResultSchema>;
 
@@ -175,12 +228,13 @@ export const ChatSendParamsSchema = z.object({
   prompt: z.string().min(1),
   target: AgentTargetSchema,
   contextMode: ContextModeSchema.default('selection'),
-  mode: ChatActionModeSchema.default('propose'),
+  mode: ChatActionModeSchema.default('auto'),
   pageId: z.string().optional(),
   selectedIds: z.array(z.string()).optional(),
   /** Optional inline XML snapshot if client hasn't synced the latest change yet. */
   xml: z.string().optional(),
   threadId: z.string().optional(),
+  history: z.array(ChatHistoryItemSchema).max(20).optional(),
 });
 export type ChatSendParams = z.infer<typeof ChatSendParamsSchema>;
 
@@ -285,6 +339,7 @@ export type CanvasSetLayerVisibilityParams = z.infer<typeof CanvasSetLayerVisibi
 
 export const ChatDeltaEventSchema = z.object({
   requestId: z.string().min(1),
+  threadId: z.string().optional(),
   delta: z.string(),
   agent: z.string().optional(),
 });
@@ -292,8 +347,11 @@ export type ChatDeltaEvent = z.infer<typeof ChatDeltaEventSchema>;
 
 export const ChatCompleteEventSchema = z.object({
   requestId: z.string().min(1),
+  threadId: z.string().optional(),
   text: z.string(),
   agent: z.string().optional(),
+  model: z.string().optional(),
+  detectedAction: DetectedActionSchema.optional(),
   patch: GraphPatchSchema.optional(),
   dryRunSteps: z.array(DryRunStepSchema).optional(),
   conversationId: z.string().optional(),

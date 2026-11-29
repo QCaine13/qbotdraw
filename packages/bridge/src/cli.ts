@@ -44,10 +44,11 @@ Options:
   --help, -h         Show this help message
 
 Environment:
-  QBOTDRAW_HOST, QBOTDRAW_PORT, QBOTDRAW_BRIDGE_TOKEN, QBOTDRAW_MCP_BEARER_TOKEN
-  OPENAI_API_KEY, ANTHROPIC_API_KEY, DEEPSEEK_API_KEY, KIMI_API_KEY, GLM_API_KEY
-  QBOT_URL, QBOT_TOKEN, QBOT_DEVICE_ID, QBOT_CF_ACCESS_CLIENT_ID, QBOT_CF_ACCESS_CLIENT_SECRET
-  QBOTDRAW_ACP_CMD
+  Local CLI overrides: QBOTDRAW_CLAUDE_BIN, QBOTDRAW_AGY_BIN, QBOTDRAW_CODEX_BIN,
+                       QBOTDRAW_KIMI_BIN, QBOTDRAW_GEMINI_BIN, QBOTDRAW_OPENCODE_BIN, QBOTDRAW_GROK_BIN
+  Bridge & Server:     QBOTDRAW_HOST, QBOTDRAW_PORT, QBOTDRAW_BRIDGE_TOKEN, QBOTDRAW_MCP_BEARER_TOKEN
+  Optional API keys:   OPENAI_API_KEY, ANTHROPIC_API_KEY, DEEPSEEK_API_KEY, KIMI_API_KEY, GLM_API_KEY
+  qbot & ACP:          QBOT_URL, QBOT_TOKEN, QBOT_DEVICE_ID, QBOTDRAW_ACP_CMD
 `);
 }
 
@@ -67,8 +68,13 @@ async function main(): Promise<void> {
   });
 
   const addr = await bridge.start();
-  const providers = bridge
-    .getProviders()
+  const providers = bridge.getProviders();
+  const localClis = providers
+    .filter((p) => p.provider === 'cli')
+    .map((p) => `${p.vendor ?? p.id}=${p.available ? 'on' : 'off'}`)
+    .join(', ');
+  const otherProviders = providers
+    .filter((p) => p.provider !== 'cli')
     .map((p) => `${p.vendor ?? p.id}=${p.available ? 'on' : 'off'}`)
     .join(', ');
 
@@ -80,7 +86,8 @@ async function main(): Promise<void> {
       `  MCP HTTP:   ${addr.mcpUrl}`,
       `  Plugin JS:  ${addr.url}/plugin/qbotdraw-plugin.js`,
       ...(bridge.store.getFilePath() ? [`  File sync:  ${bridge.store.getFilePath()}`] : []),
-      `  Agents:     ${providers}`,
+      `  Local CLIs: ${localClis}`,
+      `  Other:      ${otherProviders}`,
       '',
     ].join('\n'),
   );
