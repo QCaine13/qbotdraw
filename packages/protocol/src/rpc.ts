@@ -138,6 +138,7 @@ export type ProviderInfo = z.infer<typeof ProviderInfoSchema>;
 export const WelcomeCanvasStateSchema = z.object({
   docId: z.string().optional(),
   docTitle: z.string().optional(),
+  filePath: z.string().optional(),
   xml: z.string().min(1),
   activePageId: z.string().optional(),
   selectedIds: z.array(z.string()).default([]),
@@ -195,6 +196,7 @@ export type WelcomeResult = z.infer<typeof WelcomeResultSchema>;
 export const CanvasSyncParamsSchema = z.object({
   docId: z.string().optional(),
   docTitle: z.string().optional(),
+  filePath: z.string().optional(),
   xml: z.string().min(1),
   activePageId: z.string().optional(),
   selectedIds: z.array(z.string()).default([]),
@@ -234,6 +236,7 @@ export const ChatSendParamsSchema = z.object({
   /** Optional inline XML snapshot if client hasn't synced the latest change yet. */
   xml: z.string().optional(),
   threadId: z.string().optional(),
+  annotationId: z.string().optional(),
   history: z.array(ChatHistoryItemSchema).max(20).optional(),
 });
 export type ChatSendParams = z.infer<typeof ChatSendParamsSchema>;
@@ -348,6 +351,7 @@ export type ChatDeltaEvent = z.infer<typeof ChatDeltaEventSchema>;
 export const ChatCompleteEventSchema = z.object({
   requestId: z.string().min(1),
   threadId: z.string().optional(),
+  annotationId: z.string().optional(),
   text: z.string(),
   agent: z.string().optional(),
   model: z.string().optional(),
@@ -361,6 +365,7 @@ export type ChatCompleteEvent = z.infer<typeof ChatCompleteEventSchema>;
 
 export const ChatErrorEventSchema = z.object({
   requestId: z.string().min(1),
+  annotationId: z.string().optional(),
   code: z.string(),
   message: z.string(),
   agent: z.string().optional(),

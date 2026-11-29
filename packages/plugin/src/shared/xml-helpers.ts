@@ -8,6 +8,8 @@ import {
   GraphLayer,
   GraphNode,
   GraphPage,
+  HumanAnnotationState,
+  HUMAN_OPINION_TAG,
   parseXml,
   serializeCanvasSnapshot,
   serializeXml,
@@ -168,9 +170,11 @@ export function listReviewLayers(
   if (!page) return [];
 
   const isReviewLayer = (layer: GraphLayer): boolean =>
-    layer.kind === 'review' ||
-    layer.id.startsWith('layer-review-') ||
-    /^review\s*:/i.test(layer.name);
+    layer.kind !== 'human' &&
+    !layer.id.startsWith('layer-human-') &&
+    (layer.kind === 'review' ||
+      layer.id.startsWith('layer-review-') ||
+      /^review\s*:/i.test(layer.name));
 
   return page.layers.filter(isReviewLayer).map((layer) => {
     const agent =
@@ -191,6 +195,68 @@ export function listReviewLayers(
       connectorCount,
     };
   });
+}
+
+export interface HumanAnnotationSummary {
+  id: string;
+  text: string;
+  rawLabel: string;
+  targetId?: string;
+  targetLabel?: string;
+  tag: string;
+  author: string;
+  humanState: HumanAnnotationState;
+  agentReply?: string;
+}
+
+export function listHumanAnnotations(
+  snapshot: CanvasSnapshot | null,
+  pageId?: string,
+): HumanAnnotationSummary[] {
+  const page = getActivePage(snapshot, pageId);
+  if (!page) return [];
+
+  const nodeById = new Map(page.nodes.map((n) => [n.id, n]));
+  return page.nodes
+    .filter((n) => n.isHumanAnnotation)
+    .map((n) => {
+      const normalized = n.label
+        .replace(/<br\s*\/?>/gi, '\n')
+        .replace(/<\/(?:div|p|li|h[1-6])>/gi, '\n')
+        .replace(/<[^>]*>/g, '')
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/&amp;/gi, '&')
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>')
+        .replace(/&quot;/gi, '"')
+        .replace(/&#39;/gi, "'")
+        .replace(/\u00a0/g, ' ');
+      const allLines = normalized
+        .split(/\r?\n/)
+        .map((line) => line.replace(/\s+/g, ' ').trim())
+        .filter((line) => line.length > 0)
+        .join(' ');
+      const text =
+        allLines.replace(/^💬\s*(?:\[用户意见\])?\s*/i, '').trim() ||
+        allLines ||
+        '双击输入意见…';
+      const targetId = n.metadata.target_id;
+      const targetNode = targetId ? nodeById.get(targetId) : undefined;
+      const targetLabel = targetNode
+        ? stripHtmlForDisplay(targetNode.label || targetNode.id, 28) || targetNode.id
+        : targetId;
+      return {
+        id: n.id,
+        text,
+        rawLabel: n.label,
+        ...(targetId ? { targetId } : {}),
+        ...(targetLabel ? { targetLabel } : {}),
+        tag: n.metadata.tags?.[0] ?? HUMAN_OPINION_TAG,
+        author: n.metadata.owner ?? 'user',
+        humanState: n.metadata.human_state ?? 'draft',
+        ...(n.metadata.agent_reply ? { agentReply: n.metadata.agent_reply } : {}),
+      };
+    });
 }
 
 function getPageRootElement(docRoot: XmlElementNode, pageId?: string): XmlElementNode | null {

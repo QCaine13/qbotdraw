@@ -13,7 +13,8 @@
     "build": "pnpm -r --if-present build",
     "typecheck": "pnpm -r --if-present typecheck",
     "test": "pnpm -r --if-present test",
-    "clean": "pnpm -r --if-present clean"
+    "clean": "pnpm -r --if-present clean",
+    "setup:drawio": "node scripts/setup-drawio.mjs"
   },
   "devDependencies": {
     "typescript": "^5.8.2",

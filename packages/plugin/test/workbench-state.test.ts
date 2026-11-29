@@ -1031,4 +1031,146 @@ describe('WorkbenchStateController & BridgeWsClient', () => {
     controller.destroy();
     wsClient.disconnect();
   });
+
+  it('adds/deletes human annotations and saves as a new file target', async () => {
+    const mockFetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      const target = String(url);
+      if (target.endsWith('/api/file') && (!init?.method || init.method === 'GET')) {
+        return new Response(
+          JSON.stringify({
+            filePath: '/tmp/demo.drawio',
+            docTitle: 'demo.drawio',
+            suggestedSaveAsPath: '/tmp/demo-v2.drawio',
+          }),
+          { status: 200 },
+        );
+      }
+      if (target.endsWith('/api/file/save-as') && init?.method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            filePath: '/tmp/arch-v2.drawio',
+            docTitle: 'arch-v2.drawio',
+            switched: true,
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const controller = new WorkbenchStateController({
+      fetchFn: mockFetch as unknown as typeof fetch,
+    });
+    const baseXml = applyGraphPatchToXml(controller.getState().xml, {
+      schemaVersion: '1.0',
+      patchId: 'seed',
+      mode: 'direct',
+      ops: [{ op: 'add_node', id: 'n-api', label: 'API Gateway' }],
+    }).xml;
+    controller.updateCanvasXml(baseXml, { pushUndo: false });
+
+    const noteId = controller.addHumanAnnotation({
+      targetId: 'n-api',
+      text: '这里需要熔断器',
+    });
+    expect(controller.getState().humanAnnotations).toHaveLength(1);
+    expect(controller.getState().humanAnnotations[0]!.id).toBe(noteId);
+    expect(controller.getState().humanAnnotations[0]!.targetId).toBe('n-api');
+    expect(controller.getState().humanAnnotations[0]!.text).toContain('这里需要熔断器');
+
+    const info = await controller.fetchFileInfo();
+    expect(info.suggestedSaveAsPath).toBe('/tmp/demo-v2.drawio');
+    expect(controller.getState().filePath).toBe('/tmp/demo.drawio');
+
+    const saveRes = await controller.saveAsFile({
+      targetPath: '/tmp/arch-v2.drawio',
+      switchTarget: true,
+    });
+    expect(saveRes.ok).toBe(true);
+    expect(controller.getState().filePath).toBe('/tmp/arch-v2.drawio');
+    expect(controller.getState().docTitle).toBe('arch-v2.drawio');
+
+    controller.deleteHumanAnnotation(noteId);
+    expect(controller.getState().humanAnnotations).toHaveLength(0);
+
+    controller.destroy();
+  });
+
+  it('flushes live Draw.io XML via canvasBridge.requestXml() before sending chat prompt', async () => {
+    const mockWs = new MockWebSocket();
+    const wsClient = new BridgeWsClient({
+      url: 'ws://127.0.0.1:17734/ws',
+      clientId: 'test-flush',
+      frontendMode: 'embed-workbench',
+      autoReconnect: false,
+      createWebSocket: () => mockWs,
+    });
+
+    const staleXml = createEmptyMxFileXml('Arch');
+    const noteXml = applyGraphPatchToXml(staleXml, {
+      schemaVersion: '1.0',
+      patchId: 'add-empty-note',
+      mode: 'direct',
+      ops: [
+        { op: 'add_node', id: 'im-gateway', label: 'IM Gateway' },
+        { op: 'add_human_annotation', id: 'human-1', targetId: 'im-gateway', text: '' },
+      ],
+    }).xml;
+    const flushedXml = noteXml.replace(
+      '双击输入意见…',
+      '把这个放大一些&lt;div&gt;&lt;br&gt;&lt;/div&gt;',
+    );
+
+    const requestXml = vi.fn(async () => flushedXml);
+    const controller = new WorkbenchStateController({
+      initialXml: noteXml,
+      wsClient,
+      canvasBridge: {
+        loadXml: vi.fn(),
+        requestXml,
+      },
+    });
+
+    wsClient.connect();
+    mockWs.serverOpen();
+    mockWs.serverSend(
+      makeRpcResult(mockWs.sent[0]!.id as number, {
+        protocolVersion: PROTOCOL_VERSION,
+        bridgeVersion: '0.1.0',
+        sessionId: 'sess-flush',
+        providers: [{ id: 'cli:claude', provider: 'cli', label: 'Claude', models: [], available: true }],
+      }),
+    );
+    await flushMicrotasks();
+
+    const chatPromise = controller.sendChatPrompt('请按标注处理');
+    await flushMicrotasks();
+    expect(requestXml).toHaveBeenCalledTimes(1);
+
+    const chatReq = mockWs.sent.find((m) => m.method === RPC_METHODS.CHAT_SEND);
+    expect(chatReq).toBeDefined();
+    expect((chatReq?.params as { xml: string }).xml).toContain('把这个放大一些');
+    expect(controller.getState().humanAnnotations[0]?.text).toBe('把这个放大一些');
+
+    mockWs.serverSend(makeRpcResult(chatReq!.id as number, { ok: true }));
+    await chatPromise;
+
+    const annPromise = controller.sendHumanAnnotationToAgent({
+      noteId: 'human-1',
+      targetId: 'im-gateway',
+      text: '这个节点要扩容',
+      xml: flushedXml,
+    });
+    const annReq = mockWs.sent.filter((m) => m.method === RPC_METHODS.CHAT_SEND).pop();
+    expect(annReq?.params).toMatchObject({
+      annotationId: 'human-1',
+      selectedIds: ['im-gateway'],
+    });
+    mockWs.serverSend(makeRpcResult(annReq!.id as number, { ok: true }));
+    await annPromise;
+
+    controller.destroy();
+    wsClient.disconnect();
+  });
 });

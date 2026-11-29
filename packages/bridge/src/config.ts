@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -36,6 +38,20 @@ function cleanEnvValue(value: string | undefined): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+export function resolveDefaultDrawioWebDir(homeDir = os.homedir()): string | undefined {
+  if (!homeDir) return undefined;
+  const candidates = [
+    path.join(homeDir, '.qbotdraw', 'drawio-webapp', 'src', 'main', 'webapp'),
+    path.join(homeDir, '.qbotdraw', 'drawio-webapp'),
+  ];
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'index.html'))) {
+      return dir;
+    }
+  }
+  return undefined;
+}
+
 export function loadBridgeConfig(
   env: Record<string, string | undefined> = process.env,
   overrides: BridgeConfigOverrides = {},
@@ -68,7 +84,10 @@ export function loadBridgeConfig(
       overrides.pluginDistDir ??
       cleanEnvValue(env.QBOTDRAW_PLUGIN_DIST_DIR) ??
       DEFAULT_PLUGIN_DIST_DIR,
-    drawioWebDir: overrides.drawioWebDir ?? cleanEnvValue(env.QBOTDRAW_DRAWIO_WEB_DIR),
+    drawioWebDir:
+      overrides.drawioWebDir ??
+      cleanEnvValue(env.QBOTDRAW_DRAWIO_WEB_DIR) ??
+      resolveDefaultDrawioWebDir(env.HOME ?? os.homedir()),
     drawioCli: overrides.drawioCli ?? cleanEnvValue(env.QBOTDRAW_DRAWIO_CLI),
   };
 }

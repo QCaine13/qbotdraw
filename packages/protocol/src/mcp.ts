@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { HumanAnnotationStateSchema } from './ir.js';
 import { GraphPatchSchema } from './patch.js';
 
 /**
@@ -200,6 +201,42 @@ export const EmbedPluginMessageSchema = z.discriminatedUnion('type', [
     type: z.literal('qbotdraw:set_layer_visibility'),
     layerId: z.string(),
     visible: z.boolean(),
+  }),
+  z.object({
+    type: z.literal('qbotdraw:annotate_drag_move'),
+    x: z.number(),
+    y: z.number(),
+  }),
+  z.object({
+    type: z.literal('qbotdraw:annotate_drag_hover'),
+    targetId: z.string().nullable(),
+    targetLabel: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal('qbotdraw:annotate_drag_drop'),
+    x: z.number(),
+    y: z.number(),
+  }),
+  z.object({
+    type: z.literal('qbotdraw:annotate_drag_cancel'),
+  }),
+  z.object({
+    type: z.literal('qbotdraw:send_annotation_to_agent'),
+    noteId: z.string().min(1),
+    targetId: z.string().optional(),
+    text: z.string().min(1),
+    xml: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal('qbotdraw:update_annotation_state'),
+    noteId: z.string().min(1),
+    state: HumanAnnotationStateSchema,
+    agentReply: z.string().optional(),
+    agentName: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal('qbotdraw:delete_annotation'),
+    noteId: z.string().min(1),
   }),
 ]);
 export type EmbedPluginMessage = z.infer<typeof EmbedPluginMessageSchema>;

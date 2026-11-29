@@ -8,12 +8,22 @@ import { z } from 'zod';
  * review layers, draft proposals, and Selection-as-Context subgraphs.
  */
 
+export const HUMAN_OPINION_TAG = 'human_opinion' as const;
+export const HUMAN_ANNOTATION_KIND = 'human_annotation' as const;
+export const HUMAN_LAYER_ID = 'layer-human-notes' as const;
+export const HUMAN_LAYER_NAME = '人类标注 (User Notes)' as const;
+
 export const NodeStatusSchema = z.enum(['confirmed', 'draft', 'review', 'deprecated']);
 export type NodeStatus = z.infer<typeof NodeStatusSchema>;
+
+export const HumanAnnotationStateSchema = z.enum(['draft', 'sending', 'feedback', 'resolved']);
+export type HumanAnnotationState = z.infer<typeof HumanAnnotationStateSchema>;
 
 export const NodeMetadataSchema = z.object({
   code_ref: z.string().optional(),
   status: NodeStatusSchema.optional(),
+  human_state: HumanAnnotationStateSchema.optional(),
+  agent_reply: z.string().optional(),
   spec: z.string().optional(),
   owner: z.string().optional(),
   agent: z.string().optional(),
@@ -35,7 +45,7 @@ export const GeometrySchema = z.object({
 });
 export type Geometry = z.infer<typeof GeometrySchema>;
 
-export const LayerKindSchema = z.enum(['base', 'review', 'proposal', 'custom']);
+export const LayerKindSchema = z.enum(['base', 'review', 'proposal', 'human', 'custom']);
 export type LayerKind = z.infer<typeof LayerKindSchema>;
 
 export const GraphLayerSchema = z.object({
@@ -59,6 +69,7 @@ export const GraphNodeSchema = z.object({
   style: z.string().optional(),
   isProposal: z.boolean().optional(),
   isReviewNote: z.boolean().optional(),
+  isHumanAnnotation: z.boolean().optional(),
   metadata: NodeMetadataSchema.default({}),
 });
 export type GraphNode = z.infer<typeof GraphNodeSchema>;
@@ -66,13 +77,14 @@ export type GraphNode = z.infer<typeof GraphNodeSchema>;
 export const GraphEdgeSchema = z.object({
   id: z.string().min(1),
   label: z.string().optional(),
-  source: z.string().min(1),
-  target: z.string().min(1),
+  source: z.string(),
+  target: z.string(),
   layerId: z.string().min(1).default('1'),
   parentId: z.string().min(1).default('1'),
   style: z.string().optional(),
   isProposal: z.boolean().optional(),
   isReviewConnector: z.boolean().optional(),
+  isHumanConnector: z.boolean().optional(),
   metadata: NodeMetadataSchema.default({}),
 });
 export type GraphEdge = z.infer<typeof GraphEdgeSchema>;

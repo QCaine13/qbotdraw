@@ -204,4 +204,53 @@ describe('EmbedBridgeController', () => {
       vi.useRealTimers();
     }
   });
+
+  it('flushes live XML via requestCurrentXml() without stale xml payload, supporting raw and base64 XML export replies', async () => {
+    const bus = createMockBus();
+    const sentMessages: unknown[] = [];
+    const iframeWin: PostMessageTarget = {
+      postMessage(message) {
+        sentMessages.push(message);
+      },
+    };
+
+    const initialXml = createEmptyMxFileXml('Live Flush', 'page-1');
+    const bridge = new EmbedBridgeController({
+      initialXml,
+      loadTimeoutMs: 0,
+      windowBus: bus,
+      getIframeWindow: () => iframeWin,
+    });
+
+    bridge.attach();
+    bus.emit(JSON.stringify({ event: 'configure' }));
+    bus.emit(JSON.stringify({ event: 'init' }));
+
+    // 1. Raw XML string returned via payload.xml (sentMessages[2] is the export request)
+    const p1 = bridge.requestCurrentXml(2000);
+    const req1 = JSON.parse(sentMessages[2] as string) as Record<string, unknown>;
+    expect(req1).toEqual({ action: 'export', format: 'xml' });
+    expect(req1.xml).toBeUndefined();
+
+    const editedXml = initialXml.replace('Live Flush', 'Live Edited Inline');
+    bus.emit(JSON.stringify({ event: 'export', format: 'xml', xml: editedXml }));
+    await expect(p1).resolves.toBe(editedXml);
+    expect(bridge.getCurrentXml()).toBe(editedXml);
+
+    // 2. Base64 data URI returned via payload.data
+    const p2 = bridge.requestCurrentXml(2000);
+    const edited2 = initialXml.replace('Live Flush', '把这个放大一些');
+    const b64 = Buffer.from(edited2, 'utf8').toString('base64');
+    bus.emit(
+      JSON.stringify({
+        event: 'export',
+        format: 'xml',
+        data: `data:application/xml;base64,${b64}`,
+      }),
+    );
+    await expect(p2).resolves.toBe(edited2);
+    expect(bridge.getCurrentXml()).toBe(edited2);
+
+    bridge.detach();
+  });
 });

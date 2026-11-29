@@ -374,4 +374,139 @@ describe('Self-Hosted Draw.io Native Plugin (Draw.loadPlugin)', () => {
 
     plugin.dispose();
   });
+
+  it('supports drag-to-node hover/drop annotation creation, one-time send button state, feedback, resolved, and edit-reset', () => {
+    const mock = createMockDrawioUi();
+    const win = createMockHostWindow();
+    const modelListeners = new Set<() => void>();
+    const gwCell = mock.cells.get('n-gw')!;
+    gwCell.geometry = { x: 100, y: 80, width: 140, height: 60 };
+
+    const g = mock.ui.editor.graph;
+    g.getDefaultParent = () => ({ id: '1' });
+    g.getCellAt = (x, y) => (x >= 100 && x <= 240 && y >= 80 && y <= 140 ? gwCell : null);
+    g.startEditingAtCell = vi.fn();
+    g.stopEditing = vi.fn();
+    g.model.addListener = (_ev, fn) => {
+      modelListeners.add(fn as () => void);
+    };
+    g.model.getRoot = () => ({ id: '0', children: Array.from(mock.cells.values()) });
+    g.model.setStyle = (cell, style) => {
+      cell.style = style;
+    };
+    g.insertVertex = (_parent, id, value, x, y, width, height, style) => {
+      const cellId = id ?? `v-${mock.cells.size}`;
+      const cell: MxCellLike = {
+        id: cellId,
+        vertex: true,
+        value,
+        style,
+        parent: { id: 'layer-human-notes' },
+        geometry: { x, y, width, height },
+      };
+      mock.cells.set(cellId, cell);
+      return cell;
+    };
+    g.insertEdge = (_parent, id, value, source, target, style) => {
+      const cellId = id ?? `e-${mock.cells.size}`;
+      const cell: MxCellLike = {
+        id: cellId,
+        edge: true,
+        value,
+        source,
+        target,
+        style,
+        parent: { id: 'layer-human-notes' },
+      };
+      mock.cells.set(cellId, cell);
+      return cell;
+    };
+    g.getEdges = (cell) =>
+      Array.from(mock.cells.values()).filter(
+        (c) => c.edge && (c.source === cell || c.target === cell),
+      );
+
+    const plugin = installQbotDrawPlugin(mock.ui, {
+      hostWindow: win.hostWindow,
+      enableDirectWs: false,
+    });
+
+    // 1. Hover over n-gw highlights it view-only & emits hover message
+    win.dispatchMessage({ type: 'qbotdraw:annotate_drag_move', x: 150, y: 100 });
+    expect(g.getCellStyle(gwCell, true)).toMatchObject({ strokeColor: '#d97706', strokeWidth: '4' });
+    expect(win.parentPosts.some((p) => (p.message as { targetId?: string }).targetId === 'n-gw')).toBe(
+      true,
+    );
+
+    // 2. Drop on n-gw creates bound note + arrow and triggers inline edit
+    win.dispatchMessage({ type: 'qbotdraw:annotate_drag_drop', x: 150, y: 100 });
+    const createdNote = Array.from(mock.cells.values()).find((c) => c.id.startsWith('human-note-'))!;
+    const createdArrow = Array.from(mock.cells.values()).find((c) => c.id.startsWith('human-arrow-'))!;
+    expect(createdNote).toBeDefined();
+    expect(createdArrow).toBeDefined();
+    expect(createdArrow.source).toBe(createdNote);
+    expect(createdArrow.target).toBe(gwCell);
+    expect((createdNote.value as { getAttribute: (k: string) => string }).getAttribute('human_state')).toBe(
+      'draft',
+    );
+
+    // Empty text triggers editing instead of sending
+    expect(plugin.sendHumanAnnotation(createdNote.id)).toBe(false);
+    expect(g.startEditingAtCell).toHaveBeenCalled();
+
+    // Write user opinion and send once -> transitions to sending & posts to host
+    (createdNote.value as { setAttribute: (k: string, v: string) => void }).setAttribute(
+      'label',
+      '请给网关加上限流',
+    );
+    expect(plugin.sendHumanAnnotation(createdNote.id)).toBe(true);
+    expect((createdNote.value as { getAttribute: (k: string) => string }).getAttribute('human_state')).toBe(
+      'sending',
+    );
+    const sendMsg = win.parentPosts.find(
+      (p) => (p.message as { type?: string }).type === 'qbotdraw:send_annotation_to_agent',
+    );
+    expect(sendMsg?.message).toMatchObject({
+      type: 'qbotdraw:send_annotation_to_agent',
+      noteId: createdNote.id,
+      targetId: 'n-gw',
+      text: '请给网关加上限流',
+    });
+
+    // 3. Agent feedback updates state back to feedback + stores agent_reply
+    win.dispatchMessage({
+      type: 'qbotdraw:update_annotation_state',
+      noteId: createdNote.id,
+      state: 'feedback',
+      agentReply: '需要按 IP 还是按 UID 限流？',
+    });
+    expect((createdNote.value as { getAttribute: (k: string) => string }).getAttribute('human_state')).toBe(
+      'feedback',
+    );
+    expect((createdNote.value as { getAttribute: (k: string) => string }).getAttribute('agent_reply')).toBe(
+      '需要按 IP 还是按 UID 限流？',
+    );
+
+    // 4. Agent resolved marks note green; manual label edit resets it back to draft
+    win.dispatchMessage({
+      type: 'qbotdraw:update_annotation_state',
+      noteId: createdNote.id,
+      state: 'resolved',
+      agentReply: '已添加限流规则',
+    });
+    expect(createdNote.style).toContain('#16a34a');
+    expect(createdArrow.style).toContain('#16a34a');
+
+    (createdNote.value as { setAttribute: (k: string, v: string) => void }).setAttribute(
+      'label',
+      '再加一个黑名单',
+    );
+    for (const fn of modelListeners) fn();
+    expect((createdNote.value as { getAttribute: (k: string) => string }).getAttribute('human_state')).toBe(
+      'draft',
+    );
+    expect(createdNote.style).toContain('#d97706');
+
+    plugin.dispose();
+  });
 });

@@ -63,6 +63,45 @@ interface PendingExport {
   format: string;
 }
 
+export function extractXmlFromExportPayload(payload: DrawioEmbedEvent): string | null {
+  const tryDecode = (raw: unknown): string | null => {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (trimmed.startsWith('<')) return trimmed;
+    const b64Match = /^data:[^;]*;base64,(.+)$/i.exec(trimmed);
+    const b64 = b64Match?.[1];
+    if (!b64) return null;
+    try {
+      let decoded = '';
+      if (typeof atob === 'function') {
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) {
+          bytes[i] = bin.charCodeAt(i);
+        }
+        decoded =
+          typeof TextDecoder !== 'undefined'
+            ? new TextDecoder('utf-8').decode(bytes)
+            : bin;
+      } else {
+        const nodeBuffer = (
+          globalThis as { Buffer?: { from(input: string, enc: string): { toString(enc: string): string } } }
+        ).Buffer;
+        if (nodeBuffer) {
+          decoded = nodeBuffer.from(b64, 'base64').toString('utf8');
+        }
+      }
+      const cleaned = decoded.trim();
+      return cleaned.startsWith('<') ? cleaned : null;
+    } catch {
+      return null;
+    }
+  };
+
+  return tryDecode(payload.xml) ?? tryDecode(payload.data);
+}
+
 /**
  * Draw.io Embed `postMessage` state machine (`proto=json` string frames) +
  * non-string JS object channel (`qbotdraw:*` per Draw.io `#5837`) for
@@ -236,6 +275,40 @@ export class EmbedBridgeController {
   }
 
   /**
+   * Silently requests the live in-memory XML from the Draw.io iframe (capturing
+   * any pending inline text edits before Draw.io's autosave timer fires).
+   */
+  requestCurrentXml(timeoutMs = 1500): Promise<string | null> {
+    if (this.phase !== 'ready') {
+      return Promise.resolve(null);
+    }
+
+    return new Promise<string | null>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingExports = this.pendingExports.filter((p) => p.timer !== timer);
+        resolve(null);
+      }, timeoutMs);
+
+      this.pendingExports.push({
+        resolve: (xml) => resolve(xml || null),
+        reject: () => resolve(null),
+        timer,
+        format: 'xml',
+      });
+
+      const sent = this.postDrawioAction({
+        action: 'export',
+        format: 'xml',
+      });
+      if (!sent) {
+        clearTimeout(timer);
+        this.pendingExports = this.pendingExports.filter((p) => p.timer !== timer);
+        resolve(null);
+      }
+    });
+  }
+
+  /**
    * Sends a non-string JS object message (`qbotdraw:*`) to a self-hosted Draw.io
    * iframe running `Draw.loadPlugin` (Draw.io `#5837` pattern — never collides
    * with `proto=json` string frames).
@@ -347,7 +420,14 @@ export class EmbedBridgeController {
 
       case 'export': {
         const format = typeof payload.format === 'string' ? payload.format : 'png';
-        const data = typeof payload.data === 'string' ? payload.data : '';
+        let data = typeof payload.data === 'string' ? payload.data : '';
+        if (format === 'xml') {
+          const extracted = extractXmlFromExportPayload(payload);
+          if (extracted) {
+            data = extracted;
+            this.currentXml = extracted;
+          }
+        }
         if (data) {
           this.callbacks.onExport?.(data, format);
         }

@@ -6,6 +6,11 @@ import {
   GraphLayer,
   GraphNode,
   GraphPage,
+  HUMAN_ANNOTATION_KIND,
+  HUMAN_LAYER_ID,
+  HUMAN_LAYER_NAME,
+  HUMAN_OPINION_TAG,
+  HumanAnnotationState,
   LayerKind,
   NodeMetadata,
   NodeStatus,
@@ -13,6 +18,7 @@ import {
 import {
   AcceptProposalOp,
   AddEdgeOp,
+  AddHumanAnnotationOp,
   AddNodeOp,
   AddPageOp,
   AddReviewNoteOp,
@@ -27,11 +33,14 @@ import {
 } from './patch.js';
 import {
   applyDraftStyle,
+  buildHumanAnnotationStyle,
+  buildHumanConnectorStyle,
   buildReviewConnectorStyle,
   buildReviewNoteStyle,
   DEFAULT_EDGE_STYLE,
   getAgentReviewTheme,
   getNodePreset,
+  HUMAN_ANNOTATION_THEME,
   inferNodeKindFromStyle,
   mergeStyle,
   parseStyle,
@@ -88,11 +97,20 @@ const KNOWN_OBJECT_ATTRS = new Set([
   'qbotdraw_kind',
   'qbotdraw_proposal',
   'qbotdraw_review',
+  'qbotdraw_human',
   'qbotdraw_layer_kind',
   'qbotdraw_color',
+  'human_state',
+  'agent_reply',
 ]);
 
 const VALID_STATUSES = new Set<NodeStatus>(['confirmed', 'draft', 'review', 'deprecated']);
+const VALID_HUMAN_STATES = new Set<HumanAnnotationState>([
+  'draft',
+  'sending',
+  'feedback',
+  'resolved',
+]);
 const VALID_SEVERITIES = new Set(['info', 'suggestion', 'warning', 'blocker'] as const);
 
 function isWrapperElement(el: XmlElementNode): boolean {
@@ -137,6 +155,10 @@ function extractMetadata(wrapper?: XmlElementNode): NodeMetadata {
   if (attrs.status && VALID_STATUSES.has(attrs.status as NodeStatus)) {
     meta.status = attrs.status as NodeStatus;
   }
+  if (attrs.human_state && VALID_HUMAN_STATES.has(attrs.human_state as HumanAnnotationState)) {
+    meta.human_state = attrs.human_state as HumanAnnotationState;
+  }
+  if (attrs.agent_reply !== undefined) meta.agent_reply = attrs.agent_reply;
   if (attrs.spec) meta.spec = attrs.spec;
   if (attrs.owner) meta.owner = attrs.owner;
   if (attrs.agent) meta.agent = attrs.agent;
@@ -173,6 +195,8 @@ function writeMetadataToWrapper(wrapper: XmlElementNode, metadata?: NodeMetadata
   if (!metadata) return;
   if (metadata.code_ref !== undefined) wrapper.attrs.code_ref = metadata.code_ref;
   if (metadata.status !== undefined) wrapper.attrs.status = metadata.status;
+  if (metadata.human_state !== undefined) wrapper.attrs.human_state = metadata.human_state;
+  if (metadata.agent_reply !== undefined) wrapper.attrs.agent_reply = metadata.agent_reply;
   if (metadata.spec !== undefined) wrapper.attrs.spec = metadata.spec;
   if (metadata.owner !== undefined) wrapper.attrs.owner = metadata.owner;
   if (metadata.agent !== undefined) wrapper.attrs.agent = metadata.agent;
@@ -203,6 +227,8 @@ function hasAnyMetadata(metadata?: NodeMetadata): boolean {
   return Boolean(
     metadata.code_ref ||
       metadata.status ||
+      metadata.human_state ||
+      metadata.agent_reply ||
       metadata.spec ||
       metadata.owner ||
       metadata.agent ||
@@ -240,12 +266,21 @@ function stripHtmlTags(label: string): string {
 
 function inferLayerKind(handle: CellHandle, name: string): LayerKind {
   const explicit = handle.wrapper?.attrs.qbotdraw_layer_kind;
-  if (explicit === 'base' || explicit === 'review' || explicit === 'proposal' || explicit === 'custom') {
+  if (
+    explicit === 'base' ||
+    explicit === 'review' ||
+    explicit === 'proposal' ||
+    explicit === 'human' ||
+    explicit === 'custom'
+  ) {
     return explicit;
   }
   if (handle.id === '1') return 'base';
   if (handle.id.startsWith('layer-review-') || /^review\s*:/i.test(name)) return 'review';
   if (handle.id.startsWith('layer-proposal-') || /^proposal\s*:/i.test(name)) return 'proposal';
+  if (handle.id.startsWith('layer-human-') || /^human\s*:/i.test(name) || name.includes('人类标注')) {
+    return 'human';
+  }
   return 'custom';
 }
 
@@ -360,9 +395,14 @@ function parseGraphPage(
     if (isEdge) {
       const source = h.cell.attrs.source ?? '';
       const target = h.cell.attrs.target ?? '';
-      if (!source && !target) continue;
+      const isHumanConnector =
+        h.wrapper?.attrs.qbotdraw_human === '1' ||
+        layerKind === 'human' ||
+        Boolean(metadata.tags?.includes(HUMAN_OPINION_TAG));
+      if (!source && !target && !isHumanConnector) continue;
       const isReviewConnector =
-        h.wrapper?.attrs.qbotdraw_review === '1' || layerKind === 'review';
+        !isHumanConnector &&
+        (h.wrapper?.attrs.qbotdraw_review === '1' || layerKind === 'review');
       edges.push({
         id: h.id,
         label: label || undefined,
@@ -373,14 +413,21 @@ function parseGraphPage(
         style,
         isProposal: isProposal || undefined,
         isReviewConnector: isReviewConnector || undefined,
+        isHumanConnector: isHumanConnector || undefined,
         metadata,
       });
     } else if (isVertex) {
       const kind =
         h.wrapper?.attrs.qbotdraw_kind ?? inferNodeKindFromStyle(style);
+      const isHumanAnnotation =
+        h.wrapper?.attrs.qbotdraw_human === '1' ||
+        kind === HUMAN_ANNOTATION_KIND ||
+        Boolean(metadata.tags?.includes(HUMAN_OPINION_TAG)) ||
+        (layerKind === 'human' && isVertex);
       const isReviewNote =
-        h.wrapper?.attrs.qbotdraw_review === '1' ||
-        (layerKind === 'review' && kind === 'note');
+        !isHumanAnnotation &&
+        (h.wrapper?.attrs.qbotdraw_review === '1' ||
+          (layerKind === 'review' && kind === 'note'));
       nodes.push({
         id: h.id,
         label,
@@ -391,8 +438,36 @@ function parseGraphPage(
         style,
         isProposal: isProposal || undefined,
         isReviewNote: isReviewNote || undefined,
+        isHumanAnnotation: isHumanAnnotation || undefined,
         metadata,
       });
+    }
+  }
+
+  // Dynamically sync each human annotation's target_id from its attached connector arrow(s)
+  const regularNodeIds = new Set(
+    nodes.filter((n) => !n.isHumanAnnotation).map((n) => n.id),
+  );
+  for (const node of nodes) {
+    if (!node.isHumanAnnotation) continue;
+    const attachedEdges = edges.filter(
+      (e) =>
+        (e.isHumanConnector || e.layerId === node.layerId) &&
+        (e.source === node.id || e.target === node.id),
+    );
+    if (attachedEdges.length === 0) continue;
+    let boundTargetId: string | undefined;
+    for (const edge of attachedEdges) {
+      const otherId = edge.source === node.id ? edge.target : edge.source;
+      if (otherId && regularNodeIds.has(otherId)) {
+        boundTargetId = otherId;
+        break;
+      }
+    }
+    if (boundTargetId) {
+      node.metadata.target_id = boundTargetId;
+    } else {
+      delete node.metadata.target_id;
     }
   }
 
@@ -624,6 +699,7 @@ export function serializeCanvasSnapshot(snapshot: CanvasSnapshot): string {
         hasAnyMetadata(node.metadata) ||
         Boolean(node.isProposal) ||
         Boolean(node.isReviewNote) ||
+        Boolean(node.isHumanAnnotation) ||
         (node.kind && node.kind !== 'generic');
 
       if (needsWrapper) {
@@ -641,6 +717,7 @@ export function serializeCanvasSnapshot(snapshot: CanvasSnapshot): string {
         }
         if (node.isProposal) wrapper.attrs.qbotdraw_proposal = '1';
         if (node.isReviewNote) wrapper.attrs.qbotdraw_review = '1';
+        if (node.isHumanAnnotation) wrapper.attrs.qbotdraw_human = '1';
         writeMetadataToWrapper(wrapper, node.metadata);
         rootChildren.push(wrapper);
       } else {
@@ -667,8 +744,8 @@ export function serializeCanvasSnapshot(snapshot: CanvasSnapshot): string {
           style,
           edge: '1',
           parent: edge.parentId || edge.layerId || '1',
-          source: edge.source,
-          target: edge.target,
+          ...(edge.source ? { source: edge.source } : {}),
+          ...(edge.target ? { target: edge.target } : {}),
         },
         children: [
           {
@@ -683,7 +760,8 @@ export function serializeCanvasSnapshot(snapshot: CanvasSnapshot): string {
       const needsWrapper =
         hasAnyMetadata(edge.metadata) ||
         Boolean(edge.isProposal) ||
-        Boolean(edge.isReviewConnector);
+        Boolean(edge.isReviewConnector) ||
+        Boolean(edge.isHumanConnector);
 
       if (needsWrapper) {
         const wrapper: XmlElementNode = {
@@ -697,6 +775,7 @@ export function serializeCanvasSnapshot(snapshot: CanvasSnapshot): string {
         };
         if (edge.isProposal) wrapper.attrs.qbotdraw_proposal = '1';
         if (edge.isReviewConnector) wrapper.attrs.qbotdraw_review = '1';
+        if (edge.isHumanConnector) wrapper.attrs.qbotdraw_human = '1';
         writeMetadataToWrapper(wrapper, edge.metadata);
         rootChildren.push(wrapper);
       } else {
@@ -934,6 +1013,52 @@ function ensureReviewLayer(
   }
   rootEl.children.splice(insertIdx, 0, wrapper);
   const handle: CellHandle = { container: wrapper, cell: cellEl, wrapper, id: layerId };
+  handles.push(handle);
+  return handle;
+}
+
+function ensureHumanLayer(
+  rootEl: XmlElementNode,
+  handles: CellHandle[],
+  layerName?: string,
+): CellHandle {
+  const existing = handles.find((h) => h.id === HUMAN_LAYER_ID);
+  if (existing) return existing;
+
+  const cellEl: XmlElementNode = {
+    type: 'element',
+    name: 'mxCell',
+    attrs: { parent: '0' },
+    children: [],
+  };
+  const wrapper: XmlElementNode = {
+    type: 'element',
+    name: 'object',
+    attrs: {
+      id: HUMAN_LAYER_ID,
+      label: layerName ?? HUMAN_LAYER_NAME,
+      qbotdraw_layer_kind: 'human',
+      qbotdraw_color: HUMAN_ANNOTATION_THEME.stroke,
+    },
+    children: [cellEl],
+  };
+
+  let insertIdx = rootEl.children.length;
+  for (let i = rootEl.children.length - 1; i >= 0; i--) {
+    const child = rootEl.children[i];
+    if (child?.type !== 'element') continue;
+    const inner = isWrapperElement(child)
+      ? findChildElement(child, 'mxCell')
+      : child.name === 'mxCell'
+        ? child
+        : undefined;
+    if (inner && (inner.attrs.id === '0' || inner.attrs.parent === '0')) {
+      insertIdx = i + 1;
+      break;
+    }
+  }
+  rootEl.children.splice(insertIdx, 0, wrapper);
+  const handle: CellHandle = { container: wrapper, cell: cellEl, wrapper, id: HUMAN_LAYER_ID };
   handles.push(handle);
   return handle;
 }
@@ -1505,6 +1630,154 @@ export function applyGraphPatchToXml(
           page.rootEl.children.push(connWrapper);
           createdIds.push(connId);
         }
+
+        affectedPages.add(page.id);
+        appliedOps++;
+        break;
+      }
+
+      case 'add_human_annotation': {
+        const annOp: AddHumanAnnotationOp = op;
+        const humanLayer = ensureHumanLayer(page.rootEl, handles, annOp.layerName);
+        existingIds.add(humanLayer.id);
+
+        const noteId =
+          annOp.id && !existingIds.has(annOp.id)
+            ? annOp.id
+            : makeUniqueId('human-note', existingIds);
+        existingIds.add(noteId);
+
+        const hasTarget = Boolean(annOp.targetId && handles.some((h) => h.id === annOp.targetId));
+        if (annOp.targetId && !hasTarget) {
+          warnings.push(
+            `add_human_annotation: target "${annOp.targetId}" not found on page "${page.id}"; placed with free-pointing arrow.`,
+          );
+        }
+
+        const noteWidth = 240;
+        const noteHeight = 104;
+        const pos =
+          annOp.position ??
+          computeAutoPosition(
+            handles,
+            noteWidth,
+            noteHeight,
+            hasTarget ? annOp.targetId : undefined,
+            'right',
+          );
+
+        const trimmedText = annOp.text.trim();
+        const label = trimmedText || '双击输入意见…';
+        const tag = annOp.tag?.trim() || HUMAN_OPINION_TAG;
+        const author = annOp.author?.trim() || 'user';
+
+        const noteCell: XmlElementNode = {
+          type: 'element',
+          name: 'mxCell',
+          attrs: {
+            style: buildHumanAnnotationStyle('draft'),
+            vertex: '1',
+            parent: humanLayer.id,
+          },
+          children: [
+            {
+              type: 'element',
+              name: 'mxGeometry',
+              attrs: {
+                x: String(pos.x),
+                y: String(pos.y),
+                width: String(noteWidth),
+                height: String(noteHeight),
+                as: 'geometry',
+              },
+              children: [],
+            },
+          ],
+        };
+
+        const noteWrapper: XmlElementNode = {
+          type: 'element',
+          name: 'object',
+          attrs: {
+            id: noteId,
+            label,
+            owner: author,
+            tags: tag,
+            human_state: 'draft',
+            qbotdraw_kind: HUMAN_ANNOTATION_KIND,
+            qbotdraw_human: '1',
+            ...(hasTarget && annOp.targetId ? { target_id: annOp.targetId } : {}),
+          },
+          children: [noteCell],
+        };
+        page.rootEl.children.push(noteWrapper);
+        handles.push({
+          container: noteWrapper,
+          cell: noteCell,
+          wrapper: noteWrapper,
+          id: noteId,
+        });
+        createdIds.push(noteId);
+
+        const arrowId = makeUniqueId('human-arrow', existingIds);
+        const tp = annOp.targetPoint ?? {
+          x: Math.max(20, pos.x - 110),
+          y: Math.round(pos.y + noteHeight / 2),
+        };
+        const arrowGeometry: XmlElementNode = hasTarget
+          ? {
+              type: 'element',
+              name: 'mxGeometry',
+              attrs: { relative: '1', as: 'geometry' },
+              children: [],
+            }
+          : {
+              type: 'element',
+              name: 'mxGeometry',
+              attrs: { relative: '1', as: 'geometry' },
+              children: [
+                {
+                  type: 'element',
+                  name: 'mxPoint',
+                  attrs: { x: String(tp.x), y: String(tp.y), as: 'targetPoint' },
+                  children: [],
+                },
+              ],
+            };
+
+        const arrowCell: XmlElementNode = {
+          type: 'element',
+          name: 'mxCell',
+          attrs: {
+            style: buildHumanConnectorStyle(),
+            edge: '1',
+            parent: humanLayer.id,
+            source: noteId,
+            ...(hasTarget && annOp.targetId ? { target: annOp.targetId } : {}),
+          },
+          children: [arrowGeometry],
+        };
+        const arrowWrapper: XmlElementNode = {
+          type: 'element',
+          name: 'object',
+          attrs: {
+            id: arrowId,
+            label: '',
+            owner: author,
+            tags: tag,
+            qbotdraw_human: '1',
+            ...(hasTarget && annOp.targetId ? { target_id: annOp.targetId } : {}),
+          },
+          children: [arrowCell],
+        };
+        page.rootEl.children.push(arrowWrapper);
+        handles.push({
+          container: arrowWrapper,
+          cell: arrowCell,
+          wrapper: arrowWrapper,
+          id: arrowId,
+        });
+        createdIds.push(arrowId);
 
         affectedPages.add(page.id);
         appliedOps++;

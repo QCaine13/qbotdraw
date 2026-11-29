@@ -1,4 +1,4 @@
-import { getAgentReviewTheme, GraphNode } from '@qbotdraw/protocol';
+import { getAgentReviewTheme, GraphNode, HUMAN_ANNOTATION_THEME } from '@qbotdraw/protocol';
 import { buildMcpConfigSnippets, getActivePage, stripHtmlForDisplay } from '../shared/xml-helpers.js';
 import { EmbedBridgeController } from './embed-bridge.js';
 import { WorkbenchState, WorkbenchStateController, WorkflowMode } from './state.js';
@@ -150,9 +150,15 @@ export function renderOfflineCanvasSvg(
       const y2 = dst.y + dst.h / 2;
       const isHighlighted = hlEdges.has(e.id);
       const isDraft = Boolean(e.isProposal || e.metadata.status === 'draft');
-      const stroke = isHighlighted ? hlColor : isDraft ? '#7c3aed' : '#64748b';
+      const stroke = isHighlighted
+        ? hlColor
+        : isDraft
+          ? '#7c3aed'
+          : e.isHumanConnector
+            ? HUMAN_ANNOTATION_THEME.stroke
+            : '#64748b';
       const dash = isDraft || e.isReviewConnector ? 'stroke-dasharray="6 4"' : '';
-      const strokeWidth = isHighlighted ? 3 : 1.75;
+      const strokeWidth = isHighlighted || e.isHumanConnector ? 2.5 : 1.75;
       const midX = (x1 + x2) / 2;
       const midY = (y1 + y2) / 2;
       const cleanEdgeLabel = e.label ? stripHtmlForDisplay(e.label, 32) : '';
@@ -170,8 +176,13 @@ export function renderOfflineCanvasSvg(
       const isSelected = selectedSet.has(n.id);
       const isHighlighted = hlNodes.has(n.id);
       const isDraft = Boolean(n.isProposal || n.metadata.status === 'draft');
+      const isHuman = Boolean(n.isHumanAnnotation);
       const isReview = Boolean(n.isReviewNote);
-      const reviewTheme = isReview ? getAgentReviewTheme(n.metadata.agent ?? 'review') : null;
+      const reviewTheme = isHuman
+        ? HUMAN_ANNOTATION_THEME
+        : isReview
+          ? getAgentReviewTheme(n.metadata.agent ?? 'review')
+          : null;
 
       const fill = reviewTheme
         ? reviewTheme.fill
@@ -222,6 +233,9 @@ export function mountWorkbenchSidebar(
   controller: WorkbenchStateController,
   embedBridge: EmbedBridgeController,
   onReloadIframe?: () => void,
+  hooks?: {
+    registerHoverListener?: (cb: (targetId: string | null, targetLabel?: string) => void) => void;
+  },
 ): () => void {
   const sidebarEl = byId<HTMLElement>(doc, 'ai-sidebar');
   const expandBtn = byId<HTMLButtonElement>(doc, 'btn-expand-sidebar');
@@ -231,6 +245,7 @@ export function mountWorkbenchSidebar(
   const wsStatusText = byId<HTMLElement>(doc, 'ws-status-text');
   const docTitleEl = byId<HTMLElement>(doc, 'doc-title');
   const pageSelect = byId<HTMLSelectElement>(doc, 'page-select');
+  const saveAsBtn = byId<HTMLButtonElement>(doc, 'btn-save-as');
   const undoBtn = byId<HTMLButtonElement>(doc, 'btn-undo-patch');
   const undoCount = byId<HTMLElement>(doc, 'undo-count');
   const copyMcpBtn = byId<HTMLButtonElement>(doc, 'btn-copy-mcp');
@@ -318,7 +333,34 @@ export function mountWorkbenchSidebar(
   const copyMcpJsonBtn = byId<HTMLButtonElement>(doc, 'btn-copy-mcp-json');
   const copyMcpTomlBtn = byId<HTMLButtonElement>(doc, 'btn-copy-mcp-toml');
 
+  const saveAsModal = byId<HTMLElement>(doc, 'save-as-modal');
+  const saveAsCurrentPathEl = byId<HTMLElement>(doc, 'save-as-current-path');
+  const saveAsPathInput = byId<HTMLInputElement>(doc, 'save-as-path-input');
+  const saveAsSwitchCheckbox = byId<HTMLInputElement>(doc, 'save-as-switch-checkbox');
+  const saveAsFeedback = byId<HTMLElement>(doc, 'save-as-feedback');
+  const closeSaveAsModalBtn = byId<HTMLButtonElement>(doc, 'btn-close-save-as-modal');
+  const downloadDrawioBtn = byId<HTMLButtonElement>(doc, 'btn-download-drawio');
+  const confirmSaveAsBtn = byId<HTMLButtonElement>(doc, 'btn-confirm-save-as');
+
+  const drawioFrame = byId<HTMLIFrameElement>(doc, 'drawio-frame');
+  const canvasPane = byId<HTMLElement>(doc, 'canvas-pane');
+  const canvasDropOverlay = byId<HTMLElement>(doc, 'canvas-drop-overlay');
+  const dragAnnotateGhost = byId<HTMLElement>(doc, 'drag-annotate-ghost');
+  const dragAnnotateBtn = byId<HTMLButtonElement>(doc, 'btn-drag-annotate');
+  const toolAnnotateBtn = byId<HTMLButtonElement>(doc, 'btn-tool-annotate');
+  const humanAnnotationCount = byId<HTMLElement>(doc, 'human-annotation-count');
+  const humanAnnotatePopover = byId<HTMLElement>(doc, 'human-annotate-popover');
+  const closeAnnotatePopoverBtn = byId<HTMLButtonElement>(doc, 'btn-close-annotate-popover');
+  const annotateTargetSelect = byId<HTMLSelectElement>(doc, 'annotate-target-select');
+  const annotateTextInput = byId<HTMLTextAreaElement>(doc, 'annotate-text-input');
+  const placeAnnotationBtn = byId<HTMLButtonElement>(doc, 'btn-place-annotation');
+  const humanAnnotationListWrap = byId<HTMLElement>(doc, 'human-annotation-list-wrap');
+  const humanAnnotationList = byId<HTMLElement>(doc, 'human-annotation-list');
+  const sendAnnotationsToAgentBtn = byId<HTMLButtonElement>(doc, 'btn-send-annotations-to-agent');
+
   let pickerOpen = false;
+  let annotatePopoverOpen = false;
+  let overwriteConfirmPending = false;
   let lastBannerNotice: string | null = null;
   let bannerTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -409,6 +451,323 @@ export function mountWorkbenchSidebar(
     const snippets = buildMcpConfigSnippets(controller.getState().bridgeHttpUrl);
     await copyToClipboard(snippets.qbotNodeToml);
     controller.setBannerNotice('已复制 qbot-node [[mcp]] TOML');
+  });
+
+  const resetSaveAsModalState = () => {
+    overwriteConfirmPending = false;
+    if (confirmSaveAsBtn) confirmSaveAsBtn.textContent = '保存到本机';
+    if (saveAsFeedback) {
+      saveAsFeedback.textContent = '';
+      saveAsFeedback.className = 'save-as-feedback hidden';
+    }
+  };
+
+  saveAsBtn?.addEventListener('click', async () => {
+    resetSaveAsModalState();
+    const state = controller.getState();
+    if (saveAsCurrentPathEl) {
+      saveAsCurrentPathEl.textContent = state.filePath || '未绑定本地文件（仅内存）';
+    }
+    saveAsModal?.classList.remove('hidden');
+    const info = await controller.fetchFileInfo();
+    if (saveAsCurrentPathEl) {
+      saveAsCurrentPathEl.textContent = info.filePath || '未绑定本地文件（仅内存）';
+    }
+    if (saveAsPathInput) {
+      saveAsPathInput.value = info.suggestedSaveAsPath;
+      saveAsPathInput.focus();
+      saveAsPathInput.select();
+    }
+  });
+
+  closeSaveAsModalBtn?.addEventListener('click', () => {
+    saveAsModal?.classList.add('hidden');
+    resetSaveAsModalState();
+  });
+  saveAsModal?.addEventListener('click', (ev) => {
+    if (ev.target === saveAsModal) {
+      saveAsModal.classList.add('hidden');
+      resetSaveAsModalState();
+    }
+  });
+  saveAsPathInput?.addEventListener('input', () => {
+    if (overwriteConfirmPending) resetSaveAsModalState();
+  });
+
+  const performSaveAs = async () => {
+    const targetPath = saveAsPathInput?.value.trim() ?? '';
+    if (!targetPath) {
+      if (saveAsFeedback) {
+        saveAsFeedback.textContent = '请输入要保存的文件路径或文件名';
+        saveAsFeedback.className = 'save-as-feedback error';
+      }
+      return;
+    }
+    const switchTarget = saveAsSwitchCheckbox ? saveAsSwitchCheckbox.checked : true;
+    const result = await controller.saveAsFile({
+      targetPath,
+      switchTarget,
+      overwrite: overwriteConfirmPending,
+    });
+    if (result.ok) {
+      saveAsModal?.classList.add('hidden');
+      resetSaveAsModalState();
+      return;
+    }
+    if (result.exists && !overwriteConfirmPending) {
+      overwriteConfirmPending = true;
+      if (confirmSaveAsBtn) confirmSaveAsBtn.textContent = '确认覆盖保存';
+      if (saveAsFeedback) {
+        saveAsFeedback.textContent = `文件已存在：${result.filePath}。再次点击「确认覆盖保存」将覆盖该文件，或修改上方文件名。`;
+        saveAsFeedback.className = 'save-as-feedback warn';
+      }
+      return;
+    }
+    if (saveAsFeedback) {
+      saveAsFeedback.textContent = result.error ?? '保存失败';
+      saveAsFeedback.className = 'save-as-feedback error';
+    }
+  };
+
+  confirmSaveAsBtn?.addEventListener('click', () => {
+    void performSaveAs();
+  });
+  saveAsPathInput?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' && !ev.isComposing) {
+      ev.preventDefault();
+      void performSaveAs();
+    }
+  });
+
+  downloadDrawioBtn?.addEventListener('click', () => {
+    const state = controller.getState();
+    const rawName = (saveAsPathInput?.value.trim() || state.docTitle || 'architecture.drawio')
+      .split(/[\\/]/)
+      .pop() || 'architecture.drawio';
+    const fileName = /\.(drawio|xml)$/i.test(rawName) ? rawName : `${rawName}.drawio`;
+    const blob = new Blob([state.xml], { type: 'application/xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = doc.createElement('a');
+    link.href = url;
+    link.download = fileName;
+    doc.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    controller.setBannerNotice(`已下载 ${fileName} 到浏览器下载目录`);
+  });
+
+  const setAnnotatePopoverOpen = (open: boolean) => {
+    annotatePopoverOpen = open;
+    humanAnnotatePopover?.classList.toggle('hidden', !open);
+    if (toolAnnotateBtn) {
+      toolAnnotateBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      toolAnnotateBtn.classList.toggle('btn-active', open);
+    }
+    if (open) {
+      void controller.syncLatestCanvasFromEmbed();
+      const state = controller.getState();
+      const activePage = getActivePage(state.snapshot, state.activePageId);
+      const selectedRegularNode = state.selectedIds.find((id) => {
+        const node = activePage?.nodes.find((n) => n.id === id);
+        return Boolean(node && !node.isReviewNote && !node.isHumanAnnotation);
+      });
+      if (annotateTargetSelect && selectedRegularNode) {
+        annotateTargetSelect.value = selectedRegularNode;
+      }
+      annotateTextInput?.focus();
+    }
+  };
+
+  toolAnnotateBtn?.addEventListener('click', () => {
+    setAnnotatePopoverOpen(!annotatePopoverOpen);
+  });
+  closeAnnotatePopoverBtn?.addEventListener('click', () => {
+    setAnnotatePopoverOpen(false);
+  });
+
+  // Drag-from-floating-button onto any Draw.io node
+  let activeHoverId: string | null = null;
+  hooks?.registerHoverListener?.((targetId, targetLabel) => {
+    activeHoverId = targetId;
+    if (dragAnnotateGhost) {
+      dragAnnotateGhost.textContent = targetId
+        ? `💬 放手标注 → ${targetLabel || targetId}`
+        : '💬 放手放置自由标注意见';
+      dragAnnotateGhost.classList.toggle('has-target', Boolean(targetId));
+    }
+  });
+
+  if (dragAnnotateBtn) {
+    let dragging = false;
+    let dragActive = false;
+    let startX = 0;
+    let startY = 0;
+    let activePointerId: number | null = null;
+
+    const cleanupDragListeners = () => {
+      doc.removeEventListener('pointermove', onPointerMove);
+      doc.removeEventListener('pointerup', onPointerUp);
+      doc.removeEventListener('pointercancel', onPointerCancel);
+      doc.removeEventListener('keydown', onEscapeCancel);
+    };
+
+    const endDragOverlay = () => {
+      dragging = false;
+      dragActive = false;
+      activePointerId = null;
+      activeHoverId = null;
+      canvasDropOverlay?.classList.add('hidden');
+      dragAnnotateGhost?.classList.remove('has-target');
+      dragAnnotateBtn.classList.remove('btn-active');
+      cleanupDragListeners();
+    };
+
+    const toIframeCoords = (clientX: number, clientY: number): { inFrame: boolean; x: number; y: number } => {
+      const rect = drawioFrame?.getBoundingClientRect();
+      if (!rect || rect.width <= 0 || rect.height <= 0) {
+        return { inFrame: false, x: 0, y: 0 };
+      }
+      const inFrame =
+        clientX >= rect.left &&
+        clientX <= rect.right &&
+        clientY >= rect.top &&
+        clientY <= rect.bottom;
+      return { inFrame, x: clientX - rect.left, y: clientY - rect.top };
+    };
+
+    const positionGhost = (clientX: number, clientY: number) => {
+      if (!dragAnnotateGhost || !canvasPane) return;
+      const paneRect = canvasPane.getBoundingClientRect();
+      dragAnnotateGhost.style.left = `${Math.round(clientX - paneRect.left + 14)}px`;
+      dragAnnotateGhost.style.top = `${Math.round(clientY - paneRect.top - 16)}px`;
+    };
+
+    const onPointerMove = (ev: PointerEvent) => {
+      if (!dragging || (activePointerId !== null && ev.pointerId !== activePointerId)) return;
+      const dist = Math.hypot(ev.clientX - startX, ev.clientY - startY);
+      if (!dragActive && dist > 6) {
+        dragActive = true;
+        setAnnotatePopoverOpen(false);
+        canvasDropOverlay?.classList.remove('hidden');
+        dragAnnotateBtn.classList.add('btn-active');
+      }
+      if (!dragActive) return;
+
+      positionGhost(ev.clientX, ev.clientY);
+      const { inFrame, x, y } = toIframeCoords(ev.clientX, ev.clientY);
+      if (inFrame && embedBridge.hasNativePlugin()) {
+        embedBridge.sendPluginMessage({
+          type: 'qbotdraw:annotate_drag_move',
+          x,
+          y,
+        });
+      } else if (dragAnnotateGhost) {
+        dragAnnotateGhost.textContent = inFrame
+          ? '💬 放手放置标注意见'
+          : '💬 拖到左侧画布节点上放手';
+      }
+    };
+
+    const onPointerCancel = () => {
+      if (dragActive && embedBridge.hasNativePlugin()) {
+        embedBridge.sendPluginMessage({ type: 'qbotdraw:annotate_drag_cancel' });
+      }
+      endDragOverlay();
+    };
+
+    const onEscapeCancel = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        onPointerCancel();
+      }
+    };
+
+    const onPointerUp = (ev: PointerEvent) => {
+      if (!dragging || (activePointerId !== null && ev.pointerId !== activePointerId)) return;
+      const wasDrag = dragActive;
+      const { inFrame, x, y } = toIframeCoords(ev.clientX, ev.clientY);
+      endDragOverlay();
+
+      if (!wasDrag) {
+        if (embedBridge.hasNativePlugin()) {
+          controller.setBannerNotice('提示：按住「拖到节点标注」直接拖到画布任意节点上放手即可生成并编辑');
+        } else {
+          setAnnotatePopoverOpen(!annotatePopoverOpen);
+        }
+        return;
+      }
+
+      if (!inFrame) return;
+
+      if (embedBridge.hasNativePlugin()) {
+        embedBridge.sendPluginMessage({
+          type: 'qbotdraw:annotate_drag_drop',
+          x,
+          y,
+        });
+      } else {
+        const state = controller.getState();
+        const activePage = getActivePage(state.snapshot, state.activePageId);
+        const selectedRegular = state.selectedIds.find((id) => {
+          const n = activePage?.nodes.find((item) => item.id === id);
+          return Boolean(n && !n.isReviewNote && !n.isHumanAnnotation);
+        });
+        controller.addHumanAnnotation({
+          targetId: activeHoverId ?? selectedRegular,
+          text: '',
+          tag: 'human_opinion',
+        });
+        setAnnotatePopoverOpen(true);
+      }
+    };
+
+    dragAnnotateBtn.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0) return;
+      ev.preventDefault();
+      dragging = true;
+      dragActive = false;
+      activePointerId = ev.pointerId;
+      startX = ev.clientX;
+      startY = ev.clientY;
+      doc.addEventListener('pointermove', onPointerMove);
+      doc.addEventListener('pointerup', onPointerUp);
+      doc.addEventListener('pointercancel', onPointerCancel);
+      doc.addEventListener('keydown', onEscapeCancel);
+    });
+  }
+
+  const placeHumanAnnotationFromPopover = () => {
+    const targetId = annotateTargetSelect?.value || undefined;
+    const text = annotateTextInput?.value ?? '';
+    controller.addHumanAnnotation({
+      targetId,
+      text,
+      tag: 'human_opinion',
+    });
+    if (annotateTextInput) {
+      annotateTextInput.value = '';
+    }
+  };
+
+  placeAnnotationBtn?.addEventListener('click', placeHumanAnnotationFromPopover);
+  annotateTextInput?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey) && !ev.isComposing) {
+      ev.preventDefault();
+      placeHumanAnnotationFromPopover();
+    }
+  });
+
+  sendAnnotationsToAgentBtn?.addEventListener('click', async () => {
+    const count = controller.getState().humanAnnotations.length;
+    if (count === 0) return;
+    setAnnotatePopoverOpen(false);
+    try {
+      await controller.sendChatPrompt(
+        '请查看当前画布中带 #human_opinion 标签的「用户标注意见」（包括箭头指向的节点），逐条回应我的意见，并在需要改图时生成草稿补丁。',
+      );
+    } catch (err) {
+      controller.setBannerNotice(err instanceof Error ? err.message : '发送标注给 Agent 失败');
+    }
   });
 
   contextModeSelect?.addEventListener('change', () => {
@@ -556,7 +915,10 @@ export function mountWorkbenchSidebar(
               : '未连接';
     }
 
-    if (docTitleEl) docTitleEl.textContent = state.docTitle;
+    if (docTitleEl) {
+      docTitleEl.textContent = state.docTitle;
+      docTitleEl.title = state.filePath || state.docTitle;
+    }
     if (undoCount) undoCount.textContent = String(state.undoStackDepth);
     if (bannerNotice) {
       bannerNotice.classList.toggle('hidden', !state.bannerNotice);
@@ -764,7 +1126,8 @@ export function mountWorkbenchSidebar(
     }
 
     if (nodePickerList) {
-      const nodes = activePage?.nodes.filter((n) => !n.isReviewNote) ?? [];
+      const nodes =
+        activePage?.nodes.filter((n) => !n.isReviewNote && !n.isHumanAnnotation) ?? [];
       const selectedSet = new Set(state.selectedIds);
       if (nodes.length === 0) {
         nodePickerList.innerHTML = '<span class="muted-text">画布中还没有节点。</span>';
@@ -789,17 +1152,91 @@ export function mountWorkbenchSidebar(
       }
     }
 
-    // Dry-Run entry node selector
+    // Dry-Run entry node selector & Human Annotate target selector
+    const regularNodes =
+      activePage?.nodes.filter((n) => !n.isReviewNote && !n.isHumanAnnotation) ?? [];
     if (dryRunEntrySelect) {
-      const nodes = activePage?.nodes.filter((n) => !n.isReviewNote) ?? [];
       const currentVal = dryRunEntrySelect.value || state.selectedIds[0] || '';
       dryRunEntrySelect.innerHTML = [
         '<option value="">（自动：优先选中节点 / 首个节点）</option>',
-        ...nodes.map(
+        ...regularNodes.map(
           (n) =>
             `<option value="${escapeHtml(n.id)}" ${n.id === currentVal ? 'selected' : ''}>${escapeHtml(stripHtmlForDisplay(n.label || n.id, 32) || n.id)}</option>`,
         ),
       ].join('');
+    }
+    if (annotateTargetSelect) {
+      const prevVal = annotateTargetSelect.value;
+      const selectedRegular = state.selectedIds.find((id) =>
+        regularNodes.some((n) => n.id === id),
+      );
+      const nextTarget =
+        prevVal && regularNodes.some((n) => n.id === prevVal)
+          ? prevVal
+          : (selectedRegular ?? '');
+      annotateTargetSelect.innerHTML = [
+        '<option value="">自由指向箭头（放到图上后可拖动箭头绑定节点）</option>',
+        ...regularNodes.map(
+          (n) =>
+            `<option value="${escapeHtml(n.id)}" ${n.id === nextTarget ? 'selected' : ''}>指向：${escapeHtml(stripHtmlForDisplay(n.label || n.id, 30) || n.id)}</option>`,
+        ),
+      ].join('');
+    }
+
+    // Human Tools annotations badge & list
+    const annotations = state.humanAnnotations;
+    if (humanAnnotationCount) {
+      humanAnnotationCount.textContent = String(annotations.length);
+      humanAnnotationCount.classList.toggle('hidden', annotations.length === 0);
+    }
+    if (humanAnnotationListWrap && humanAnnotationList) {
+      humanAnnotationListWrap.classList.toggle('hidden', annotations.length === 0);
+      if (annotations.length === 0) {
+        humanAnnotationList.innerHTML = '';
+      } else {
+        humanAnnotationList.innerHTML = annotations
+          .map((ann) => {
+            const targetText = ann.targetLabel ? `→ ${ann.targetLabel}` : '↗ 自由指向';
+            const stateBadge =
+              ann.humanState === 'resolved'
+                ? ' · ✓ 已调整'
+                : ann.humanState === 'sending'
+                  ? ' · ⏳ 处理中'
+                  : ann.humanState === 'feedback'
+                    ? ' · 🤖 有反馈'
+                    : '';
+            return `
+            <div class="item-row human-ann-row">
+              <button type="button" class="human-ann-locate" data-locate-human="${escapeHtml(ann.id)}" title="在画布中选中此标注">
+                <span class="human-ann-target">${escapeHtml(targetText)}${escapeHtml(stateBadge)}</span>
+                <span class="human-ann-text">${escapeHtml(stripHtmlForDisplay(ann.text, 48))}</span>
+              </button>
+              <button type="button" class="icon-btn icon-btn-sm" data-delete-human="${escapeHtml(ann.id)}" title="删除此条标注">✕</button>
+            </div>`;
+          })
+          .join('');
+        humanAnnotationList
+          .querySelectorAll<HTMLButtonElement>('[data-locate-human]')
+          .forEach((btn) => {
+            btn.addEventListener('click', () => {
+              const id = btn.dataset.locateHuman;
+              if (id) {
+                controller.setSelection([id], {
+                  notifyBridge: true,
+                  pushToCanvas: true,
+                });
+              }
+            });
+          });
+        humanAnnotationList
+          .querySelectorAll<HTMLButtonElement>('[data-delete-human]')
+          .forEach((btn) => {
+            btn.addEventListener('click', () => {
+              const id = btn.dataset.deleteHuman;
+              if (id) controller.deleteHumanAnnotation(id);
+            });
+          });
+      }
     }
 
     // Draft Proposal Inbox (auto-hide when 0)

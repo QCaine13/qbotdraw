@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import {
@@ -80,6 +81,47 @@ export interface ProposalSummary {
   edgeIds: string[];
 }
 
+export interface SaveAsOptions {
+  switchTarget?: boolean;
+  overwrite?: boolean;
+  xml?: string;
+}
+
+export interface SaveAsResult {
+  ok: boolean;
+  filePath: string;
+  docTitle?: string;
+  switched?: boolean;
+  exists?: boolean;
+  error?: string;
+}
+
+export function suggestSaveAsPath(
+  currentFilePath?: string,
+  docTitle?: string,
+  cwd = process.cwd(),
+): string {
+  const dir = currentFilePath ? path.dirname(currentFilePath) : cwd;
+  const rawName = currentFilePath
+    ? path.basename(currentFilePath)
+    : (docTitle && docTitle !== '未命名.drawio' ? path.basename(docTitle) : 'architecture.drawio');
+  const ext = /\.(drawio|xml)$/i.test(rawName) ? path.extname(rawName) : '.drawio';
+  const stem = rawName.slice(0, rawName.length - (path.extname(rawName).length || 0)) || 'architecture';
+
+  if (!currentFilePath) {
+    const first = path.join(dir, `${stem}${ext}`);
+    if (!fs.existsSync(first)) return first;
+  }
+
+  for (let i = 2; i < 1000; i++) {
+    const candidate = path.join(dir, `${stem}-v${i}${ext}`);
+    if (!fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return path.join(dir, `${stem}-${Date.now()}${ext}`);
+}
+
 export function snapshotHasContent(snapshot: CanvasSnapshot): boolean {
   if (snapshot.pages.length > 1) return true;
   return snapshot.pages.some(
@@ -101,7 +143,7 @@ export class CanvasStore extends EventEmitter {
   private revision = 0;
   private docId?: string;
   private docTitle?: string;
-  private readonly filePath?: string;
+  private filePath?: string;
   private readonly maxHistory: number;
   private readonly undoStack: HistoryEntry[] = [];
   private readonly redoStack: HistoryEntry[] = [];
@@ -624,6 +666,89 @@ export class CanvasStore extends EventEmitter {
     fs.writeFileSync(this.filePath, this.xml, 'utf8');
   }
 
+  saveAs(rawTargetPath: string, options: SaveAsOptions = {}): SaveAsResult {
+    const trimmed = rawTargetPath.trim();
+    if (!trimmed) {
+      return { ok: false, filePath: '', error: '请输入目标文件路径' };
+    }
+
+    let expanded = trimmed;
+    if (expanded === '~') {
+      expanded = os.homedir();
+    } else if (expanded.startsWith('~/') || expanded.startsWith('~\\')) {
+      expanded = path.join(os.homedir(), expanded.slice(2));
+    }
+
+    const baseDir = this.filePath ? path.dirname(this.filePath) : process.cwd();
+    let resolved = path.isAbsolute(expanded)
+      ? path.normalize(expanded)
+      : path.resolve(baseDir, expanded);
+
+    const ext = path.extname(resolved).toLowerCase();
+    if (!ext) {
+      resolved = `${resolved}.drawio`;
+    } else if (ext !== '.drawio' && ext !== '.xml') {
+      return {
+        ok: false,
+        filePath: resolved,
+        error: '仅支持保存为 .drawio 或 .xml 文件',
+      };
+    }
+
+    if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+      return {
+        ok: false,
+        filePath: resolved,
+        error: '目标路径是一个目录，请指定文件名',
+      };
+    }
+
+    const isSameAsCurrent = Boolean(this.filePath && path.resolve(this.filePath) === resolved);
+    if (!options.overwrite && fs.existsSync(resolved) && !isSameAsCurrent) {
+      return {
+        ok: false,
+        exists: true,
+        filePath: resolved,
+        error: '目标文件已存在，请确认覆盖或更换文件名',
+      };
+    }
+
+    const xmlToWrite =
+      options.xml && options.xml.trim().length > 0 ? options.xml : this.xml;
+    const dir = path.dirname(resolved);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    const tmpPath = path.join(
+      dir,
+      `.qbotdraw-tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.drawio`,
+    );
+    fs.writeFileSync(tmpPath, xmlToWrite, 'utf8');
+    fs.renameSync(tmpPath, resolved);
+
+    const switched = options.switchTarget !== false;
+    const docTitle = path.basename(resolved);
+    if (switched) {
+      this.stopWatching();
+      if (xmlToWrite !== this.xml) {
+        this.xml = xmlToWrite;
+        this.revision += 1;
+      }
+      this.filePath = resolved;
+      this.docTitle = docTitle;
+      this.lastWrittenXml = xmlToWrite;
+      this.rebuildSnapshot();
+      this.startWatching();
+    }
+
+    return {
+      ok: true,
+      filePath: resolved,
+      docTitle,
+      switched,
+    };
+  }
+
   reloadFromFile(): boolean {
     if (!this.filePath || !fs.existsSync(this.filePath)) return false;
     const content = fs.readFileSync(this.filePath, 'utf8').trim();
@@ -728,7 +853,11 @@ export class CanvasStore extends EventEmitter {
       const x2 = tgt.x + tgt.width / 2;
       const y2 = tgt.y + tgt.height / 2;
       const dash = edge.isProposal || edge.isReviewConnector ? ' stroke-dasharray="6 4"' : '';
-      const stroke = edge.isProposal ? '#7c3aed' : '#475569';
+      const stroke = edge.isProposal
+        ? '#7c3aed'
+        : edge.isHumanConnector
+          ? '#d97706'
+          : '#475569';
       parts.push(
         `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${stroke}" stroke-width="2"${dash}/>`,
       );
@@ -741,8 +870,20 @@ export class CanvasStore extends EventEmitter {
 
     for (const node of nodes) {
       const g = node.geometry ?? { x: 40, y: 40, width: 150, height: 60 };
-      const fill = node.isProposal ? '#f5f3ff' : node.isReviewNote ? '#fff7ed' : '#eff6ff';
-      const stroke = node.isProposal ? '#7c3aed' : node.isReviewNote ? '#ea580c' : '#3b82f6';
+      const fill = node.isProposal
+        ? '#f5f3ff'
+        : node.isHumanAnnotation
+          ? '#fef3c7'
+          : node.isReviewNote
+            ? '#fff7ed'
+            : '#eff6ff';
+      const stroke = node.isProposal
+        ? '#7c3aed'
+        : node.isHumanAnnotation
+          ? '#d97706'
+          : node.isReviewNote
+            ? '#ea580c'
+            : '#3b82f6';
       const dash = node.isProposal ? ' stroke-dasharray="6 4"' : '';
       parts.push(
         `<rect x="${g.x}" y="${g.y}" width="${g.width}" height="${g.height}" rx="8" fill="${fill}" stroke="${stroke}" stroke-width="2"${dash}/>`,

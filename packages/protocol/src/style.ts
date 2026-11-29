@@ -259,6 +259,57 @@ export function buildReviewConnectorStyle(agent: string, customColor?: string): 
   });
 }
 
+export const HUMAN_ANNOTATION_THEME: AgentColorTheme = {
+  fill: '#fef3c7',
+  stroke: '#d97706',
+  font: '#78350f',
+};
+
+export const HUMAN_RESOLVED_THEME: AgentColorTheme = {
+  fill: '#dcfce7',
+  stroke: '#16a34a',
+  font: '#14532d',
+};
+
+export function buildHumanAnnotationStyle(
+  state: 'draft' | 'sending' | 'feedback' | 'resolved' = 'draft',
+): string {
+  const theme = state === 'resolved' ? HUMAN_RESOLVED_THEME : HUMAN_ANNOTATION_THEME;
+  return serializeStyle({
+    rounded: '1',
+    whiteSpace: 'wrap',
+    html: '1',
+    align: 'left',
+    verticalAlign: 'top',
+    spacing: '8',
+    spacingBottom: '30',
+    fillColor: theme.fill,
+    strokeColor: theme.stroke,
+    fontColor: theme.font,
+    strokeWidth: '2',
+    shadow: '1',
+  });
+}
+
+export function buildHumanConnectorStyle(
+  state: 'draft' | 'sending' | 'feedback' | 'resolved' = 'draft',
+): string {
+  const theme = state === 'resolved' ? HUMAN_RESOLVED_THEME : HUMAN_ANNOTATION_THEME;
+  return serializeStyle({
+    endArrow: 'block',
+    endFill: '1',
+    endSize: '8',
+    startArrow: 'oval',
+    startFill: '1',
+    startSize: '5',
+    strokeColor: theme.stroke,
+    strokeWidth: '2',
+    rounded: '1',
+    curved: '1',
+    html: '1',
+  });
+}
+
 export function inferNodeKindFromStyle(style?: string): string {
   if (!style) return 'generic';
   const props = parseStyle(style);

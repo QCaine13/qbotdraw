@@ -32,9 +32,28 @@ function resolveBridgeUrls(): { httpUrl: string; wsUrl: string; drawioUrl: strin
   };
 }
 
-function bootstrapWorkbench(): void {
+async function resolveDrawioIframeUrl(httpUrl: string): Promise<string> {
+  const params = new URLSearchParams(window.location.search);
+  const explicitDrawio = params.get('drawio');
+  if (explicitDrawio) return explicitDrawio;
+
+  try {
+    const res = await fetch(`${httpUrl}/api/config`, { headers: { Accept: 'application/json' } });
+    if (res.ok) {
+      const cfg = (await res.json()) as { drawioEmbedUrl?: string };
+      if (cfg.drawioEmbedUrl) return cfg.drawioEmbedUrl;
+    }
+  } catch {
+    // Fall back to default URL
+  }
+  return DEFAULT_DRAWIO_EMBED_URL;
+}
+
+async function bootstrapWorkbench(): Promise<void> {
   const { httpUrl, wsUrl, drawioUrl, token } = resolveBridgeUrls();
   const iframe = document.getElementById('drawio-frame') as HTMLIFrameElement | null;
+  let activeDrawioUrl = drawioUrl;
+  let onDragHoverUpdate: ((targetId: string | null, targetLabel?: string) => void) | null = null;
 
   const wsClient = new BridgeWsClient({
     url: wsUrl,
@@ -67,6 +86,15 @@ function bootstrapWorkbench(): void {
           controller.setNativePluginActive(true);
         } else if (msg.type === 'qbotdraw:selection_changed') {
           controller.setSelection(msg.selectedIds, { notifyBridge: true, pushToCanvas: false });
+        } else if (msg.type === 'qbotdraw:annotate_drag_hover') {
+          onDragHoverUpdate?.(msg.targetId, msg.targetLabel);
+        } else if (msg.type === 'qbotdraw:send_annotation_to_agent') {
+          void controller.sendHumanAnnotationToAgent({
+            noteId: msg.noteId,
+            targetId: msg.targetId,
+            text: msg.text,
+            xml: msg.xml,
+          });
         }
       },
       onPhaseChange(phase, reason) {
@@ -119,26 +147,34 @@ function bootstrapWorkbench(): void {
         }
       },
       requestExport: (format) => embedBridge.requestExport(format),
+      requestXml: () => embedBridge.requestCurrentXml(),
     },
   });
 
   const loadIframe = () => {
     if (iframe) {
-      iframe.src = drawioUrl;
+      iframe.src = activeDrawioUrl;
     }
   };
 
-  mountWorkbenchSidebar(document, controller, embedBridge, loadIframe);
+  mountWorkbenchSidebar(document, controller, embedBridge, loadIframe, {
+    registerHoverListener: (cb) => {
+      onDragHoverUpdate = cb;
+    },
+  });
   embedBridge.attach();
-  loadIframe();
   wsClient.connect();
   void controller.refreshAgents();
+  activeDrawioUrl = await resolveDrawioIframeUrl(httpUrl);
+  loadIframe();
 }
 
 if (typeof document !== 'undefined') {
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', bootstrapWorkbench);
+    document.addEventListener('DOMContentLoaded', () => {
+      void bootstrapWorkbench();
+    });
   } else {
-    bootstrapWorkbench();
+    void bootstrapWorkbench();
   }
 }

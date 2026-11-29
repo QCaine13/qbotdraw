@@ -40,6 +40,65 @@
         >
           ◀ AI
         </button>
+
+        <!-- 拖拽放置透明遮罩 + 跟随浮标（仅拖拽期间显示，防止 iframe 吞掉 pointer 事件） -->
+        <div id="canvas-drop-overlay" class="canvas-drop-overlay hidden" aria-hidden="true">
+          <div id="drag-annotate-ghost" class="drag-annotate-ghost">💬 拖到目标节点上放手生成标注</div>
+        </div>
+
+        <!-- 人类工具悬浮栏 -->
+        <div id="human-tools-dock" class="human-tools-dock" aria-label="人类工具">
+          <span class="human-tools-label">人类工具</span>
+          <button
+            type="button"
+            id="btn-drag-annotate"
+            class="human-tool-btn human-drag-btn"
+            title="按住拖到画布任意节点上放手，直接生成箭头并就地写意见"
+          >
+            <span>💬 拖到节点标注</span>
+          </button>
+          <button
+            type="button"
+            id="btn-tool-annotate"
+            class="human-tool-list-btn"
+            aria-expanded="false"
+            title="查看或管理当前页用户标注意见"
+          >
+            <span>📋</span>
+            <span id="human-annotation-count" class="pill-count hidden">0</span>
+          </button>
+
+          <div id="human-annotate-popover" class="human-annotate-popover hidden" role="dialog" aria-label="标注意见工具">
+            <div class="section-header">
+              <div class="human-popover-title">
+                <strong>标注意见</strong>
+                <span class="human-tag-badge">#human_opinion</span>
+              </div>
+              <button type="button" class="icon-btn icon-btn-sm" id="btn-close-annotate-popover" aria-label="关闭">✕</button>
+            </div>
+            <label class="field-row">
+              <span class="field-label">指向目标（可选）</span>
+              <select id="annotate-target-select" class="select-compact"></select>
+            </label>
+            <textarea
+              id="annotate-text-input"
+              class="textarea"
+              rows="2"
+              placeholder="写下你的修改意见或疑问，也可留空放到图上双击编辑…"
+            ></textarea>
+            <div class="human-popover-actions">
+              <span class="muted-text human-popover-tip">放到图上后可拖动拉长箭头指向或绑定任意节点</span>
+              <button type="button" class="btn btn-sm btn-primary" id="btn-place-annotation">放置到画布</button>
+            </div>
+            <div id="human-annotation-list-wrap" class="human-annotation-list-wrap hidden">
+              <div class="section-header">
+                <span class="field-label">当前页已标注意见</span>
+                <button type="button" class="btn btn-xs btn-primary" id="btn-send-annotations-to-agent">发给 Agent 按标注处理</button>
+              </div>
+              <div id="human-annotation-list" class="stack-xs human-annotation-list"></div>
+            </div>
+          </div>
+        </div>
       </main>
 
       <!-- 右侧：以人与 Agent 对话为核心的可折叠协作侧栏 -->
@@ -65,6 +124,9 @@
           <div class="toolbar-row">
             <span id="doc-title" class="doc-title" title="当前 Draw.io 文档">未命名.drawio</span>
             <div class="host-actions">
+              <button type="button" class="btn btn-xs" id="btn-save-as" title="另存为新的 .drawio 文件">
+                另存为
+              </button>
               <button type="button" class="btn btn-xs" id="btn-undo-patch" title="撤销上一次 AI 补丁">
                 ↶ <span id="undo-count" class="pill-count">0</span>
               </button>
@@ -205,6 +267,33 @@
           </div>
         </footer>
       </aside>
+    </div>
+
+    <!-- 另存为弹窗 -->
+    <div id="save-as-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="save-as-modal-title">
+      <div class="modal-dialog">
+        <div class="section-header">
+          <h2 id="save-as-modal-title">另存为 .drawio 文件</h2>
+          <button type="button" class="icon-btn" id="btn-close-save-as-modal" aria-label="关闭">✕</button>
+        </div>
+        <div class="field-row">
+          <span class="field-label">当前绑定文件</span>
+          <code id="save-as-current-path" class="save-as-current-path">未绑定本地文件（仅内存）</code>
+        </div>
+        <label class="field-row">
+          <span class="field-label">新文件路径（相对路径默认相对于当前目录，可填 ~/... 或绝对路径）</span>
+          <input id="save-as-path-input" type="text" class="input-text" placeholder="例如：im-arch-v2.drawio" />
+        </label>
+        <label class="radio-pill">
+          <input id="save-as-switch-checkbox" type="checkbox" checked />
+          <span>保存后切换到新文件（后续「保存」写入新文件）</span>
+        </label>
+        <div id="save-as-feedback" class="save-as-feedback hidden"></div>
+        <div class="save-as-actions">
+          <button type="button" class="btn btn-sm" id="btn-download-drawio">下载 .drawio 副本</button>
+          <button type="button" class="btn btn-sm btn-primary" id="btn-confirm-save-as">保存到本机</button>
+        </div>
+      </div>
     </div>
 
     <!-- MCP 配置弹窗 -->

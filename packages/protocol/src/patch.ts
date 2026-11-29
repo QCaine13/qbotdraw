@@ -128,6 +128,20 @@ export const AddReviewNoteOpSchema = z.object({
 });
 export type AddReviewNoteOp = z.infer<typeof AddReviewNoteOpSchema>;
 
+export const AddHumanAnnotationOpSchema = z.object({
+  op: z.literal('add_human_annotation'),
+  pageId: z.string().min(1).optional(),
+  id: z.string().min(1).optional(),
+  targetId: z.string().min(1).optional(),
+  text: z.string().default(''),
+  tag: z.string().min(1).default('human_opinion').optional(),
+  author: z.string().min(1).default('user').optional(),
+  position: PointSchema.optional(),
+  targetPoint: PointSchema.optional(),
+  layerName: z.string().optional(),
+});
+export type AddHumanAnnotationOp = z.infer<typeof AddHumanAnnotationOpSchema>;
+
 export const AcceptProposalOpSchema = z.object({
   op: z.literal('accept_proposal'),
   pageId: z.string().min(1).optional(),
@@ -161,6 +175,7 @@ export const GraphPatchOpSchema = z.discriminatedUnion('op', [
   UpdateEdgeOpSchema,
   DeleteEdgeOpSchema,
   AddReviewNoteOpSchema,
+  AddHumanAnnotationOpSchema,
   AcceptProposalOpSchema,
   RejectProposalOpSchema,
   AddPageOpSchema,

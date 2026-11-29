@@ -45,11 +45,14 @@ import {
   createDemoArchitectureXml,
   DraftProposalGroup,
   getActivePage,
+  HumanAnnotationSummary,
   injectProposalSpotlightInXml,
+  listHumanAnnotations,
   listPendingProposals,
   listReviewLayers,
   ReviewLayerSummary,
   setLayerVisibilityInXml,
+  stripHtmlForDisplay,
   stripTransientSpotlightFromXml,
 } from '../shared/xml-helpers.js';
 
@@ -74,6 +77,7 @@ export interface WorkbenchState {
   bridgeHttpUrl: string;
   mcpEndpoint: string;
   docTitle: string;
+  filePath: string | null;
   activePageId: string;
   revision: number;
   xml: string;
@@ -88,6 +92,7 @@ export interface WorkbenchState {
   chatSubMode: Extract<ChatActionMode, 'propose' | 'ask'>;
   contextMode: ContextMode;
   reviewLayers: ReviewLayerSummary[];
+  humanAnnotations: HumanAnnotationSummary[];
   reviewProgress: Record<string, ReviewProgressEvent>;
   pendingProposals: DraftProposalGroup[];
   inspectedProposalId: string | null;
@@ -115,6 +120,7 @@ export interface CanvasSyncBridge {
   selectCells?: (ids: string[], center?: boolean) => void;
   setLayerVisibility?: (layerId: string, visible: boolean) => void;
   requestExport?: (format?: 'png' | 'svg') => Promise<string>;
+  requestXml?: () => Promise<string | null>;
 }
 
 export interface WorkbenchControllerOptions {
@@ -195,6 +201,7 @@ export class WorkbenchStateController {
       bridgeHttpUrl,
       mcpEndpoint: `${bridgeHttpUrl}/mcp`,
       docTitle,
+      filePath: null,
       activePageId,
       revision: 0,
       xml: initialXml,
@@ -209,6 +216,7 @@ export class WorkbenchStateController {
       chatSubMode: 'propose',
       contextMode: 'selection',
       reviewLayers: listReviewLayers(initialSnapshot, activePageId),
+      humanAnnotations: listHumanAnnotations(initialSnapshot, activePageId),
       reviewProgress: {},
       pendingProposals: listPendingProposals(initialSnapshot, activePageId),
       inspectedProposalId: null,
@@ -305,8 +313,178 @@ export class WorkbenchStateController {
       selectedIds: [],
       selectionContext: extractSelectionContext(nextSnapshot, [], { pageId }),
       reviewLayers: listReviewLayers(nextSnapshot, pageId),
+      humanAnnotations: listHumanAnnotations(nextSnapshot, pageId),
       pendingProposals: listPendingProposals(nextSnapshot, pageId),
     });
+  }
+
+  async fetchFileInfo(): Promise<{
+    filePath: string | null;
+    docTitle: string;
+    suggestedSaveAsPath: string;
+  }> {
+    const fallbackTitle = this.state.docTitle || 'architecture.drawio';
+    const fallbackSuggestion = fallbackTitle.endsWith('.drawio')
+      ? fallbackTitle.replace(/\.drawio$/i, '-v2.drawio')
+      : `${fallbackTitle}.drawio`;
+    if (!this.fetchFn) {
+      return {
+        filePath: this.state.filePath,
+        docTitle: this.state.docTitle,
+        suggestedSaveAsPath: fallbackSuggestion,
+      };
+    }
+    const res = await this.fetchFn(`${this.state.bridgeHttpUrl}/api/file`, {
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) {
+      return {
+        filePath: this.state.filePath,
+        docTitle: this.state.docTitle,
+        suggestedSaveAsPath: fallbackSuggestion,
+      };
+    }
+    const data = (await res.json()) as {
+      filePath?: string | null;
+      docTitle?: string;
+      suggestedSaveAsPath?: string;
+    };
+    const filePath = data.filePath ?? null;
+    const docTitle = data.docTitle ?? this.state.docTitle;
+    this.patchState({ filePath, docTitle });
+    return {
+      filePath,
+      docTitle,
+      suggestedSaveAsPath: data.suggestedSaveAsPath ?? fallbackSuggestion,
+    };
+  }
+
+  async saveAsFile(params: {
+    targetPath: string;
+    switchTarget?: boolean;
+    overwrite?: boolean;
+  }): Promise<{
+    ok: boolean;
+    filePath: string;
+    docTitle?: string;
+    switched?: boolean;
+    exists?: boolean;
+    error?: string;
+  }> {
+    if (!this.fetchFn) {
+      return { ok: false, filePath: '', error: '当前运行环境不支持保存到本机 Bridge' };
+    }
+    if (this.canvasBridge?.requestXml) {
+      await this.syncLatestCanvasFromEmbed();
+    }
+    const res = await this.fetchFn(`${this.state.bridgeHttpUrl}/api/file/save-as`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        path: params.targetPath,
+        switchTarget: params.switchTarget ?? true,
+        overwrite: params.overwrite ?? false,
+        xml: this.state.xml,
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      filePath?: string;
+      docTitle?: string;
+      switched?: boolean;
+      exists?: boolean;
+      error?: string;
+    };
+    if (!res.ok || !data.ok) {
+      return {
+        ok: false,
+        filePath: data.filePath ?? params.targetPath,
+        exists: data.exists,
+        error: data.error ?? '另存为失败',
+      };
+    }
+    if (data.switched !== false && data.filePath) {
+      this.patchState({
+        filePath: data.filePath,
+        docTitle: data.docTitle ?? this.state.docTitle,
+        bannerNotice: `已另存为并切换到 ${data.docTitle ?? data.filePath}`,
+      });
+    } else if (data.filePath) {
+      this.setBannerNotice(`已另存副本到 ${data.filePath}`);
+    }
+    return {
+      ok: true,
+      filePath: data.filePath ?? params.targetPath,
+      docTitle: data.docTitle,
+      switched: data.switched,
+    };
+  }
+
+  addHumanAnnotation(params: { targetId?: string; text: string; tag?: string }): string {
+    const patchId = makeId('human');
+    const noteId = makeId('human-note');
+    const result = applyGraphPatchToXml(
+      this.state.xml,
+      {
+        schemaVersion: '1.0',
+        patchId,
+        author: 'user',
+        mode: 'direct',
+        ops: [
+          {
+            op: 'add_human_annotation',
+            pageId: this.state.activePageId,
+            id: noteId,
+            ...(params.targetId ? { targetId: params.targetId } : {}),
+            text: params.text,
+            tag: params.tag ?? 'human_opinion',
+            author: 'user',
+          },
+        ],
+      },
+      { activePageId: this.state.activePageId },
+    );
+
+    const createdNoteId = result.createdIds[0] ?? noteId;
+    this.updateCanvasXml(result.xml, {
+      pushUndo: true,
+      syncToBridge: true,
+      pushToCanvas: true,
+      selectedIds: [createdNoteId],
+    });
+    this.setBannerNotice(
+      params.targetId
+        ? '已添加用户意见标注并绑定到目标节点（可直接拖动箭头改绑其他节点）'
+        : '已在画布添加用户意见标注，可直接拖动箭头指向或绑定节点',
+    );
+    return createdNoteId;
+  }
+
+  deleteHumanAnnotation(noteId: string): void {
+    const result = applyGraphPatchToXml(
+      this.state.xml,
+      {
+        schemaVersion: '1.0',
+        patchId: makeId('human-del'),
+        author: 'user',
+        mode: 'direct',
+        ops: [
+          {
+            op: 'delete_node',
+            pageId: this.state.activePageId,
+            id: noteId,
+            cascadeEdges: true,
+          },
+        ],
+      },
+      { activePageId: this.state.activePageId },
+    );
+    this.updateCanvasXml(result.xml, {
+      pushUndo: true,
+      syncToBridge: true,
+      pushToCanvas: true,
+    });
+    this.setBannerNotice('已移除该条标注意见');
   }
 
   loadDemoDiagram(): void {
@@ -413,6 +591,25 @@ export class WorkbenchStateController {
   // Canvas XML & Selection-as-Context
   // -------------------------------------------------------------------------
 
+  async syncLatestCanvasFromEmbed(): Promise<string> {
+    try {
+      const rawXml = await this.canvasBridge?.requestXml?.();
+      if (rawXml && rawXml.trim().length > 0) {
+        const cleanFresh = stripTransientSpotlightFromXml(rawXml);
+        if (cleanFresh && cleanFresh !== this.state.xml) {
+          this.updateCanvasXml(cleanFresh, {
+            pushUndo: false,
+            syncToBridge: true,
+            pushToCanvas: false,
+          });
+        }
+      }
+    } catch {
+      // Fall back silently to latest known XML snapshot
+    }
+    return this.state.xml;
+  }
+
   /**
    * Updates local XML snapshot (from Draw.io `autosave`/`save`, remote patch, or local edit).
    */
@@ -424,6 +621,7 @@ export class WorkbenchStateController {
       pushToCanvas?: boolean;
       revision?: number;
       docTitle?: string;
+      filePath?: string | null;
       activePageId?: string;
       selectedIds?: string[];
     } = {},
@@ -474,12 +672,14 @@ export class WorkbenchStateController {
     this.patchState({
       xml: cleanXml,
       docTitle,
+      ...(options.filePath !== undefined ? { filePath: options.filePath } : {}),
       revision: nextRevision,
       snapshot,
       activePageId,
       selectedIds: filteredSelection,
       selectionContext,
       reviewLayers: listReviewLayers(snapshot, activePageId),
+      humanAnnotations: listHumanAnnotations(snapshot, activePageId),
       pendingProposals: nextProposals,
       ...(keepInspected ? {} : { inspectedProposalId: null }),
       undoStackDepth: this.undoStack.length,
@@ -874,7 +1074,11 @@ export class WorkbenchStateController {
   // AI Workflows: Chat/Patch, Parallel Review, Roundtable, Dry-Run
   // -------------------------------------------------------------------------
 
-  async sendChatPrompt(prompt: string, explicitMode?: ChatActionMode): Promise<string> {
+  async sendChatPrompt(
+    prompt: string,
+    explicitMode?: ChatActionMode,
+    options?: { annotationId?: string; selectedIds?: string[]; skipEmbedFlush?: boolean },
+  ): Promise<string> {
     const trimmed = prompt.trim();
     if (!trimmed) throw new Error('提示词不能为空');
 
@@ -907,6 +1111,10 @@ export class WorkbenchStateController {
       return requestId;
     }
 
+    if (this.canvasBridge?.requestXml && !options?.skipEmbedFlush) {
+      await this.syncLatestCanvasFromEmbed();
+    }
+
     this.appendChatMessage({
       id: makeId('msg'),
       requestId,
@@ -924,13 +1132,48 @@ export class WorkbenchStateController {
       contextMode: this.state.contextMode,
       mode: explicitMode ?? 'auto',
       pageId: this.state.activePageId,
-      selectedIds: this.state.selectedIds,
+      selectedIds: options?.selectedIds ?? this.state.selectedIds,
       xml: this.state.xml,
+      ...(options?.annotationId ? { annotationId: options.annotationId } : {}),
       ...(this.state.activeThreadId ? { threadId: this.state.activeThreadId } : {}),
       ...(history.length > 0 ? { history } : {}),
     });
 
     return requestId;
+  }
+
+  async sendHumanAnnotationToAgent(params: {
+    noteId: string;
+    targetId?: string;
+    text: string;
+    xml?: string;
+  }): Promise<string> {
+    if (params.xml && params.xml.trim().length > 0) {
+      const clean = stripTransientSpotlightFromXml(params.xml);
+      if (clean && clean !== this.state.xml) {
+        this.updateCanvasXml(clean, {
+          pushUndo: false,
+          syncToBridge: true,
+          pushToCanvas: false,
+        });
+      }
+    }
+
+    const activePage = getActivePage(this.state.snapshot, this.state.activePageId);
+    const targetNode = params.targetId
+      ? activePage?.nodes.find((n) => n.id === params.targetId)
+      : undefined;
+    const targetDesc = params.targetId
+      ? `指向节点 [${params.targetId}]${targetNode ? `「${stripHtmlForDisplay(targetNode.label || targetNode.id, 36)}」` : ''}`
+      : '画布上的自由指向标注';
+
+    const prompt = `针对我在图上新增的用户标注意见 [${params.noteId}]（${targetDesc}）：\n“${params.text.trim()}”\n\n如果可以直接改图解决，请直接生成草稿补丁；如果还需要和我确认取舍或补充说明，请直接回复你的建议和问题。`;
+
+    return this.sendChatPrompt(prompt, 'auto', {
+      annotationId: params.noteId,
+      selectedIds: params.targetId ? [params.targetId] : [params.noteId],
+      skipEmbedFlush: Boolean(params.xml),
+    });
   }
 
   async refreshThreads(): Promise<ChatThreadSummary[]> {
@@ -1287,6 +1530,7 @@ export class WorkbenchStateController {
             pushToCanvas: true,
             revision: remote.revision,
             docTitle: remote.docTitle ?? this.state.docTitle,
+            ...(remote.filePath !== undefined ? { filePath: remote.filePath ?? null } : {}),
             activePageId: remote.activePageId,
             selectedIds: remote.selectedIds ?? [],
           });
@@ -1406,6 +1650,7 @@ export class WorkbenchStateController {
           pushToCanvas: true,
           revision: parsed.data.revision,
           docTitle: parsed.data.docTitle,
+          ...(parsed.data.filePath !== undefined ? { filePath: parsed.data.filePath ?? null } : {}),
           activePageId: parsed.data.activePageId,
           selectedIds: parsed.data.selectedIds,
         });

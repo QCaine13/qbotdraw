@@ -6,6 +6,8 @@ import { WebSocket, WebSocketServer } from 'ws';
 import {
   AgentTarget,
   BridgeStatusEvent,
+  buildHumanAnnotationStyle,
+  buildHumanConnectorStyle,
   CanvasApplyPatchParamsSchema,
   CanvasHighlightParams,
   CanvasSelectionChangedParamsSchema,
@@ -54,7 +56,7 @@ import {
   buildUnifiedTurnPrompt,
   parseUnifiedActionResponse,
 } from './adapters/unified-action.js';
-import { CanvasStore, CanvasStoreOptions } from './canvas-store.js';
+import { CanvasStore, CanvasStoreOptions, suggestSaveAsPath } from './canvas-store.js';
 import {
   resolveDefaultThreadStorePath,
   ThreadStore,
@@ -102,10 +104,18 @@ const MIME_TYPES: Record<string, string> = {
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.map': 'application/json; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
+  '.gif': 'image/gif',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
   '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
   '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
 };
 
 function constantTimeEqual(a: string, b: string): boolean {
@@ -351,15 +361,25 @@ export class BridgeServer {
     });
   }
 
-  private readOptionalJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+  private readOptionalJsonBody(
+    req: http.IncomingMessage,
+    maxBytes = 64 * 1024,
+  ): Promise<Record<string, unknown>> {
     return new Promise((resolve) => {
       const chunks: Buffer[] = [];
       let total = 0;
+      let exceeded = false;
       req.on('data', (chunk: Buffer) => {
         total += chunk.length;
-        if (total <= 64 * 1024) chunks.push(chunk);
+        if (total > maxBytes) {
+          exceeded = true;
+          chunks.length = 0;
+          return;
+        }
+        chunks.push(chunk);
       });
       req.on('end', () => {
+        if (exceeded) return resolve({});
         try {
           const text = Buffer.concat(chunks).toString('utf8').trim();
           if (!text) return resolve({});
@@ -371,6 +391,27 @@ export class BridgeServer {
       });
       req.on('error', () => resolve({}));
     });
+  }
+
+  private isHttpAuthorized(req: http.IncomingMessage, url: URL, res: http.ServerResponse): boolean {
+    if (req.headers.origin && !isLoopbackOrigin(req.headers.origin)) {
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Forbidden origin' }));
+      return false;
+    }
+    if (!this.config.bridgeToken) return true;
+    const authHeader = req.headers.authorization;
+    const bearer = authHeader?.startsWith('Bearer ')
+      ? authHeader.slice('Bearer '.length).trim()
+      : undefined;
+    const queryToken = url.searchParams.get('token') ?? undefined;
+    const supplied = bearer ?? queryToken;
+    if (!supplied || !constantTimeEqual(supplied, this.config.bridgeToken)) {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Unauthorized' }));
+      return false;
+    }
+    return true;
   }
 
   private applyLoopbackCors(req: http.IncomingMessage, res: http.ServerResponse): void {
@@ -421,6 +462,21 @@ export class BridgeServer {
           hasCanvas: this.store.hasCanvas(),
           revision: this.store.getRevision(),
           agents: agentsSummary,
+        }),
+      );
+      return;
+    }
+
+    if (url.pathname === '/api/config' && method === 'GET') {
+      if (!this.isHttpAuthorized(req, url, res)) return;
+      const nativeDrawioAvailable = Boolean(this.config.drawioWebDir);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          nativeDrawioAvailable,
+          drawioEmbedUrl: nativeDrawioAvailable
+            ? '/drawio/index.html?embed=1&proto=json&spin=1&ui=min&libraries=1&configure=1&lang=zh&stealth=1&splash=0&plugins=1'
+            : 'https://embed.diagrams.net/?embed=1&proto=json&spin=1&ui=min&libraries=1&configure=1&lang=zh',
         }),
       );
       return;
@@ -484,6 +540,55 @@ export class BridgeServer {
       }
     }
 
+    if (url.pathname === '/api/file' && method === 'GET') {
+      if (!this.isHttpAuthorized(req, url, res)) return;
+      const storeState = this.store.getState();
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          filePath: this.store.getFilePath() ?? null,
+          docTitle: storeState.docTitle ?? '未命名.drawio',
+          suggestedSaveAsPath: suggestSaveAsPath(this.store.getFilePath(), storeState.docTitle),
+        }),
+      );
+      return;
+    }
+
+    if (url.pathname === '/api/file/save-as' && method === 'POST') {
+      if (!this.isHttpAuthorized(req, url, res)) return;
+      const body = await this.readOptionalJsonBody(req, 8 * 1024 * 1024);
+      const targetPath = typeof body.path === 'string' ? body.path : '';
+      const switchTarget = body.switchTarget === undefined ? true : Boolean(body.switchTarget);
+      const overwrite = Boolean(body.overwrite);
+      const xml = typeof body.xml === 'string' ? body.xml : undefined;
+      const result = this.store.saveAs(targetPath, { switchTarget, overwrite, xml });
+      if (!result.ok) {
+        res.writeHead(result.exists ? 409 : 400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(result));
+        return;
+      }
+      const nextState = this.store.getState();
+      if (result.switched) {
+        this.broadcastNotification(RPC_METHODS.CANVAS_SYNC, {
+          ...(nextState.docId ? { docId: nextState.docId } : {}),
+          ...(nextState.docTitle ? { docTitle: nextState.docTitle } : {}),
+          ...(nextState.filePath ? { filePath: nextState.filePath } : {}),
+          xml: nextState.xml,
+          activePageId: nextState.activePageId,
+          selectedIds: nextState.selectedIds,
+          revision: nextState.revision,
+        });
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ...result,
+          suggestedSaveAsPath: suggestSaveAsPath(this.store.getFilePath(), nextState.docTitle),
+        }),
+      );
+      return;
+    }
+
     if (url.pathname === '/mcp') {
       await this.mcpHandler.handleHttpRequest(req, res);
       return;
@@ -512,8 +617,28 @@ export class BridgeServer {
 
     if (method === 'GET' && this.config.drawioWebDir && url.pathname.startsWith('/drawio/')) {
       const rel = url.pathname.slice('/drawio/'.length) || 'index.html';
+      const drawioCsp =
+        "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; connect-src 'self' ws://127.0.0.1:* ws://localhost:* http://127.0.0.1:* http://localhost:*; img-src 'self' data: blob: https:;";
+      if (rel === 'js/PreConfig.js' || rel === 'js/PostConfig.js') {
+        const targetFile = path.resolve(this.config.drawioWebDir, rel);
+        const orig =
+          fs.existsSync(targetFile) && fs.statSync(targetFile).isFile()
+            ? fs.readFileSync(targetFile, 'utf8')
+            : '';
+        const injected =
+          rel === 'js/PreConfig.js'
+            ? `${orig}\nwindow.ALLOW_CUSTOM_PLUGINS = true;\nwindow.PLUGINS_BASE_PATH = '';\nwindow.DRAWIO_CONFIG = Object.assign(window.DRAWIO_CONFIG || {}, { compressXml: false });\ntry {\n  var __qcRaw = localStorage.getItem('.drawio-config');\n  var __qc = __qcRaw ? JSON.parse(__qcRaw) : {};\n  var __qp = Array.isArray(__qc.plugins) ? __qc.plugins : [];\n  if (__qp.indexOf('/plugin/qbotdraw-plugin.js') === -1) {\n    __qp.push('/plugin/qbotdraw-plugin.js');\n    __qc.plugins = __qp;\n    localStorage.setItem('.drawio-config', JSON.stringify(__qc));\n  }\n} catch (e) {}\n`
+            : `${orig}\n(function(){if(window.__qbotdrawPluginInjected)return;if(window.App&&App.pluginsLoaded&&App.pluginsLoaded['/plugin/qbotdraw-plugin.js'])return;window.__qbotdrawPluginInjected=true;var s=document.createElement('script');s.src='/plugin/qbotdraw-plugin.js';document.head.appendChild(s);})();\n`;
+        res.writeHead(200, {
+          'content-type': 'application/javascript; charset=utf-8',
+          'cache-control': 'no-cache',
+          'content-security-policy': drawioCsp,
+        });
+        res.end(injected);
+        return;
+      }
       const served = this.serveStaticFile(this.config.drawioWebDir, rel, res, {
-        'content-security-policy': `default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; connect-src 'self' ws://127.0.0.1:* ws://localhost:* http://127.0.0.1:* http://localhost:*; img-src 'self' data: blob: https:;`,
+        'content-security-policy': drawioCsp,
       });
       if (served) return;
     }
@@ -709,6 +834,7 @@ export class BridgeServer {
             activeCanvas: {
               ...(storeState.docId ? { docId: storeState.docId } : {}),
               ...(storeState.docTitle ? { docTitle: storeState.docTitle } : {}),
+              ...(storeState.filePath ? { filePath: storeState.filePath } : {}),
               xml: storeState.xml,
               activePageId: storeState.activePageId,
               selectedIds: storeState.selectedIds,
@@ -1096,14 +1222,84 @@ export class BridgeServer {
     } catch (err) {
       const cleanMsg = sanitizeErrorMessage(err, this.getAllSecrets());
       if (msg.method === RPC_METHODS.CHAT_SEND && msg.params && typeof msg.params === 'object') {
-        const reqIdVal = (msg.params as { requestId?: string }).requestId ?? 'unknown';
+        const chatObj = msg.params as { requestId?: string; annotationId?: string };
+        const reqIdVal = chatObj.requestId ?? 'unknown';
+        if (chatObj.annotationId) {
+          this.applyAnnotationOutcome(chatObj.annotationId, {
+            resolved: false,
+            reply: `处理失败：${cleanMsg.slice(0, 180)}`,
+          });
+        }
         this.broadcastNotification(RPC_METHODS.CHAT_ERROR, {
           requestId: reqIdVal,
+          ...(chatObj.annotationId ? { annotationId: chatObj.annotationId } : {}),
           code: 'chat_error',
           message: cleanMsg,
         } satisfies ChatErrorEvent);
       }
       replyError(-32603, cleanMsg);
+    }
+  }
+
+  private applyAnnotationOutcome(
+    annotationId: string,
+    opts: { resolved: boolean; reply: string; pageId?: string },
+  ): void {
+    const snapshot = this.store.getSnapshot();
+    const targetPage =
+      (opts.pageId ? snapshot.pages.find((p) => p.id === opts.pageId) : undefined) ??
+      snapshot.pages.find((p) => p.id === snapshot.activePageId) ??
+      snapshot.pages[0];
+    if (!targetPage) return;
+
+    const note = targetPage.nodes.find((n) => n.id === annotationId);
+    if (!note) return;
+
+    const nextState = opts.resolved ? 'resolved' : 'feedback';
+    const trimmedReply = opts.reply.replace(/\s+/g, ' ').trim();
+    const conciseReply =
+      trimmedReply.length > 220 ? `${trimmedReply.slice(0, 217)}...` : trimmedReply;
+
+    const ops: GraphPatch['ops'] = [
+      {
+        op: 'update_node',
+        pageId: targetPage.id,
+        id: annotationId,
+        style: buildHumanAnnotationStyle(nextState),
+        metadata: {
+          human_state: nextState,
+          ...(conciseReply ? { agent_reply: conciseReply } : {}),
+        },
+      },
+    ];
+
+    const attachedConnectors = targetPage.edges.filter(
+      (e) =>
+        (e.isHumanConnector || e.layerId === note.layerId) &&
+        (e.source === annotationId || e.target === annotationId),
+    );
+    for (const edge of attachedConnectors) {
+      ops.push({
+        op: 'update_edge',
+        pageId: targetPage.id,
+        id: edge.id,
+        style: buildHumanConnectorStyle(nextState),
+      });
+    }
+
+    try {
+      this.store.applyPatch(
+        {
+          schemaVersion: '1.0',
+          patchId: `ann-outcome-${crypto.randomUUID().slice(0, 8)}`,
+          author: 'qbotdraw-bridge',
+          mode: 'direct',
+          ops,
+        },
+        { highlightCreated: false },
+      );
+    } catch {
+      // Non-fatal if annotation was concurrently deleted
     }
   }
 
@@ -1149,6 +1345,7 @@ export class BridgeServer {
     pageId?: string;
     selectedIds?: string[];
     threadId?: string;
+    annotationId?: string;
     history?: ChatHistoryItem[];
   }): Promise<{
     text: string;
@@ -1271,6 +1468,18 @@ export class BridgeServer {
         });
       }
 
+      if (params.annotationId) {
+        const adjusted = Boolean(parsed.patch);
+        const summaryReply = adjusted
+          ? parsed.patch?.summary || parsed.text || '已根据标注调整画布'
+          : parsed.text || '已回复意见';
+        this.applyAnnotationOutcome(params.annotationId, {
+          resolved: adjusted,
+          reply: summaryReply,
+          pageId: activePageId,
+        });
+      }
+
       if (persistThreadTurn && resolvedThreadId) {
         this.threadStore.appendMessage(resolvedThreadId, {
           id: `msg-${crypto.randomUUID().slice(0, 8)}`,
@@ -1287,6 +1496,7 @@ export class BridgeServer {
       this.broadcastNotification(RPC_METHODS.CHAT_COMPLETE, {
         requestId: params.requestId,
         ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
+        ...(params.annotationId ? { annotationId: params.annotationId } : {}),
         text: parsed.text,
         agent: resolvedAgent,
         ...(resolvedModel ? { model: resolvedModel } : {}),
@@ -1328,6 +1538,15 @@ export class BridgeServer {
         });
       }
 
+      if (params.annotationId) {
+        const adjusted = Boolean(res.patch);
+        this.applyAnnotationOutcome(params.annotationId, {
+          resolved: adjusted,
+          reply: adjusted ? res.patch?.summary || res.text || '已根据标注调整画布' : res.text,
+          pageId: params.pageId,
+        });
+      }
+
       if (persistThreadTurn && resolvedThreadId) {
         this.threadStore.appendMessage(resolvedThreadId, {
           id: `msg-${crypto.randomUUID().slice(0, 8)}`,
@@ -1343,6 +1562,7 @@ export class BridgeServer {
       this.broadcastNotification(RPC_METHODS.CHAT_COMPLETE, {
         requestId: params.requestId,
         ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
+        ...(params.annotationId ? { annotationId: params.annotationId } : {}),
         text: res.text,
         agent: res.agent,
         ...(res.model ? { model: res.model } : {}),

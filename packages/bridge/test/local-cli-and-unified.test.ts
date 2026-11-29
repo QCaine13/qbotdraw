@@ -7,6 +7,7 @@ import {
   applyGraphPatchToXml,
   createEmptyMxFileXml,
   makeRpcRequest,
+  parseMxGraphXml,
   PROTOCOL_VERSION,
   RPC_METHODS,
 } from '@qbotdraw/protocol';
@@ -506,5 +507,227 @@ describe('BridgeServer E2E unified auto chat via LocalCliAdapter', () => {
     expect(summaries[0]!.messageCount).toBe(2);
     const reloaded = store2.getThread(t1.id);
     expect(reloaded?.messages[1]?.model).toBe('claude-sonnet-4-6');
+  });
+
+  it('supports GET /api/file and POST /api/file/save-as with overwrite guard and target switching', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qbotdraw-saveas-'));
+    tempDirs.push(dir);
+    const originalPath = path.join(dir, 'demo.drawio');
+    const copyPath = path.join(dir, 'demo-copy.drawio');
+    const switchedPath = path.join(dir, 'arch-v2.drawio');
+    fs.writeFileSync(originalPath, createEmptyMxFileXml('Initial'), 'utf8');
+
+    const bridge = createBridgeServer({
+      config: { port: 0, filePath: originalPath },
+    });
+    const addr = await bridge.start();
+    try {
+      const infoRes = await fetch(`${addr.url}/api/file`);
+      expect(infoRes.status).toBe(200);
+      const info = (await infoRes.json()) as {
+        filePath: string;
+        docTitle: string;
+        suggestedSaveAsPath: string;
+      };
+      expect(info.filePath).toBe(path.resolve(originalPath));
+      expect(info.docTitle).toBe('demo.drawio');
+      expect(info.suggestedSaveAsPath).toContain('demo-v2.drawio');
+
+      // Save copy without switching active target
+      const copyRes = await fetch(`${addr.url}/api/file/save-as`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: copyPath, switchTarget: false }),
+      });
+      expect(copyRes.status).toBe(200);
+      expect(fs.existsSync(copyPath)).toBe(true);
+      expect(bridge.store.getFilePath()).toBe(path.resolve(originalPath));
+
+      // Overwrite guard returns 409 when file exists and overwrite=false
+      const conflictRes = await fetch(`${addr.url}/api/file/save-as`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: copyPath, overwrite: false }),
+      });
+      expect(conflictRes.status).toBe(409);
+
+      // Overwrite succeeds when overwrite=true
+      const overwriteRes = await fetch(`${addr.url}/api/file/save-as`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: copyPath, switchTarget: false, overwrite: true }),
+      });
+      expect(overwriteRes.status).toBe(200);
+
+      // Invalid extension rejected
+      const badExtRes = await fetch(`${addr.url}/api/file/save-as`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: path.join(dir, 'bad.txt') }),
+      });
+      expect(badExtRes.status).toBe(400);
+
+      // Save as new path and switch active file target
+      const switchRes = await fetch(`${addr.url}/api/file/save-as`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: switchedPath, switchTarget: true }),
+      });
+      expect(switchRes.status).toBe(200);
+      expect(bridge.store.getFilePath()).toBe(path.resolve(switchedPath));
+
+      // Subsequent patch persists to switchedPath and leaves originalPath untouched
+      bridge.store.applyPatch({
+        schemaVersion: '1.0',
+        patchId: 'p-after-switch',
+        mode: 'direct',
+        ops: [{ op: 'add_node', id: 'n-after', label: 'After Switch Node' }],
+      });
+      expect(fs.readFileSync(switchedPath, 'utf8')).toContain('After Switch Node');
+      expect(fs.readFileSync(originalPath, 'utf8')).not.toContain('After Switch Node');
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it('includes pinned HUMAN_OPINION annotations in unified prompt even in selection mode', () => {
+    const base = createEmptyMxFileXml('Main');
+    const xml = applyGraphPatchToXml(base, {
+      schemaVersion: '1.0',
+      patchId: 'seed',
+      mode: 'direct',
+      ops: [
+        { op: 'add_node', id: 'n-gw', label: 'Gateway' },
+        { op: 'add_node', id: 'n-db', label: 'Database' },
+        {
+          op: 'add_human_annotation',
+          id: 'h-opinion-1',
+          targetId: 'n-db',
+          text: '需要拆分读写分离库',
+        },
+      ],
+    }).xml;
+    const snapshot = parseMxGraphXml(xml);
+    const built = buildUnifiedTurnPrompt({
+      snapshot,
+      selectedIds: ['n-gw'],
+      contextMode: 'selection',
+      prompt: '检查当前架构',
+    });
+    expect(built.promptText).toContain('Human Opinions Pinned on This Page');
+    expect(built.promptText).toContain('需要拆分读写分离库');
+    expect(built.promptText).toContain('HUMAN_OPINION');
+  });
+
+  it('serves GET /api/config, PreConfig.js / PostConfig.js plugin injection, and resolves/feedbacks annotationId turns', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qbotdraw-drawio-web-'));
+    tempDirs.push(dir);
+    fs.mkdirSync(path.join(dir, 'js'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'index.html'), '<html>drawio</html>', 'utf8');
+    fs.writeFileSync(path.join(dir, 'js', 'PreConfig.js'), 'window.ORIG_PRE = true;\n', 'utf8');
+    fs.writeFileSync(path.join(dir, 'js', 'PostConfig.js'), 'window.ORIG_POST = true;\n', 'utf8');
+
+    const baseXml = applyGraphPatchToXml(createEmptyMxFileXml('Main'), {
+      schemaVersion: '1.0',
+      patchId: 'seed-ann',
+      mode: 'direct',
+      ops: [
+        { op: 'add_node', id: 'n-gw', label: 'Gateway' },
+        { op: 'add_human_annotation', id: 'h-1', targetId: 'n-gw', text: '放大一点' },
+      ],
+    }).xml;
+
+    const fakeCliAdapter = {
+      listProviders: () => [
+        { id: 'cli:claude', provider: 'cli', vendor: 'claude', label: 'Claude', models: [], available: true },
+      ],
+      refresh: () => [],
+      runPrompt: async ({ prompt }: { prompt: string }) => ({
+        text: prompt.includes('只讨论')
+          ? '这里需要确认一下 QPS 上限。'
+          : `已扩大。\n\`\`\`qbotdraw-action\n${JSON.stringify({
+              action: 'propose_patch',
+              summary: '扩大节点尺寸',
+              patch: {
+                schemaVersion: '1.0',
+                patchId: 'p-resize',
+                mode: 'draft',
+                ops: [{ op: 'add_node', id: 'n-new', label: 'Limiter' }],
+              },
+            })}\n\`\`\``,
+        agent: 'Claude',
+        model: 'claude-sonnet',
+      }),
+    };
+
+    const bridge = createBridgeServer({
+      config: { port: 0, drawioWebDir: dir },
+      storeOptions: { initialXml: baseXml },
+      localCliAdapter: fakeCliAdapter as never,
+    });
+    const addr = await bridge.start();
+    try {
+      const cfgRes = await fetch(`${addr.url}/api/config`);
+      expect(cfgRes.status).toBe(200);
+      const cfg = (await cfgRes.json()) as { nativeDrawioAvailable: boolean; drawioEmbedUrl: string };
+      expect(cfg.nativeDrawioAvailable).toBe(true);
+      expect(cfg.drawioEmbedUrl).toContain('/drawio/index.html');
+
+      const preText = await (await fetch(`${addr.url}/drawio/js/PreConfig.js`)).text();
+      expect(preText).toContain('ALLOW_CUSTOM_PLUGINS = true');
+      expect(preText).toContain('/plugin/qbotdraw-plugin.js');
+
+      const postText = await (await fetch(`${addr.url}/drawio/js/PostConfig.js`)).text();
+      expect(postText).toContain('qbotdraw-plugin.js');
+
+      const ws = new WebSocket(addr.wsUrl);
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+      const callRpc = (id: number, method: string, rpcParams: unknown) =>
+        new Promise<Record<string, unknown>>((resolve) => {
+          const onMsg = (raw: WebSocket.RawData) => {
+            const msg = JSON.parse(String(raw)) as { id?: number; result?: Record<string, unknown> };
+            if (msg.id === id) {
+              ws.off('message', onMsg);
+              resolve(msg.result ?? {});
+            }
+          };
+          ws.on('message', onMsg);
+          ws.send(JSON.stringify(makeRpcRequest(id, method, rpcParams)));
+        });
+
+      await callRpc(1, RPC_METHODS.HELLO, {
+        clientId: 'test-ann',
+        frontendMode: 'embed-workbench',
+      });
+
+      // 1. Prose-only response marks annotation as feedback
+      await callRpc(2, RPC_METHODS.CHAT_SEND, {
+        requestId: 'r-fb',
+        prompt: '只讨论不改图',
+        target: { provider: 'cli', cliId: 'claude', label: 'Claude' },
+        annotationId: 'h-1',
+      });
+      let annNode = bridge.store.getSnapshot().pages[0]!.nodes.find((n) => n.id === 'h-1')!;
+      expect(annNode.metadata.human_state).toBe('feedback');
+      expect(annNode.metadata.agent_reply).toContain('QPS');
+
+      // 2. Patch response marks annotation as resolved
+      await callRpc(3, RPC_METHODS.CHAT_SEND, {
+        requestId: 'r-res',
+        prompt: '直接帮我加限流草稿',
+        target: { provider: 'cli', cliId: 'claude', label: 'Claude' },
+        annotationId: 'h-1',
+      });
+      annNode = bridge.store.getSnapshot().pages[0]!.nodes.find((n) => n.id === 'h-1')!;
+      expect(annNode.metadata.human_state).toBe('resolved');
+      expect(annNode.style).toContain('#16a34a');
+
+      ws.close();
+    } finally {
+      await bridge.stop();
+    }
   });
 });

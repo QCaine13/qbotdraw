@@ -15,10 +15,16 @@ export interface SelectionExtractOptions {
   includeReviewNotes?: boolean;
 }
 
-function formatMetadataInline(node: { metadata: GraphNode['metadata']; isProposal?: boolean }): string {
+function formatMetadataInline(node: {
+  metadata: GraphNode['metadata'];
+  isProposal?: boolean;
+  isHumanAnnotation?: boolean;
+}): string {
   const parts: string[] = [];
   if (node.isProposal) parts.push('DRAFT');
+  if (node.isHumanAnnotation) parts.push('HUMAN_OPINION');
   if (node.metadata.status) parts.push(`status=${node.metadata.status}`);
+  if (node.metadata.target_id) parts.push(`target=${node.metadata.target_id}`);
   if (node.metadata.code_ref) parts.push(`code_ref=${node.metadata.code_ref}`);
   if (node.metadata.owner) parts.push(`owner=${node.metadata.owner}`);
   if (node.metadata.agent) parts.push(`agent=${node.metadata.agent}`);
@@ -27,6 +33,38 @@ function formatMetadataInline(node: { metadata: GraphNode['metadata']; isProposa
     parts.push(`tags=[${node.metadata.tags.join(',')}]`);
   }
   return parts.length > 0 ? ` {${parts.join(', ')}}` : '';
+}
+
+export function cleanHumanAnnotationLabel(raw: string): string {
+  if (!raw) return '';
+  const stripped = raw
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:div|p|li|h[1-6])>/gi, '\n')
+    .replace(/<[^>]*>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'");
+  return stripped
+    .replace(/\u00a0/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^💬\s*(?:\[用户意见\])?\s*/i, '')
+    .trim();
+}
+
+function formatHumanOpinionLine(ann: GraphNode, nodeById: Map<string, GraphNode>): string {
+  const cleanText = cleanHumanAnnotationLabel(ann.label) || '(empty)';
+  const targetId = ann.metadata.target_id;
+  const targetNode = targetId ? nodeById.get(targetId) : undefined;
+  const targetDesc = targetId
+    ? `points to [${targetId}]${targetNode ? ` "${targetNode.label.replace(/\s+/g, ' ').trim()}"` : ''}`
+    : 'free-pointing on canvas';
+  const tags =
+    ann.metadata.tags && ann.metadata.tags.length > 0 ? ann.metadata.tags : ['human_opinion'];
+  const owner = ann.metadata.owner ?? 'user';
+  return `- [${ann.id}] (${targetDesc}) "${cleanText}" {HUMAN_OPINION, owner=${owner}, tags=[${tags.join(',')}]}`;
 }
 
 function formatNodeLine(node: GraphNode): string {
@@ -144,6 +182,18 @@ export function extractSelectionContext(
       lines.push('', '#### Connecting Edges');
       for (const e of connectingEdges) lines.push(formatEdgeLine(e));
     }
+    const pinnedOpinions = page.nodes.filter(
+      (n) =>
+        n.isHumanAnnotation &&
+        n.metadata.target_id &&
+        primaryNodeIds.has(n.metadata.target_id),
+    );
+    if (pinnedOpinions.length > 0) {
+      lines.push('', '#### Human Opinions on Selected Nodes');
+      for (const ann of pinnedOpinions) {
+        lines.push(formatHumanOpinionLine(ann, nodeById));
+      }
+    }
   }
 
   return SelectionContextSchema.parse({
@@ -183,8 +233,13 @@ export function formatSnapshotForLlm(
         .filter((l) => options.includeHiddenLayers || l.visible)
         .map((l) => l.id),
     );
-    const nodes = page.nodes.filter((n) => visibleLayers.has(n.layerId));
-    const edges = page.edges.filter((e) => visibleLayers.has(e.layerId));
+    const allVisibleNodes = page.nodes.filter((n) => visibleLayers.has(n.layerId));
+    const humanAnnotations = allVisibleNodes.filter((n) => n.isHumanAnnotation);
+    const nodes = allVisibleNodes.filter((n) => !n.isHumanAnnotation);
+    const edges = page.edges.filter(
+      (e) => visibleLayers.has(e.layerId) && !(humanAnnotations.length > 0 && e.isHumanConnector),
+    );
+    const nodeById = new Map(page.nodes.map((n) => [n.id, n]));
 
     const lines: string[] = [
       `## Page: ${page.name} (${page.id})`,
@@ -196,6 +251,12 @@ export function formatSnapshotForLlm(
       `### Edges (${edges.length})`,
       ...edges.map(formatEdgeLine),
     ];
+    if (humanAnnotations.length > 0) {
+      lines.push('', `### Human Opinions / User Annotations (${humanAnnotations.length})`);
+      for (const ann of humanAnnotations) {
+        lines.push(formatHumanOpinionLine(ann, nodeById));
+      }
+    }
     sections.push(lines.join('\n'));
   }
 

@@ -3,6 +3,7 @@ import {
   applyGraphPatch,
   applyGraphPatchToXml,
   CanvasSnapshotSchema,
+  cleanHumanAnnotationLabel,
   CompressedDiagramError,
   createEmptyMxFileXml,
   EmbedPluginMessageSchema,
@@ -447,5 +448,81 @@ describe('WebSocket JSON-RPC schemas & helpers', () => {
       selectedIds: ['n-gw', 'n-auth'],
     });
     expect(embedMsg.type).toBe('qbotdraw:selection_changed');
+  });
+
+  it('adds bound and unbound human annotations, tracks dynamic arrow re-binding, and formats HUMAN_OPINION for LLM', () => {
+    const empty = createEmptyMxFileXml('Arch');
+    const seeded = applyGraphPatch(empty, {
+      schemaVersion: '1.0',
+      patchId: 'seed-arch',
+      mode: 'direct',
+      ops: [
+        { op: 'add_node', id: 'n-gw', label: 'IM Gateway', kind: 'service' },
+        { op: 'add_node', id: 'n-redis', label: 'Redis Cache', kind: 'database' },
+      ],
+    });
+
+    const withAnnotations = applyGraphPatch(seeded.xml, {
+      schemaVersion: '1.0',
+      patchId: 'human-ann',
+      mode: 'direct',
+      ops: [
+        {
+          op: 'add_human_annotation',
+          id: 'h-bound',
+          targetId: 'n-gw',
+          text: '这里需要加连接限流',
+          tag: 'human_opinion',
+        },
+        {
+          op: 'add_human_annotation',
+          id: 'h-free',
+          text: '待拖动指向具体模块',
+          position: { x: 420, y: 200 },
+        },
+      ],
+    });
+
+    const page = withAnnotations.snapshot.pages[0]!;
+    const boundNode = page.nodes.find((n) => n.id === 'h-bound')!;
+    const freeNode = page.nodes.find((n) => n.id === 'h-free')!;
+    expect(boundNode.isHumanAnnotation).toBe(true);
+    expect(boundNode.metadata.target_id).toBe('n-gw');
+    expect(boundNode.metadata.tags).toEqual(['human_opinion']);
+    expect(boundNode.metadata.owner).toBe('user');
+    expect(freeNode.isHumanAnnotation).toBe(true);
+    expect(freeNode.metadata.target_id).toBeUndefined();
+
+    const freeArrow = page.edges.find((e) => e.source === 'h-free' && e.isHumanConnector)!;
+    expect(freeArrow).toBeDefined();
+    expect(freeArrow.target).toBe('');
+
+    const llmText = formatSnapshotForLlm(withAnnotations.snapshot);
+    expect(llmText).toContain('Human Opinions / User Annotations (2)');
+    expect(llmText).toContain('points to [n-gw] "IM Gateway"');
+    expect(llmText).toContain('这里需要加连接限流');
+    expect(llmText).toContain('HUMAN_OPINION');
+    expect(llmText).toContain('tags=[human_opinion]');
+
+    // Simulate user dragging the unbound arrow tip onto n-redis inside Draw.io
+    const reboundXml = withAnnotations.xml.replace(
+      `source="h-free"`,
+      `source="h-free" target="n-redis"`,
+    );
+    const reparsed = parseMxGraphXml(reboundXml);
+    const updatedFreeNode = reparsed.pages[0]!.nodes.find((n) => n.id === 'h-free')!;
+    expect(updatedFreeNode.metadata.target_id).toBe('n-redis');
+
+    expect(boundNode.metadata.human_state).toBe('draft');
+    // Verify Draw.io HTML entity / div markup cleanup on human annotation labels
+    expect(cleanHumanAnnotationLabel('把这个放大一些<div><br></div>')).toBe('把这个放大一些');
+    expect(cleanHumanAnnotationLabel('&nbsp;')).toBe('');
+    const htmlEditedXml = withAnnotations.xml.replace(
+      '这里需要加连接限流',
+      '把这个放大一些&lt;div&gt;&lt;br&gt;&lt;/div&gt;',
+    );
+    const htmlLlmText = formatSnapshotForLlm(parseMxGraphXml(htmlEditedXml));
+    expect(htmlLlmText).toContain('"把这个放大一些"');
+    expect(htmlLlmText).not.toContain('<div>');
   });
 });
