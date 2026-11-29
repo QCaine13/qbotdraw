@@ -213,17 +213,17 @@ timeout_secs = 60
 
 | 工具名 | `readOnlyHint` | 说明 |
 | :--- | :---: | :--- |
-| `get_canvas_snapshot` | `true` | 获取当前页解析后的 IR 快照、Markdown 摘要及可选未压缩 XML |
+| `get_canvas_snapshot` | `true` | 获取单页（或 `allPages` 全部页）的 IR 快照、纯文本 Markdown 摘要、页面索引及可选未压缩 XML |
 | `get_selection_context` | `true` | 获取当前选中节点/连线 + 一跳邻居 + `<object>` 元数据 |
 | `list_pages` | `true` | 列出所有 `<diagram>` 页面及其节点/连线/图层统计 |
 | `get_review_notes` | `true` | 读取已有评审批注（可按页面或 Agent 过滤） |
-| `export_canvas_image` | `true` | 从前端实时导出 PNG 或由后端生成确定性 SVG 预览 |
+| `export_canvas_image` | `true` | 返回由 Bridge 渲染的简化 SVG 预览（实时 Draw.io / PNG 导出尚未接入） |
 | `propose_patch` | `false` | 强制以虚线草稿模式（`draft`）应用 `GraphPatch`（建议填写 `patch.summary` 说明改图目的） |
-| `apply_patch` | `false` | 直接应用 `GraphPatch`（确认态修改或新增对比页面等） |
+| `apply_patch` | `false` | 以确认态应用 `GraphPatch`（`mode` 默认 `direct`；如结构修改或新增对比页面） |
 | `add_review_note` | `false` | 向独立批注图层 `layer-review-<agent>` 写入带严重级别的评审意见 |
 | `accept_proposal` | `false` | 将指定 `proposalId` 或单元 ID 的草稿提案转正为 `status="confirmed"` |
 | `reject_proposal` | `false` | 安全删除草稿提案元素，绝不影响已确认的正式元素 |
-| `highlight_cells` | `false` | 在已连接的前端画布上高亮指定节点和连线 |
+| `highlight_cells` | `false` | 在已连接的前端画布上高亮已存在的节点和连线（报告缺失 id；空调用清除高亮） |
 
 ---
 

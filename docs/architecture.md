@@ -91,18 +91,19 @@ Runs locally on `127.0.0.1:17734` (configurable via `QBOTDRAW_HOST` / `QBOTDRAW_
 3. **MCP Server (`mcp-server.ts`)**
    - Implements all 11 tools in `QBOTDRAW_MCP_TOOLS` (`@qbotdraw/protocol`):
      - **Read-only (`annotations: { readOnlyHint: true }` → `qbot` `replay: safe`)**:
-       - `get_canvas_snapshot`
+       - `get_canvas_snapshot` (one page by default — `pageId` or the active page; `allPages`, `format: full|ir|markdown`; always returns a `pages` index; markdown labels are plain text)
        - `get_selection_context`
        - `list_pages`
        - `get_review_notes`
-       - `export_canvas_image` (requests live export from frontend or optional `drawio` CLI; enforces `<= 2` images and `<= 1.4M` base64 chars for `qbot-node`)
+       - `export_canvas_image` (live Draw.io export is not wired yet: the Bridge always returns a simplified SVG preview it renders itself, reported as `renderer: 'bridge-preview'`; PNG is unavailable in this mode; enforces `<= 2` images and `<= 1.4M` base64 chars for `qbot-node`)
      - **Mutating (`annotations: { readOnlyHint: false }` → `qbot` `replay: never`)**:
-       - `propose_patch` (forces `patch.mode = 'draft'` unless caller explicitly approves)
-       - `apply_patch`
+       - `propose_patch` (always forces `patch.mode = 'draft'`; drafts grouped by `patchId`, accepted/rejected with `proposalId = patchId`)
+       - `apply_patch` (`mode` defaults to `direct` here; explicit `mode: 'draft'` is honoured)
+       - Both patch tools publish the generated `GRAPH_PATCH_JSON_SCHEMA` and reject unknown patch keys (`findUnknownGraphPatchKeys`) before applying anything; all MCP tool inputs reject unknown top-level arguments.
        - `add_review_note`
        - `accept_proposal`
        - `reject_proposal`
-       - `highlight_cells`
+       - `highlight_cells` (skips ids missing on the page and reports `missingIds`/`warnings`; an empty call clears the highlight)
    - **Result shaping for `qbot-node`**: Keep the primary text content block concise (`< 400` chars) whenever returning `structuredContent` so `qbot-node` preserves nested JSON fields rather than flattening them.
 
 4. **Multi-LLM Router (`llm-router.ts`)**

@@ -54,12 +54,49 @@ export function cleanHumanAnnotationLabel(raw: string): string {
     .trim();
 }
 
+/**
+ * Converts a Draw.io label (which may be HTML: `<b>`, `<br/>`, `<font>`, entities)
+ * into compact plain text for LLM markdown summaries. Line breaks (`<br>` variants,
+ * block-closing tags, and plain `\n`) become ` / `; other tags are stripped,
+ * entities decoded and whitespace collapsed. The IR keeps the raw label untouched.
+ */
+export function labelToPlainText(raw: string | undefined): string {
+  if (!raw) return '';
+  const BREAK = '\u0000';
+  const text = raw
+    .replace(/<br\s*\/?>/gi, BREAK)
+    .replace(/<\/(?:div|p|li|h[1-6])\s*>/gi, BREAK)
+    .replace(/<[^>]*>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex: string) => safeFromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_m, dec: string) => safeFromCodePoint(parseInt(dec, 10)))
+    .replace(/&amp;/gi, '&')
+    .replace(/\r\n|\r|\n/g, BREAK);
+  return text
+    .split(BREAK)
+    .map((part) => part.replace(/[\s\u00a0]+/g, ' ').trim())
+    .filter((part) => part.length > 0)
+    .join(' / ');
+}
+
+function safeFromCodePoint(code: number): string {
+  if (!Number.isFinite(code) || code < 0 || code > 0x10ffff) return '';
+  try {
+    return String.fromCodePoint(code);
+  } catch {
+    return '';
+  }
+}
+
 function formatHumanOpinionLine(ann: GraphNode, nodeById: Map<string, GraphNode>): string {
   const cleanText = cleanHumanAnnotationLabel(ann.label) || '(empty)';
   const targetId = ann.metadata.target_id;
   const targetNode = targetId ? nodeById.get(targetId) : undefined;
   const targetDesc = targetId
-    ? `points to [${targetId}]${targetNode ? ` "${targetNode.label.replace(/\s+/g, ' ').trim()}"` : ''}`
+    ? `points to [${targetId}]${targetNode ? ` "${labelToPlainText(targetNode.label)}"` : ''}`
     : 'free-pointing on canvas';
   const tags =
     ann.metadata.tags && ann.metadata.tags.length > 0 ? ann.metadata.tags : ['human_opinion'];
@@ -68,12 +105,13 @@ function formatHumanOpinionLine(ann: GraphNode, nodeById: Map<string, GraphNode>
 }
 
 function formatNodeLine(node: GraphNode): string {
-  const cleanLabel = node.label.replace(/\s+/g, ' ').trim() || '(unlabeled)';
+  const cleanLabel = labelToPlainText(node.label) || '(unlabeled)';
   return `- [${node.id}] (${node.kind}, layer=${node.layerId}) "${cleanLabel}"${formatMetadataInline(node)}`;
 }
 
 function formatEdgeLine(edge: GraphEdge): string {
-  const label = edge.label ? ` "${edge.label.replace(/\s+/g, ' ').trim()}"` : '';
+  const plainLabel = labelToPlainText(edge.label);
+  const label = plainLabel ? ` "${plainLabel}"` : '';
   return `- [${edge.id}] ${edge.source} -> ${edge.target}${label}${formatMetadataInline(edge)}`;
 }
 

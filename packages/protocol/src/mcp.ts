@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { HumanAnnotationStateSchema } from './ir.js';
-import { GraphPatchSchema } from './patch.js';
+import { GraphPatchOpSchema, GraphPatchSchema } from './patch.js';
 
 /**
  * Canonical MCP Tool Contracts exposed by `packages/bridge` over Streamable HTTP
@@ -17,71 +17,106 @@ import { GraphPatchSchema } from './patch.js';
  *   base64 chars.
  */
 
-export const McpGetCanvasSnapshotInputSchema = z.object({
-  pageId: z.string().optional(),
-  includeHiddenLayers: z.boolean().default(false).optional(),
-  includeXml: z.boolean().default(false).optional(),
-});
+/**
+ * All MCP tool input schemas are `.strict()`: an unknown top-level argument is a
+ * validation error instead of being silently stripped. Nested `patch` objects stay
+ * lenient at the zod level; the Bridge rejects unknown patch keys with
+ * `findUnknownGraphPatchKeys` so the message can carry fix hints.
+ */
+export const McpGetCanvasSnapshotInputSchema = z
+  .object({
+    pageId: z.string().optional(),
+    allPages: z.boolean().default(false).optional(),
+    format: z.enum(['full', 'ir', 'markdown']).default('full').optional(),
+    includeHiddenLayers: z.boolean().default(false).optional(),
+    includeXml: z.boolean().default(false).optional(),
+  })
+  .strict();
 export type McpGetCanvasSnapshotInput = z.infer<typeof McpGetCanvasSnapshotInputSchema>;
 
-export const McpGetSelectionContextInputSchema = z.object({
-  pageId: z.string().optional(),
-  hops: z.number().int().min(0).max(3).default(1).optional(),
-  includeReviewNotes: z.boolean().default(true).optional(),
-});
+export const McpGetSelectionContextInputSchema = z
+  .object({
+    pageId: z.string().optional(),
+    hops: z.number().int().min(0).max(3).default(1).optional(),
+    includeReviewNotes: z.boolean().default(true).optional(),
+  })
+  .strict();
 export type McpGetSelectionContextInput = z.infer<typeof McpGetSelectionContextInputSchema>;
 
-export const McpListPagesInputSchema = z.object({});
+export const McpListPagesInputSchema = z.object({}).strict();
 export type McpListPagesInput = z.infer<typeof McpListPagesInputSchema>;
 
-export const McpGetReviewNotesInputSchema = z.object({
-  pageId: z.string().optional(),
-  agent: z.string().optional(),
-});
+export const McpGetReviewNotesInputSchema = z
+  .object({
+    pageId: z.string().optional(),
+    agent: z.string().optional(),
+  })
+  .strict();
 export type McpGetReviewNotesInput = z.infer<typeof McpGetReviewNotesInputSchema>;
 
-export const McpExportCanvasImageInputSchema = z.object({
-  pageId: z.string().optional(),
-  format: z.enum(['png', 'svg']).default('png').optional(),
-});
+export const McpExportCanvasImageInputSchema = z
+  .object({
+    pageId: z.string().optional(),
+    format: z.enum(['png', 'svg']).default('png').optional(),
+  })
+  .strict();
 export type McpExportCanvasImageInput = z.infer<typeof McpExportCanvasImageInputSchema>;
 
-export const McpProposePatchInputSchema = z.object({
-  patch: GraphPatchSchema,
-  highlightCreated: z.boolean().default(true).optional(),
-});
+export const McpProposePatchInputSchema = z
+  .object({
+    patch: GraphPatchSchema,
+    highlightCreated: z.boolean().default(true).optional(),
+  })
+  .strict();
 export type McpProposePatchInput = z.infer<typeof McpProposePatchInputSchema>;
 
-export const McpAddReviewNoteInputSchema = z.object({
-  pageId: z.string().optional(),
-  targetId: z.string().optional(),
-  agent: z.string().min(1),
-  severity: z.enum(['info', 'suggestion', 'warning', 'blocker']).default('suggestion').optional(),
-  title: z.string().optional(),
-  body: z.string().min(1),
-  color: z.string().optional(),
-});
+export const McpAddReviewNoteInputSchema = z
+  .object({
+    pageId: z.string().optional(),
+    targetId: z.string().optional(),
+    agent: z.string().min(1),
+    severity: z.enum(['info', 'suggestion', 'warning', 'blocker']).default('suggestion').optional(),
+    title: z.string().optional(),
+    body: z.string().min(1),
+    color: z.string().optional(),
+  })
+  .strict();
 export type McpAddReviewNoteInput = z.infer<typeof McpAddReviewNoteInputSchema>;
 
-export const McpProposalDecisionInputSchema = z.object({
-  pageId: z.string().optional(),
-  proposalId: z.string().optional(),
-  ids: z.array(z.string().min(1)).optional(),
-  targetLayerId: z.string().optional(),
-});
+export const McpProposalDecisionInputSchema = z
+  .object({
+    pageId: z.string().optional(),
+    proposalId: z.string().optional(),
+    ids: z.array(z.string().min(1)).optional(),
+    targetLayerId: z.string().optional(),
+  })
+  .strict();
 export type McpProposalDecisionInput = z.infer<typeof McpProposalDecisionInputSchema>;
 
-export const McpHighlightCellsInputSchema = z.object({
-  pageId: z.string().optional(),
-  nodeIds: z.array(z.string()).default([]),
-  edgeIds: z.array(z.string()).default([]),
-  title: z.string().optional(),
-  explanation: z.string().optional(),
-  stepIndex: z.number().int().nonnegative().optional(),
-  totalSteps: z.number().int().positive().optional(),
-  color: z.string().optional(),
+/** `reject_proposal` deletes drafts, so it has no `targetLayerId`. */
+export const McpRejectProposalInputSchema = McpProposalDecisionInputSchema.omit({
+  targetLayerId: true,
 });
+export type McpRejectProposalInput = z.infer<typeof McpRejectProposalInputSchema>;
+
+export const McpHighlightCellsInputSchema = z
+  .object({
+    pageId: z.string().optional(),
+    nodeIds: z.array(z.string()).default([]),
+    edgeIds: z.array(z.string()).default([]),
+    title: z.string().optional(),
+    explanation: z.string().optional(),
+    stepIndex: z.number().int().nonnegative().optional(),
+    totalSteps: z.number().int().positive().optional(),
+    color: z.string().optional(),
+  })
+  .strict();
 export type McpHighlightCellsInput = z.infer<typeof McpHighlightCellsInputSchema>;
+
+/** Every GraphPatch op name, derived from the zod discriminated union. */
+export const GRAPH_PATCH_OP_NAMES: readonly string[] = GraphPatchOpSchema.options.map(
+  (option) => option.shape.op.value,
+);
 
 export interface McpToolSpec {
   name: string;
@@ -99,7 +134,7 @@ export const QBOTDRAW_MCP_TOOLS: readonly McpToolSpec[] = [
     name: 'get_canvas_snapshot',
     title: 'Read canvas snapshot',
     description:
-      'Read the live Draw.io canvas Semantic Graph IR (pages, layers, nodes, edges, <object> metadata) and compact markdown summary.',
+      'Read the Semantic Graph IR (layers, nodes, edges, <object> metadata) and a compact plain-text markdown summary of ONE page: pageId, or the active page when omitted (unknown pageId is an error). structuredContent.pages always indexes every page (id, name, nodeCount, edgeCount). allPages:true returns every page. format: full (IR + markdown, default) | ir | markdown.',
     annotations: { readOnlyHint: true, idempotentHint: true },
   },
   {
@@ -124,21 +159,22 @@ export const QBOTDRAW_MCP_TOOLS: readonly McpToolSpec[] = [
   {
     name: 'export_canvas_image',
     title: 'Export canvas preview',
-    description: 'Export the active Draw.io page as a compact PNG/SVG image for visual inspection.',
+    description:
+      'Return a visual preview of one page (pageId or the active page). Live Draw.io export is not wired yet: the Bridge currently always returns a simplified SVG preview it renders itself (structuredContent.renderer = bridge-preview); format png is not available in this mode.',
     annotations: { readOnlyHint: true, idempotentHint: true },
   },
   {
     name: 'propose_patch',
     title: 'Propose draft graph patch',
     description:
-      'Apply a non-destructive GraphPatch in draft mode (dashed proposal nodes/edges) without overwriting existing user coordinates or layers.',
+      'Propose a non-destructive GraphPatch as draft elements (dashed nodes/edges, status=draft); mode is forced to draft and existing coordinates/layers are untouched. Required: patch.patchId and patch.ops; always set patch.summary and patch.author. Optional patch.pageId targets a page for ops without their own pageId (default: active page). Drafts are grouped by patchId (unless an op sets proposalId); the user or agent accepts/rejects them via accept_proposal / reject_proposal with proposalId = patchId. Unknown keys are rejected.',
     annotations: { readOnlyHint: false, destructiveHint: false },
   },
   {
     name: 'apply_patch',
     title: 'Apply direct graph patch',
     description:
-      'Apply a deterministic GraphPatch directly onto the live Draw.io canvas (supports add/update/delete node/edge and add_page).',
+      `Apply a GraphPatch directly as confirmed elements: mode defaults to direct here (pass mode: draft for dashed drafts). Required: patch.patchId and patch.ops (each op has an op field: ${GRAPH_PATCH_OP_NAMES.join(', ')}). Optional patch.pageId targets a page for ops without their own pageId (default: active page). Unknown keys are rejected.`,
     annotations: { readOnlyHint: false, destructiveHint: true },
   },
   {
@@ -151,19 +187,22 @@ export const QBOTDRAW_MCP_TOOLS: readonly McpToolSpec[] = [
   {
     name: 'accept_proposal',
     title: 'Accept draft proposal',
-    description: 'Promote dashed draft proposal nodes/edges into confirmed solid diagram elements.',
+    description:
+      'Promote dashed draft proposal nodes/edges into confirmed solid elements, selected by proposalId (the patchId of propose_patch) and/or ids, on pageId or the active page. Zero matches changes nothing and says so.',
     annotations: { readOnlyHint: false, destructiveHint: false },
   },
   {
     name: 'reject_proposal',
     title: 'Reject draft proposal',
-    description: 'Remove rejected draft proposal nodes/edges without touching confirmed elements.',
+    description:
+      'Delete draft proposal nodes/edges (by proposalId = patchId of propose_patch and/or ids) without touching confirmed elements. Zero matches changes nothing and says so.',
     annotations: { readOnlyHint: false, destructiveHint: false },
   },
   {
     name: 'highlight_cells',
     title: 'Highlight dry-run step',
-    description: 'Highlight specific nodes and edges on the live canvas for a Dry-Run walkthrough step.',
+    description:
+      'Highlight existing nodes and edges on the live canvas for a Dry-Run walkthrough step (replaces the previous highlight). Ids that do not exist on the page are reported in missingIds and skipped; stepIndex is 0-based and should be < totalSteps. Call with no nodeIds/edgeIds to clear the current highlight.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
   },
 ] as const;

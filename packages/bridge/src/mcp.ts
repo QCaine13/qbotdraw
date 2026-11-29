@@ -2,6 +2,10 @@ import crypto from 'node:crypto';
 import type http from 'node:http';
 import {
   CanvasHighlightParams,
+  findUnknownGraphPatchKeys,
+  formatUnknownGraphPatchKeys,
+  GRAPH_PATCH_JSON_SCHEMA,
+  GraphPage,
   GraphPatchSchema,
   McpAddReviewNoteInputSchema,
   McpExportCanvasImageInputSchema,
@@ -12,6 +16,7 @@ import {
   McpListPagesInputSchema,
   McpProposalDecisionInputSchema,
   McpProposePatchInputSchema,
+  McpRejectProposalInputSchema,
   QBOTDRAW_MCP_TOOLS,
 } from '@qbotdraw/protocol';
 import { CanvasStore } from './canvas-store.js';
@@ -22,7 +27,13 @@ import {
 } from './config.js';
 
 export const MCP_PROTOCOL_VERSION = '2025-03-26' as const;
+/**
+ * qbot-node needs short text next to `structuredContent`, so success summaries are
+ * capped hard. Error results carry no structuredContent and get a larger cap so the
+ * full list of validation problems reaches the agent.
+ */
 const MAX_MCP_TEXT_SUMMARY_CHARS = 380;
+const MAX_MCP_ERROR_TEXT_CHARS = 2000;
 const MAX_MCP_IMAGE_BASE64_CHARS = 1_400_000;
 const MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024;
 
@@ -51,11 +62,51 @@ export interface McpServerOptions {
   hooks?: McpServerHooks;
 }
 
-const TOOL_JSON_SCHEMAS: Record<string, Record<string, unknown>> = {
+type JsonObject = Record<string, unknown>;
+
+const GRAPH_PATCH_PROPERTIES = GRAPH_PATCH_JSON_SCHEMA.properties;
+
+/** `apply_patch` defaults to direct mode, so its published patch schema says so (shallow copy). */
+const APPLY_PATCH_JSON_SCHEMA: JsonObject = {
+  ...GRAPH_PATCH_JSON_SCHEMA,
+  description:
+    'GraphPatch applied onto the canvas. mode defaults to direct here (confirmed elements); pass mode: "draft" for dashed draft proposals.',
+  properties: {
+    ...GRAPH_PATCH_PROPERTIES,
+    mode: {
+      ...(GRAPH_PATCH_PROPERTIES.mode as JsonObject),
+      default: 'direct',
+      description:
+        'direct (default for apply_patch): confirmed elements; draft: dashed proposal elements grouped by proposal id',
+    },
+  },
+};
+
+const PROPOSE_PATCH_JSON_SCHEMA: JsonObject = {
+  ...GRAPH_PATCH_JSON_SCHEMA,
+  description:
+    'GraphPatch proposed as draft elements: mode is forced to draft; always set summary (shown on the proposal card) and author. Accept/reject later with proposalId = patchId.',
+};
+
+const TOOL_JSON_SCHEMAS: Record<string, JsonObject> = {
   get_canvas_snapshot: {
     type: 'object',
     properties: {
-      pageId: { type: 'string', description: 'Optional page id; defaults to active page.' },
+      pageId: {
+        type: 'string',
+        description: 'Page to read; defaults to the active page. Unknown ids are an error.',
+      },
+      allPages: {
+        type: 'boolean',
+        default: false,
+        description: 'Return every page in snapshot and markdown instead of one page.',
+      },
+      format: {
+        type: 'string',
+        enum: ['full', 'ir', 'markdown'],
+        default: 'full',
+        description: 'full: IR snapshot + markdown; ir: snapshot only; markdown: markdown only.',
+      },
       includeHiddenLayers: { type: 'boolean', default: false },
       includeXml: { type: 'boolean', default: false },
     },
@@ -86,8 +137,14 @@ const TOOL_JSON_SCHEMAS: Record<string, Record<string, unknown>> = {
   export_canvas_image: {
     type: 'object',
     properties: {
-      pageId: { type: 'string' },
-      format: { type: 'string', enum: ['png', 'svg'], default: 'png' },
+      pageId: { type: 'string', description: 'Page to render; defaults to the active page.' },
+      format: {
+        type: 'string',
+        enum: ['png', 'svg'],
+        default: 'png',
+        description:
+          'Requested format. Live Draw.io export is not wired yet, so a simplified SVG preview is returned either way.',
+      },
     },
     additionalProperties: false,
   },
@@ -95,11 +152,7 @@ const TOOL_JSON_SCHEMAS: Record<string, Record<string, unknown>> = {
     type: 'object',
     required: ['patch'],
     properties: {
-      patch: {
-        type: 'object',
-        description:
-          'Typed GraphPatch object (forced into non-destructive draft mode). Always set patch.summary (concise purpose shown on the proposal card) and patch.author.',
-      },
+      patch: PROPOSE_PATCH_JSON_SCHEMA,
       highlightCreated: { type: 'boolean', default: true },
     },
     additionalProperties: false,
@@ -108,10 +161,7 @@ const TOOL_JSON_SCHEMAS: Record<string, Record<string, unknown>> = {
     type: 'object',
     required: ['patch'],
     properties: {
-      patch: {
-        type: 'object',
-        description: 'Typed GraphPatch object applied directly onto the canvas.',
-      },
+      patch: APPLY_PATCH_JSON_SCHEMA,
       highlightCreated: { type: 'boolean', default: true },
     },
     additionalProperties: false,
@@ -138,7 +188,7 @@ const TOOL_JSON_SCHEMAS: Record<string, Record<string, unknown>> = {
     type: 'object',
     properties: {
       pageId: { type: 'string' },
-      proposalId: { type: 'string' },
+      proposalId: { type: 'string', description: 'patchId used in propose_patch (or an op-level proposalId).' },
       ids: { type: 'array', items: { type: 'string' } },
       targetLayerId: { type: 'string' },
     },
@@ -148,9 +198,8 @@ const TOOL_JSON_SCHEMAS: Record<string, Record<string, unknown>> = {
     type: 'object',
     properties: {
       pageId: { type: 'string' },
-      proposalId: { type: 'string' },
+      proposalId: { type: 'string', description: 'patchId used in propose_patch (or an op-level proposalId).' },
       ids: { type: 'array', items: { type: 'string' } },
-      targetLayerId: { type: 'string' },
     },
     additionalProperties: false,
   },
@@ -162,11 +211,12 @@ const TOOL_JSON_SCHEMAS: Record<string, Record<string, unknown>> = {
       edgeIds: { type: 'array', items: { type: 'string' }, default: [] },
       title: { type: 'string' },
       explanation: { type: 'string' },
-      stepIndex: { type: 'integer', minimum: 0 },
+      stepIndex: { type: 'integer', minimum: 0, description: '0-based; must be < totalSteps.' },
       totalSteps: { type: 'integer', minimum: 1 },
       color: { type: 'string' },
     },
     additionalProperties: false,
+    description: 'Pass no nodeIds/edgeIds to clear the current highlight.',
   },
 };
 
@@ -181,6 +231,71 @@ function constantTimeTokenMatch(provided: string, expected: string): boolean {
   const b = Buffer.from(expected, 'utf8');
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
+}
+
+function isPlainObject(value: unknown): value is JsonObject {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Input problem the agent can fix; its message is returned verbatim (after redaction). */
+class McpToolInputError extends Error {}
+
+interface ZodIssueLike {
+  code: string;
+  path: Array<string | number>;
+  message: string;
+  options?: unknown[];
+  keys?: string[];
+}
+
+/** Duck-typed so ZodErrors from any zod instance (protocol dist vs bridge) are recognised. */
+function isZodErrorLike(err: unknown): err is Error & { issues: ZodIssueLike[] } {
+  return (
+    err instanceof Error &&
+    err.name === 'ZodError' &&
+    Array.isArray((err as { issues?: unknown }).issues)
+  );
+}
+
+function formatIssuePath(path: Array<string | number>): string {
+  let out = '';
+  for (const part of path) {
+    out += typeof part === 'number' ? `[${part}]` : out ? `.${part}` : part;
+  }
+  return out;
+}
+
+function formatZodIssue(issue: ZodIssueLike, allowedArgs: string[] | undefined): string {
+  const where = formatIssuePath(issue.path);
+  if (issue.code === 'unrecognized_keys' && issue.keys) {
+    const keys = issue.keys.map((k) => `"${k}"`).join(', ');
+    if (!where) {
+      return `unknown argument(s) ${keys}${allowedArgs ? `; allowed arguments: ${allowedArgs.join(', ')}` : ''}`;
+    }
+    return `${where}: unknown key(s) ${keys}`;
+  }
+  if (issue.code === 'invalid_union_discriminator' && issue.options) {
+    const field = issue.path[issue.path.length - 1];
+    return `${where || '(arguments)'}: invalid ${typeof field === 'string' ? field : 'discriminator'}; expected one of: ${issue.options.map(String).join(', ')}`;
+  }
+  return `${where || '(arguments)'}: ${issue.message}`;
+}
+
+function formatZodError(err: { issues: ZodIssueLike[] }, allowedArgs: string[] | undefined): string {
+  return err.issues.map((issue) => formatZodIssue(issue, allowedArgs)).join('; ');
+}
+
+function describePages(pages: Array<{ id: string; name: string }>): string {
+  return pages.map((p) => `${p.id} ("${p.name}")`).join(', ');
+}
+
+function unique(values: string[]): string[] {
+  return Array.from(new Set(values));
+}
+
+interface ResolvedPage {
+  page: GraphPage;
+  pages: GraphPage[];
 }
 
 interface JsonRpcRequest {
@@ -225,21 +340,120 @@ export class McpServerHandler {
     }));
   }
 
+  private errorResult(text: string): McpToolCallResult {
+    const secrets = this.hooks.getSecrets?.() ?? [];
+    return {
+      isError: true,
+      content: [
+        {
+          type: 'text',
+          text: truncateSummary(sanitizeErrorMessage(text, secrets), MAX_MCP_ERROR_TEXT_CHARS),
+        },
+      ],
+    };
+  }
+
+  /** Resolves `pageId` (or the active page); an unknown id is an input error naming the available pages. */
+  private resolvePage(pageId: string | undefined): ResolvedPage {
+    const snapshot = this.store.getSnapshot();
+    const pages = snapshot.pages;
+    if (pageId !== undefined) {
+      const page = pages.find((p) => p.id === pageId);
+      if (!page) {
+        throw new McpToolInputError(
+          `Unknown pageId "${pageId}". Available pages: ${describePages(pages)}.`,
+        );
+      }
+      return { page, pages };
+    }
+    const page = pages.find((p) => p.id === snapshot.activePageId) ?? pages[0];
+    if (!page) throw new McpToolInputError('The canvas has no pages.');
+    return { page, pages };
+  }
+
+  private proposalElementIds(pageId: string): Map<string, string[]> {
+    const map = new Map<string, string[]>();
+    for (const group of this.store.getProposals(pageId)) {
+      map.set(group.proposalId, [...group.nodeIds, ...group.edgeIds]);
+    }
+    return map;
+  }
+
+  private callPatchTool(name: 'propose_patch' | 'apply_patch', argsObj: JsonObject): McpToolCallResult {
+    const rawPatch = argsObj.patch;
+    // zod strips unknown patch keys silently; reject them here so nothing lands on the
+    // wrong page or loses geometry. The agent can fix and retry cleanly.
+    const unknownKeys = findUnknownGraphPatchKeys(rawPatch);
+    if (unknownKeys.length > 0) {
+      return this.errorResult(
+        `${name} rejected, nothing was applied. ${formatUnknownGraphPatchKeys(unknownKeys).join(' ')}`,
+      );
+    }
+
+    let args = argsObj;
+    if (name === 'apply_patch' && isPlainObject(rawPatch) && rawPatch.mode === undefined) {
+      args = { ...argsObj, patch: { ...rawPatch, mode: 'direct' } };
+    }
+    const input = McpProposePatchInputSchema.parse(args);
+    const isPropose = name === 'propose_patch';
+    const outcome = this.store.applyPatch(input.patch, {
+      enforceDraft: isPropose,
+      highlightCreated: input.highlightCreated ?? true,
+    });
+    const { result } = outcome;
+    const mode = isPropose ? 'draft' : outcome.patch.mode;
+
+    const created = new Set(result.createdIds);
+    const proposalIds: string[] = [];
+    if (mode === 'draft' && created.size > 0) {
+      for (const pageId of result.affectedPageIds) {
+        for (const [proposalId, ids] of this.proposalElementIds(pageId)) {
+          if (ids.some((id) => created.has(id)) && !proposalIds.includes(proposalId)) {
+            proposalIds.push(proposalId);
+          }
+        }
+      }
+    }
+
+    const pagesText = result.affectedPageIds.length > 0 ? ` on page(s) ${result.affectedPageIds.join(', ')}` : '';
+    const text = isPropose
+      ? `Draft patch applied (rev ${outcome.revision}): ${result.appliedOps} op(s), ${result.createdIds.length} created${pagesText}.${proposalIds.length > 0 ? ` Accept/reject with proposalId ${proposalIds.map((p) => `"${p}"`).join(', ')}.` : ''}`
+      : `Patch applied in ${mode} mode (rev ${outcome.revision}): ${result.appliedOps} op(s), ${result.createdIds.length} created, ${result.deletedIds.length} deleted${pagesText}.`;
+    const warningsText = result.warnings.length > 0 ? ` ${result.warnings.length} warning(s).` : '';
+
+    return {
+      content: [{ type: 'text', text: truncateSummary(text + warningsText) }],
+      structuredContent: {
+        revision: outcome.revision,
+        mode,
+        appliedOps: result.appliedOps,
+        createdIds: result.createdIds,
+        deletedIds: result.deletedIds,
+        affectedPageIds: result.affectedPageIds,
+        ...(proposalIds.length > 0 ? { proposalIds } : {}),
+        warnings: result.warnings,
+      },
+    };
+  }
+
   async callTool(name: string, rawArgs: unknown): Promise<McpToolCallResult> {
-    const argsObj = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
+    const argsObj: JsonObject = isPlainObject(rawArgs) ? rawArgs : {};
 
     try {
       switch (name) {
         case 'get_canvas_snapshot': {
           const input = McpGetCanvasSnapshotInputSchema.parse(argsObj);
+          const { page, pages } = this.resolvePage(input.pageId);
           const snapshot = this.store.getSnapshot();
-          const page =
-            snapshot.pages.find((p) => p.id === (input.pageId ?? snapshot.activePageId)) ??
-            snapshot.pages[0]!;
-          const markdown = this.store.getSummaryForLlm({
-            pageId: page.id,
-            includeHiddenLayers: input.includeHiddenLayers,
-          });
+          const allPages = input.allPages ?? false;
+          const format = input.format ?? 'full';
+          const pageIndex = this.store.listPages().map((p) => ({
+            id: p.id,
+            name: p.name,
+            isActive: p.isActive,
+            nodeCount: p.nodeCount,
+            edgeCount: p.edgeCount,
+          }));
           const structuredContent: Record<string, unknown> = {
             revision: this.store.getRevision(),
             activePageId: snapshot.activePageId,
@@ -248,18 +462,34 @@ export class McpServerHandler {
             nodeCount: page.nodes.length,
             edgeCount: page.edges.length,
             layerCount: page.layers.length,
-            snapshot,
-            markdown,
+            allPages,
+            pages: pageIndex,
           };
+          if (format !== 'markdown') {
+            structuredContent.snapshot = allPages ? snapshot : { ...snapshot, pages: [page] };
+          }
+          if (format !== 'ir') {
+            structuredContent.markdown = this.store.getSummaryForLlm({
+              pageId: page.id,
+              allPages,
+              includeHiddenLayers: input.includeHiddenLayers,
+            });
+          }
           if (input.includeXml) {
             structuredContent.xml = this.store.getXml();
           }
+          const others = pages.length - 1;
+          const scopeText = allPages
+            ? `All ${pages.length} page(s) included.`
+            : others > 0
+              ? `${others} other page(s) not included (see pages; pass pageId or allPages: true).`
+              : '';
           return {
             content: [
               {
                 type: 'text',
                 text: truncateSummary(
-                  `Page "${page.name}" (${page.id}): ${page.nodes.length} nodes, ${page.edges.length} edges, ${page.layers.length} layers (rev ${this.store.getRevision()}).`,
+                  `Page "${page.name}" (${page.id}): ${page.nodes.length} nodes, ${page.edges.length} edges, ${page.layers.length} layers (rev ${this.store.getRevision()}). ${scopeText}`,
                 ),
               },
             ],
@@ -333,34 +563,31 @@ export class McpServerHandler {
 
         case 'export_canvas_image': {
           const input = McpExportCanvasImageInputSchema.parse(argsObj);
-          const format = input.format ?? 'png';
-          let exported = await this.hooks.onExportImage?.(input.pageId, format);
+          const requestedFormat = input.format ?? 'png';
+          // Validate before rendering: renderFallbackSvg silently falls back to the first page.
+          const { page } = this.resolvePage(input.pageId);
+          let renderer: 'drawio' | 'bridge-preview' = 'drawio';
+          let exported = await this.hooks.onExportImage?.(page.id, requestedFormat);
           if (!exported) {
-            const svg = this.store.renderFallbackSvg(input.pageId);
+            renderer = 'bridge-preview';
+            const svg = this.store.renderFallbackSvg(page.id);
             exported = {
               mimeType: 'image/svg+xml',
               data: Buffer.from(svg, 'utf8').toString('base64'),
             };
           }
           if (exported.data.length > MAX_MCP_IMAGE_BASE64_CHARS) {
-            return {
-              isError: true,
-              content: [
-                {
-                  type: 'text',
-                  text: `Exported image exceeds max size (${MAX_MCP_IMAGE_BASE64_CHARS} base64 chars).`,
-                },
-              ],
-            };
+            return this.errorResult(
+              `Exported image exceeds max size (${MAX_MCP_IMAGE_BASE64_CHARS} base64 chars).`,
+            );
           }
+          const text =
+            renderer === 'bridge-preview'
+              ? `Live Draw.io export is unavailable; returning a simplified SVG preview rendered by the Bridge for page "${page.name}" (${page.id}).${requestedFormat === 'png' ? ' PNG is not available in this mode.' : ''}`
+              : `Exported page "${page.name}" (${page.id}) as ${exported.mimeType} via Draw.io (${exported.data.length} base64 chars).`;
           return {
             content: [
-              {
-                type: 'text',
-                text: truncateSummary(
-                  `Exported page "${input.pageId ?? this.store.getActivePageId()}" as ${exported.mimeType} (${exported.data.length} base64 chars).`,
-                ),
-              },
+              { type: 'text', text: truncateSummary(text) },
               {
                 type: 'image',
                 mimeType: exported.mimeType,
@@ -368,66 +595,18 @@ export class McpServerHandler {
               },
             ],
             structuredContent: {
-              pageId: input.pageId ?? this.store.getActivePageId(),
+              pageId: page.id,
+              renderer,
+              requestedFormat,
               mimeType: exported.mimeType,
               base64Length: exported.data.length,
             },
           };
         }
 
-        case 'propose_patch': {
-          const input = McpProposePatchInputSchema.parse(argsObj);
-          const outcome = this.store.applyPatch(input.patch, {
-            enforceDraft: true,
-            highlightCreated: input.highlightCreated ?? true,
-          });
-          return {
-            content: [
-              {
-                type: 'text',
-                text: truncateSummary(
-                  `Draft patch applied (rev ${outcome.revision}): ${outcome.result.appliedOps} op(s), ${outcome.result.createdIds.length} created.`,
-                ),
-              },
-            ],
-            structuredContent: {
-              revision: outcome.revision,
-              mode: 'draft',
-              appliedOps: outcome.result.appliedOps,
-              createdIds: outcome.result.createdIds,
-              deletedIds: outcome.result.deletedIds,
-              affectedPageIds: outcome.result.affectedPageIds,
-              warnings: outcome.result.warnings,
-            },
-          };
-        }
-
-        case 'apply_patch': {
-          const input = McpProposePatchInputSchema.parse(argsObj);
-          const outcome = this.store.applyPatch(input.patch, {
-            enforceDraft: false,
-            highlightCreated: input.highlightCreated ?? true,
-          });
-          return {
-            content: [
-              {
-                type: 'text',
-                text: truncateSummary(
-                  `Patch applied (rev ${outcome.revision}): ${outcome.result.appliedOps} op(s), ${outcome.result.createdIds.length} created, ${outcome.result.deletedIds.length} deleted.`,
-                ),
-              },
-            ],
-            structuredContent: {
-              revision: outcome.revision,
-              mode: outcome.patch.mode,
-              appliedOps: outcome.result.appliedOps,
-              createdIds: outcome.result.createdIds,
-              deletedIds: outcome.result.deletedIds,
-              affectedPageIds: outcome.result.affectedPageIds,
-              warnings: outcome.result.warnings,
-            },
-          };
-        }
+        case 'propose_patch':
+        case 'apply_patch':
+          return this.callPatchTool(name, argsObj);
 
         case 'add_review_note': {
           const input = McpAddReviewNoteInputSchema.parse(argsObj);
@@ -471,6 +650,8 @@ export class McpServerHandler {
 
         case 'accept_proposal': {
           const input = McpProposalDecisionInputSchema.parse(argsObj);
+          const { page } = this.resolvePage(input.pageId);
+          const before = this.proposalElementIds(page.id);
           const patch = GraphPatchSchema.parse({
             schemaVersion: '1.0',
             patchId: `mcp-accept-${crypto.randomUUID().slice(0, 8)}`,
@@ -479,7 +660,7 @@ export class McpServerHandler {
             ops: [
               {
                 op: 'accept_proposal',
-                pageId: input.pageId,
+                pageId: page.id,
                 proposalId: input.proposalId,
                 ids: input.ids,
                 targetLayerId: input.targetLayerId,
@@ -487,25 +668,40 @@ export class McpServerHandler {
             ],
           });
           const outcome = this.store.applyPatch(patch, { highlightCreated: false });
+          const stillDraft = new Set(Array.from(this.proposalElementIds(page.id).values()).flat());
+          const acceptedIds = unique(
+            Array.from(before.values())
+              .flat()
+              .filter((id) => !stillDraft.has(id)),
+          );
+          const nothing = acceptedIds.length === 0 && outcome.result.appliedOps === 0;
           return {
             content: [
               {
                 type: 'text',
                 text: truncateSummary(
-                  `Accepted proposal (rev ${outcome.revision}, applied=${outcome.result.appliedOps}).`,
+                  nothing
+                    ? `No matching draft proposal found on page ${page.id}; nothing changed.`
+                    : `Accepted ${acceptedIds.length} draft element(s) on page ${page.id} (rev ${outcome.revision}).` +
+                        (outcome.result.warnings.length > 0
+                          ? ` ${outcome.result.warnings.length} warning(s): ${outcome.result.warnings[0]}`
+                          : ''),
                 ),
               },
             ],
             structuredContent: {
               revision: outcome.revision,
+              pageId: page.id,
               appliedOps: outcome.result.appliedOps,
+              acceptedIds,
               warnings: outcome.result.warnings,
             },
           };
         }
 
         case 'reject_proposal': {
-          const input = McpProposalDecisionInputSchema.parse(argsObj);
+          const input = McpRejectProposalInputSchema.parse(argsObj);
+          const { page } = this.resolvePage(input.pageId);
           const patch = GraphPatchSchema.parse({
             schemaVersion: '1.0',
             patchId: `mcp-reject-${crypto.randomUUID().slice(0, 8)}`,
@@ -514,24 +710,28 @@ export class McpServerHandler {
             ops: [
               {
                 op: 'reject_proposal',
-                pageId: input.pageId,
+                pageId: page.id,
                 proposalId: input.proposalId,
                 ids: input.ids,
               },
             ],
           });
           const outcome = this.store.applyPatch(patch, { highlightCreated: false });
+          const deleted = outcome.result.deletedIds.length;
           return {
             content: [
               {
                 type: 'text',
                 text: truncateSummary(
-                  `Rejected proposal (rev ${outcome.revision}, deleted=${outcome.result.deletedIds.length}).`,
+                  deleted === 0
+                    ? `No matching draft proposal found on page ${page.id}; nothing changed.`
+                    : `Rejected proposal on page ${page.id}: deleted ${deleted} draft element(s) (rev ${outcome.revision}).`,
                 ),
               },
             ],
             structuredContent: {
               revision: outcome.revision,
+              pageId: page.id,
               appliedOps: outcome.result.appliedOps,
               deletedIds: outcome.result.deletedIds,
               warnings: outcome.result.warnings,
@@ -541,52 +741,102 @@ export class McpServerHandler {
 
         case 'highlight_cells': {
           const input = McpHighlightCellsInputSchema.parse(argsObj);
-          const params: CanvasHighlightParams = {
-            pageId: input.pageId ?? this.store.getActivePageId(),
-            nodeIds: input.nodeIds ?? [],
-            edgeIds: input.edgeIds ?? [],
-            title: input.title,
-            explanation: input.explanation,
-            stepIndex: input.stepIndex,
-            totalSteps: input.totalSteps,
-            color: input.color ?? '#f59e0b',
-            clearPrevious: true,
+          const { page } = this.resolvePage(input.pageId);
+          const nodeSet = new Set(page.nodes.map((n) => n.id));
+          const edgeSet = new Set(page.edges.map((e) => e.id));
+          const nodeIds: string[] = [];
+          const edgeIds: string[] = [];
+          const missingIds: string[] = [];
+          const warnings: string[] = [];
+          const classify = (id: string, requestedAs: 'node' | 'edge') => {
+            const kind = nodeSet.has(id) ? 'node' : edgeSet.has(id) ? 'edge' : undefined;
+            if (!kind) {
+              missingIds.push(id);
+              return;
+            }
+            if (kind !== requestedAs) {
+              warnings.push(
+                `"${id}" is ${kind === 'node' ? 'a node' : 'an edge'}, not ${requestedAs === 'node' ? 'a node' : 'an edge'}; moved it to ${kind}Ids.`,
+              );
+            }
+            (kind === 'node' ? nodeIds : edgeIds).push(id);
           };
-          this.hooks.onHighlightCells?.(params);
+          for (const id of input.nodeIds ?? []) classify(id, 'node');
+          for (const id of input.edgeIds ?? []) classify(id, 'edge');
+          if (missingIds.length > 0) {
+            warnings.push(
+              `${missingIds.length} id(s) not found on page ${page.id} and skipped: ${unique(missingIds).join(', ')}.`,
+            );
+          }
+          if (
+            input.stepIndex !== undefined &&
+            input.totalSteps !== undefined &&
+            input.stepIndex >= input.totalSteps
+          ) {
+            warnings.push(
+              `stepIndex ${input.stepIndex} is out of range for totalSteps ${input.totalSteps} (stepIndex is 0-based: 0..${input.totalSteps - 1}).`,
+            );
+          }
+
+          const requested = (input.nodeIds?.length ?? 0) + (input.edgeIds?.length ?? 0);
+          const highlightedNodes = unique(nodeIds);
+          const highlightedEdges = unique(edgeIds);
+          const highlighted = highlightedNodes.length + highlightedEdges.length;
+          const structuredContent = {
+            pageId: page.id,
+            nodeIds: highlightedNodes,
+            edgeIds: highlightedEdges,
+            missingIds: unique(missingIds),
+            warnings,
+          };
+
+          let text: string;
+          if (requested > 0 && highlighted === 0) {
+            // Broadcasting an empty set would clear the user's current highlight.
+            text = `Nothing highlighted: none of the ${requested} requested id(s) exist on page ${page.id}; the current highlight is unchanged.`;
+          } else {
+            const params: CanvasHighlightParams = {
+              pageId: page.id,
+              nodeIds: highlightedNodes,
+              edgeIds: highlightedEdges,
+              title: input.title,
+              explanation: input.explanation,
+              stepIndex: input.stepIndex,
+              totalSteps: input.totalSteps,
+              color: input.color ?? '#f59e0b',
+              clearPrevious: true,
+            };
+            this.hooks.onHighlightCells?.(params);
+            text =
+              requested === 0
+                ? 'Cleared highlight.'
+                : `Highlighted ${highlightedNodes.length} node(s) and ${highlightedEdges.length} edge(s) on page ${page.id}.${missingIds.length > 0 ? ` ${missingIds.length} missing id(s) skipped.` : ''}`;
+          }
+          if (warnings.length > 0 && requested > 0) {
+            text += ` ${warnings.length} warning(s).`;
+          }
           return {
-            content: [
-              {
-                type: 'text',
-                text: truncateSummary(
-                  `Highlighted ${params.nodeIds.length} node(s) and ${params.edgeIds.length} edge(s).`,
-                ),
-              },
-            ],
-            structuredContent: {
-              pageId: params.pageId,
-              nodeIds: params.nodeIds,
-              edgeIds: params.edgeIds,
-            },
+            content: [{ type: 'text', text: truncateSummary(text) }],
+            structuredContent,
           };
         }
 
         default:
-          return {
-            isError: true,
-            content: [{ type: 'text', text: `Unknown MCP tool "${name}".` }],
-          };
+          return this.errorResult(
+            `Unknown MCP tool "${name}". Available tools: ${QBOTDRAW_MCP_TOOLS.map((t) => t.name).join(', ')}.`,
+          );
       }
     } catch (err) {
+      if (isZodErrorLike(err)) {
+        const props = TOOL_JSON_SCHEMAS[name]?.properties;
+        const allowedArgs = isPlainObject(props) ? Object.keys(props) : undefined;
+        return this.errorResult(`Invalid arguments for ${name}: ${formatZodError(err, allowedArgs)}`);
+      }
+      if (err instanceof McpToolInputError) {
+        return this.errorResult(err.message);
+      }
       const secrets = this.hooks.getSecrets?.() ?? [];
-      return {
-        isError: true,
-        content: [
-          {
-            type: 'text',
-            text: truncateSummary(sanitizeErrorMessage(err, secrets)),
-          },
-        ],
-      };
+      return this.errorResult(sanitizeErrorMessage(err, secrets));
     }
   }
 

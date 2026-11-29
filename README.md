@@ -214,17 +214,17 @@ Enable `mcp.qbotdraw.*` on the desired bots in `qbot`. Read-only tools carry `an
 
 | Tool | `readOnlyHint` | Purpose |
 | :--- | :---: | :--- |
-| `get_canvas_snapshot` | `true` | Return parsed IR snapshot, Markdown summary, and optional uncompressed XML |
+| `get_canvas_snapshot` | `true` | Return the parsed IR and plain-text Markdown summary of one page (or `allPages`), a page index, and optional uncompressed XML |
 | `get_selection_context` | `true` | Return currently selected nodes/edges + 1-hop neighbors + `<object>` metadata |
 | `list_pages` | `true` | List all `<diagram>` pages with node/edge/layer counts |
 | `get_review_notes` | `true` | Read existing review notes, optionally filtered by page or agent |
-| `export_canvas_image` | `true` | Request PNG from live frontend or render deterministic SVG fallback |
+| `export_canvas_image` | `true` | Return a simplified Bridge-rendered SVG preview (live Draw.io / PNG export is not wired yet) |
 | `propose_patch` | `false` | Apply a non-destructive `GraphPatch` forced into `draft` mode (with `patch.summary` purpose) |
-| `apply_patch` | `false` | Apply a `GraphPatch` directly (e.g., confirmed structural edits or `add_page`) |
+| `apply_patch` | `false` | Apply a `GraphPatch` as confirmed elements (`mode` defaults to `direct`; e.g. structural edits or `add_page`) |
 | `add_review_note` | `false` | Attach a severity-tagged review note & connector on `layer-review-<agent>` |
 | `accept_proposal` | `false` | Promote draft nodes/edges (by `proposalId` or `ids`) to `status="confirmed"` |
 | `reject_proposal` | `false` | Remove draft proposal cells safely without touching confirmed elements |
-| `highlight_cells` | `false` | Highlight specified nodes/edges on live connected canvas frontends |
+| `highlight_cells` | `false` | Highlight existing nodes/edges on live connected canvas frontends (missing ids reported; empty call clears) |
 
 ---
 

@@ -13,7 +13,6 @@ import {
   findChildElement,
   findChildElements,
   formatSnapshotForLlm,
-  GraphNode,
   GraphPatch,
   GraphPatchSchema,
   parseMxGraphXml,
@@ -23,6 +22,7 @@ import {
   SelectionExtractOptions,
   serializeXml,
 } from '@qbotdraw/protocol';
+import { renderFallbackSvg } from './fallback-svg.js';
 
 export interface HistoryEntry {
   xml: string;
@@ -493,6 +493,28 @@ export class CanvasStore extends EventEmitter {
       decompress: decompressMxGraph,
     });
 
+    const highlightCreated = options.highlightCreated ?? true;
+
+    // A patch that applied nothing (e.g. rejecting an unknown proposal id) must not
+    // pollute undo history, bump the revision, rewrite the file, or notify frontends.
+    // Detected from the applier's counters rather than by comparing XML strings,
+    // because re-serialization may change formatting without changing content.
+    const isNoOp =
+      result.appliedOps === 0 &&
+      result.createdIds.length === 0 &&
+      result.deletedIds.length === 0;
+    if (isNoOp) {
+      return {
+        patch: effectivePatch,
+        // Report the canonical, unchanged XML so callers echoing `result.xml`
+        // never hand clients a re-serialized variant the store did not adopt.
+        result: { ...result, xml: this.xml },
+        snapshot: this.snapshot,
+        revision: this.revision,
+        highlightCreated,
+      };
+    }
+
     this.pushUndo(effectivePatch.summary ?? effectivePatch.patchId);
     this.redoStack.length = 0;
     this.xml = result.xml;
@@ -500,7 +522,6 @@ export class CanvasStore extends EventEmitter {
     this.rebuildSnapshot();
     this.saveToFileIfConfigured();
 
-    const highlightCreated = options.highlightCreated ?? true;
     const outcome: ApplyPatchOutcome = {
       patch: effectivePatch,
       result,
@@ -812,89 +833,6 @@ export class CanvasStore extends EventEmitter {
    * current CanvasSnapshot for headless `export_canvas_image` calls.
    */
   renderFallbackSvg(pageId?: string): string {
-    const targetPageId = pageId ?? this.activePageId;
-    const page =
-      this.snapshot.pages.find((p) => p.id === targetPageId) ?? this.snapshot.pages[0];
-    if (!page) {
-      return '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200"></svg>';
-    }
-
-    const escape = (s: string) =>
-      s
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
-
-    const visibleLayers = new Set(page.layers.filter((l) => l.visible).map((l) => l.id));
-    const nodes = page.nodes.filter((n) => visibleLayers.has(n.layerId));
-    const nodeMap = new Map<string, GraphNode>(nodes.map((n) => [n.id, n]));
-
-    let maxX = 480;
-    let maxY = 300;
-    for (const n of nodes) {
-      const g = n.geometry ?? { x: 40, y: 40, width: 150, height: 60 };
-      maxX = Math.max(maxX, g.x + g.width + 60);
-      maxY = Math.max(maxY, g.y + g.height + 60);
-    }
-
-    const parts: string[] = [
-      `<svg xmlns="http://www.w3.org/2000/svg" width="${Math.ceil(maxX)}" height="${Math.ceil(maxY)}" viewBox="0 0 ${Math.ceil(maxX)} ${Math.ceil(maxY)}">`,
-      `<rect width="100%" height="100%" fill="#ffffff"/>`,
-    ];
-
-    for (const edge of page.edges) {
-      if (!visibleLayers.has(edge.layerId)) continue;
-      const src = nodeMap.get(edge.source)?.geometry;
-      const tgt = nodeMap.get(edge.target)?.geometry;
-      if (!src || !tgt) continue;
-      const x1 = src.x + src.width / 2;
-      const y1 = src.y + src.height / 2;
-      const x2 = tgt.x + tgt.width / 2;
-      const y2 = tgt.y + tgt.height / 2;
-      const dash = edge.isProposal || edge.isReviewConnector ? ' stroke-dasharray="6 4"' : '';
-      const stroke = edge.isProposal
-        ? '#7c3aed'
-        : edge.isHumanConnector
-          ? '#d97706'
-          : '#475569';
-      parts.push(
-        `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${stroke}" stroke-width="2"${dash}/>`,
-      );
-      if (edge.label) {
-        parts.push(
-          `<text x="${(x1 + x2) / 2}" y="${(y1 + y2) / 2 - 4}" font-family="sans-serif" font-size="11" fill="#334155" text-anchor="middle">${escape(edge.label)}</text>`,
-        );
-      }
-    }
-
-    for (const node of nodes) {
-      const g = node.geometry ?? { x: 40, y: 40, width: 150, height: 60 };
-      const fill = node.isProposal
-        ? '#f5f3ff'
-        : node.isHumanAnnotation
-          ? '#fef3c7'
-          : node.isReviewNote
-            ? '#fff7ed'
-            : '#eff6ff';
-      const stroke = node.isProposal
-        ? '#7c3aed'
-        : node.isHumanAnnotation
-          ? '#d97706'
-          : node.isReviewNote
-            ? '#ea580c'
-            : '#3b82f6';
-      const dash = node.isProposal ? ' stroke-dasharray="6 4"' : '';
-      parts.push(
-        `<rect x="${g.x}" y="${g.y}" width="${g.width}" height="${g.height}" rx="8" fill="${fill}" stroke="${stroke}" stroke-width="2"${dash}/>`,
-      );
-      const labelLine = node.label.split('\n')[0] ?? node.id;
-      parts.push(
-        `<text x="${g.x + g.width / 2}" y="${g.y + g.height / 2 + 4}" font-family="sans-serif" font-size="12" fill="#0f172a" text-anchor="middle">${escape(labelLine.slice(0, 48))}</text>`,
-      );
-    }
-
-    parts.push('</svg>');
-    return parts.join('');
+    return renderFallbackSvg(this.snapshot, pageId ?? this.activePageId);
   }
 }

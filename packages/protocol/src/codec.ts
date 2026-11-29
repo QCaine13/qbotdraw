@@ -399,7 +399,10 @@ function parseGraphPage(
         h.wrapper?.attrs.qbotdraw_human === '1' ||
         layerKind === 'human' ||
         Boolean(metadata.tags?.includes(HUMAN_OPINION_TAG));
-      if (!source && !target && !isHumanConnector) continue;
+      const hasPendingTerminal = Boolean(
+        h.wrapper?.attrs.pending_source || h.wrapper?.attrs.pending_target,
+      );
+      if (!source && !target && !isHumanConnector && !hasPendingTerminal) continue;
       const isReviewConnector =
         !isHumanConnector &&
         (h.wrapper?.attrs.qbotdraw_review === '1' || layerKind === 'review');
@@ -730,6 +733,23 @@ export function serializeCanvasSnapshot(snapshot: CanvasSnapshot): string {
       }
     }
 
+    const vertexGeoById = new Map<string, Geometry>();
+    let contentBottom = Number.NEGATIVE_INFINITY;
+    let contentLeft = Number.POSITIVE_INFINITY;
+    for (const node of page.nodes) {
+      if (!node.geometry) continue;
+      vertexGeoById.set(node.id, node.geometry);
+      contentBottom = Math.max(contentBottom, node.geometry.y + node.geometry.height);
+      contentLeft = Math.min(contentLeft, node.geometry.x);
+    }
+    let floatingSlot = 0;
+    const serializerFreeSpot = (): { x: number; y: number } => {
+      const base = Number.isFinite(contentBottom)
+        ? { x: contentLeft, y: contentBottom + 80 }
+        : { x: 100, y: 100 };
+      return { x: base.x, y: base.y + floatingSlot++ * 40 };
+    };
+
     for (const edge of page.edges) {
       const style =
         edge.style ??
@@ -756,6 +776,13 @@ export function serializeCanvasSnapshot(snapshot: CanvasSnapshot): string {
           },
         ],
       };
+      placeFloatingEdgeEnds(
+        cellEl,
+        !edge.source && Boolean(edge.metadata.extra?.pending_source),
+        !edge.target && Boolean(edge.metadata.extra?.pending_target),
+        (id) => vertexGeoById.get(id),
+        serializerFreeSpot,
+      );
 
       const needsWrapper =
         hasAnyMetadata(edge.metadata) ||
@@ -1063,6 +1090,122 @@ function ensureHumanLayer(
   return handle;
 }
 
+/** Length of the visible stub drawn for an edge end whose terminal does not resolve. */
+const FLOATING_EDGE_LENGTH = 160;
+
+type EdgeEnd = 'source' | 'target';
+const EDGE_ENDS: readonly EdgeEnd[] = ['source', 'target'];
+
+function ensureEdgeGeometry(cell: XmlElementNode): XmlElementNode {
+  let geo = findChildElement(cell, 'mxGeometry');
+  if (!geo) {
+    geo = {
+      type: 'element',
+      name: 'mxGeometry',
+      attrs: { relative: '1', as: 'geometry' },
+      children: [],
+    };
+    cell.children.push(geo);
+  }
+  return geo;
+}
+
+function findTerminalPoint(
+  geo: XmlElementNode,
+  as: 'sourcePoint' | 'targetPoint',
+): XmlElementNode | undefined {
+  return findChildElements(geo, 'mxPoint').find((p) => p.attrs.as === as);
+}
+
+/** Replaces (or removes, when `point` is undefined) an edge's sourcePoint/targetPoint. */
+function setEdgeTerminalPoint(
+  cell: XmlElementNode,
+  as: 'sourcePoint' | 'targetPoint',
+  point: { x: number; y: number } | undefined,
+): void {
+  const geo = point ? ensureEdgeGeometry(cell) : findChildElement(cell, 'mxGeometry');
+  if (!geo) return;
+  const existing = findTerminalPoint(geo, as);
+  if (existing) geo.children.splice(geo.children.indexOf(existing), 1);
+  if (!point) return;
+  const el: XmlElementNode = {
+    type: 'element',
+    name: 'mxPoint',
+    attrs: { x: String(Math.round(point.x)), y: String(Math.round(point.y)), as },
+    children: [],
+  };
+  if (as === 'sourcePoint') {
+    const tp = findTerminalPoint(geo, 'targetPoint');
+    const idx = tp ? geo.children.indexOf(tp) : -1;
+    if (idx !== -1) {
+      geo.children.splice(idx, 0, el);
+      return;
+    }
+  }
+  geo.children.push(el);
+}
+
+/**
+ * Gives unresolved edge ends an explicit sourcePoint/targetPoint so the edge
+ * is drawn visibly instead of collapsing to the origin. A floating end is
+ * placed FLOATING_EDGE_LENGTH px horizontally from the resolved end (floating
+ * source to the left of the target, floating target to the right of the
+ * source); with nothing to anchor to, a horizontal stub is placed at `freeSpot`.
+ */
+function placeFloatingEdgeEnds(
+  cell: XmlElementNode,
+  floatSource: boolean,
+  floatTarget: boolean,
+  vertexGeometry: (id: string) => Geometry | undefined,
+  freeSpot: () => { x: number; y: number },
+): void {
+  if (!floatSource && !floatTarget) return;
+  const L = FLOATING_EDGE_LENGTH;
+  const geoEl = findChildElement(cell, 'mxGeometry');
+  const pointOf = (as: 'sourcePoint' | 'targetPoint'): { x: number; y: number } | undefined => {
+    const p = geoEl ? findTerminalPoint(geoEl, as) : undefined;
+    if (!p) return undefined;
+    const x = Number(p.attrs.x ?? 0);
+    const y = Number(p.attrs.y ?? 0);
+    return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : undefined;
+  };
+  const geoOf = (id: string | undefined): Geometry | undefined => (id ? vertexGeometry(id) : undefined);
+
+  if (floatSource && floatTarget) {
+    const spot = freeSpot();
+    setEdgeTerminalPoint(cell, 'sourcePoint', spot);
+    setEdgeTerminalPoint(cell, 'targetPoint', { x: spot.x + L, y: spot.y });
+    return;
+  }
+  if (floatSource) {
+    const tg = geoOf(cell.attrs.target);
+    const tp = pointOf('targetPoint');
+    const sp = tg
+      ? { x: tg.x - L, y: tg.y + tg.height / 2 }
+      : tp
+        ? { x: tp.x - L, y: tp.y }
+        : freeSpot();
+    setEdgeTerminalPoint(cell, 'sourcePoint', sp);
+    return;
+  }
+  const sg = geoOf(cell.attrs.source);
+  const sp = pointOf('sourcePoint');
+  let tp: { x: number; y: number };
+  if (sg) {
+    tp = { x: sg.x + sg.width + L, y: sg.y + sg.height / 2 };
+  } else if (sp) {
+    tp = { x: sp.x + L, y: sp.y };
+  } else {
+    const spot = freeSpot();
+    tp = { x: spot.x + L, y: spot.y };
+  }
+  setEdgeTerminalPoint(cell, 'targetPoint', tp);
+}
+
+function findVertexHandle(handles: CellHandle[], id: string): CellHandle | undefined {
+  return handles.find((h) => h.id === id && h.cell.attrs.vertex === '1');
+}
+
 function isProposalHandle(handle: CellHandle): boolean {
   if (handle.wrapper?.attrs.qbotdraw_proposal === '1') return true;
   if (handle.wrapper?.attrs.status === 'draft') return true;
@@ -1217,10 +1360,29 @@ export function applyGraphPatchToXml(
       continue;
     }
 
-    const page = resolvePage(op.pageId);
+    const page = resolvePage(op.pageId ?? patch.pageId);
     if (!page) continue;
     const handles = getCellHandles(page.rootEl);
     const existingIds = new Set(handles.map((h) => h.id));
+    const vertexGeometry = (id: string): Geometry | undefined => {
+      const h = findVertexHandle(handles, id);
+      return h ? getGeometry(h.cell) : undefined;
+    };
+    const freeSpot = (): { x: number; y: number } => {
+      const spot = computeAutoPosition(handles, FLOATING_EDGE_LENGTH, 40);
+      return { x: spot.x, y: spot.y + 20 };
+    };
+    const currentPage = page;
+    const otherPageHint = (id: string): string => {
+      const matches = pages.filter(
+        (p) =>
+          p.id !== currentPage.id &&
+          getCellHandles(p.rootEl).some((h) => h.id === id && h.cell.attrs.vertex === '1'),
+      );
+      if (matches.length === 0) return '';
+      const where = matches.map((p) => `page "${p.id}" ("${p.name}")`).join(', ');
+      return ` "${id}" exists on ${where} — set pageId on the op or patch if you meant that page.`;
+    };
 
     switch (op.op) {
       case 'add_node': {
@@ -1401,11 +1563,15 @@ export function applyGraphPatchToXml(
             : makeUniqueId(edgeOp.id ?? 'edge', existingIds);
         existingIds.add(id);
 
-        if (!existingIds.has(edgeOp.source)) {
-          warnings.push(`add_edge "${id}": source "${edgeOp.source}" does not exist on page "${page.id}".`);
-        }
-        if (!existingIds.has(edgeOp.target)) {
-          warnings.push(`add_edge "${id}": target "${edgeOp.target}" does not exist on page "${page.id}".`);
+        const floatSource = !findVertexHandle(handles, edgeOp.source);
+        const floatTarget = !findVertexHandle(handles, edgeOp.target);
+        for (const end of EDGE_ENDS) {
+          if (end === 'source' ? !floatSource : !floatTarget) continue;
+          const terminalId = edgeOp[end];
+          warnings.push(
+            `add_edge "${id}": ${end} "${terminalId}" does not exist on page "${page.id}"; edge created with a floating ${end} end.` +
+              otherPageHint(terminalId),
+          );
         }
 
         const isDraft = edgeOp.proposal ?? patch.mode === 'draft';
@@ -1425,8 +1591,8 @@ export function applyGraphPatchToXml(
             style,
             edge: '1',
             parent: parentId,
-            source: edgeOp.source,
-            target: edgeOp.target,
+            ...(floatSource ? {} : { source: edgeOp.source }),
+            ...(floatTarget ? {} : { target: edgeOp.target }),
           },
           children: [
             {
@@ -1437,6 +1603,7 @@ export function applyGraphPatchToXml(
             },
           ],
         };
+        placeFloatingEdgeEnds(cellEl, floatSource, floatTarget, vertexGeometry, freeSpot);
 
         const proposalSummary = isDraft
           ? (edgeOp.metadata?.proposal_summary ?? patch.summary)
@@ -1453,7 +1620,8 @@ export function applyGraphPatchToXml(
             : {}),
         };
 
-        const needsWrapper = isDraft || hasAnyMetadata(mergedMeta);
+        const needsWrapper =
+          isDraft || hasAnyMetadata(mergedMeta) || floatSource || floatTarget;
         if (needsWrapper) {
           const wrapper: XmlElementNode = {
             type: 'element',
@@ -1466,6 +1634,9 @@ export function applyGraphPatchToXml(
           };
           if (isDraft) wrapper.attrs.qbotdraw_proposal = '1';
           writeMetadataToWrapper(wrapper, mergedMeta);
+          // Preserve the intended terminal ids so the edge can be re-attached later.
+          if (floatSource) wrapper.attrs.pending_source = edgeOp.source;
+          if (floatTarget) wrapper.attrs.pending_target = edgeOp.target;
           page.rootEl.children.push(wrapper);
         } else {
           cellEl.attrs = {
@@ -1490,8 +1661,33 @@ export function applyGraphPatchToXml(
           break;
         }
         if (updateOp.label !== undefined) setHandleLabel(handle, updateOp.label);
-        if (updateOp.source !== undefined) handle.cell.attrs.source = updateOp.source;
-        if (updateOp.target !== undefined) handle.cell.attrs.target = updateOp.target;
+        const newlyFloating = { source: false, target: false };
+        for (const end of EDGE_ENDS) {
+          const terminalId = updateOp[end];
+          if (terminalId === undefined) continue;
+          const pointAs = end === 'source' ? 'sourcePoint' : 'targetPoint';
+          if (findVertexHandle(handles, terminalId)) {
+            handle.cell.attrs[end] = terminalId;
+            if (handle.wrapper) delete handle.wrapper.attrs[`pending_${end}`];
+            setEdgeTerminalPoint(handle.cell, pointAs, undefined);
+          } else {
+            delete handle.cell.attrs[end];
+            const wrapper = promoteCellToObject(page.rootEl, handle);
+            wrapper.attrs[`pending_${end}`] = terminalId;
+            newlyFloating[end] = true;
+            warnings.push(
+              `update_edge "${updateOp.id}": ${end} "${terminalId}" does not exist on page "${page.id}"; edge now has a floating ${end} end.` +
+                otherPageHint(terminalId),
+            );
+          }
+        }
+        placeFloatingEdgeEnds(
+          handle.cell,
+          newlyFloating.source,
+          newlyFloating.target,
+          vertexGeometry,
+          freeSpot,
+        );
         if (updateOp.parentId !== undefined) {
           handle.cell.attrs.parent = updateOp.parentId;
         } else if (updateOp.layerId !== undefined) {
@@ -1815,6 +2011,16 @@ export function applyGraphPatchToXml(
           );
           if (acceptOp.targetLayerId) {
             h.cell.attrs.parent = acceptOp.targetLayerId;
+          }
+          if (isEdge) {
+            for (const end of EDGE_ENDS) {
+              const intended = wrapper.attrs[`pending_${end}`];
+              if (!intended && h.cell.attrs[end]) continue;
+              warnings.push(
+                `accept_proposal: edge "${h.id}" was accepted with a floating ${end} end` +
+                  (intended ? ` (intended "${intended}").` : '.'),
+              );
+            }
           }
         }
         affectedPages.add(page.id);

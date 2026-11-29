@@ -1,0 +1,149 @@
+import { describe, expect, it } from 'vitest';
+import { findChildElements, parseXml, XmlElementNode } from '@qbotdraw/protocol';
+import { CanvasStore } from '../src/canvas-store.js';
+
+const esc = (s: string) =>
+  s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+function model(cells: string): string {
+  return `<mxfile host="test"><diagram id="p1" name="Page-1"><mxGraphModel><root>
+<mxCell id="0"/><mxCell id="1" parent="0"/>
+<mxCell id="hidden-layer" value="Hidden" parent="0" visible="0"/>
+${cells}
+</root></mxGraphModel></diagram></mxfile>`;
+}
+
+const ZONE = `<mxCell id="zone" value="${esc('<b>Zone Title</b>')}" style="rounded=1;html=1;fillColor=#f0f9ff;strokeColor=#0284c7;dashed=1;dashPattern=8 4;verticalAlign=top;align=left;" vertex="1" parent="1"><mxGeometry x="0" y="0" width="600" height="400" as="geometry"/></mxCell>`;
+const APP = `<mxCell id="app" value="${esc('<b>Phone App</b><br/>iOS / Android 客户端<br/><font style="font-size:10px;color:#475569;">WSS 长连接 &lt;x&gt;</font>')}" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dbeafe;strokeColor=#2563eb;fontColor=#1e3a8a;" vertex="1" parent="1"><mxGeometry x="40" y="60" width="200" height="96" as="geometry"/></mxCell>`;
+const DB = `<mxCell id="db" value="DB" style="shape=cylinder3;html=1;size=12;fillColor=#dcfce7;strokeColor=#16a34a;" vertex="1" parent="1"><mxGeometry x="360" y="200" width="120" height="80" as="geometry"/></mxCell>`;
+const EDGE = `<mxCell id="e1" value="${esc('① 反向<br/>隧道')}" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#dc2626;strokeWidth=2.5;dashed=1;dashPattern=8 4;exitX=1;exitY=0.5;entryX=0;entryY=0.5;startArrow=oval;" edge="1" parent="1" source="app" target="db"><mxGeometry relative="1" as="geometry"/></mxCell>`;
+const GHOST = `<mxCell id="ghost" value="SecretHiddenNode" style="fillColor=#123456;" vertex="1" parent="hidden-layer"><mxGeometry x="700" y="700" width="80" height="40" as="geometry"/></mxCell>`;
+const DANGLING = `<mxCell id="e2" value="dangling" style="strokeColor=#abcdef;" edge="1" parent="1" source="app" target="nope"><mxGeometry relative="1" as="geometry"/></mxCell>`;
+
+function render(cells: string): string {
+  return new CanvasStore({ initialXml: model(cells) }).renderFallbackSvg();
+}
+
+function collect(el: XmlElementNode, name: string, out: XmlElementNode[] = []): XmlElementNode[] {
+  for (const child of findChildElements(el)) {
+    if (child.name === name) out.push(child);
+    collect(child, name, out);
+  }
+  return out;
+}
+
+describe('CanvasStore.renderFallbackSvg', () => {
+  const svg = render([ZONE, APP, DB, EDGE, GHOST, DANGLING].join('\n'));
+
+  it('produces well-formed XML', () => {
+    const doc = parseXml(svg);
+    expect(doc.root.name).toBe('svg');
+  });
+
+  it('converts HTML labels to plain text lines', () => {
+    expect(svg).not.toMatch(/&lt;b&gt;|&lt;br|&lt;font/);
+    expect(svg).toContain('Phone App');
+    expect(svg).toContain('iOS / Android 客户端');
+    // Entity-encoded angle brackets inside the label survive as escaped text.
+    expect(svg).toContain('WSS 长连接 &lt;x&gt;');
+    const doc = parseXml(svg);
+    const appText = collect(doc.root, 'text').find((t) =>
+      collect(t, 'tspan').some((s) => s.children.some((c) => c.type === 'text' && c.value === 'Phone App')),
+    );
+    expect(appText).toBeDefined();
+    const spans = collect(appText!, 'tspan');
+    expect(spans.length).toBeGreaterThanOrEqual(3);
+    expect(spans[0]!.attrs['font-weight']).toBe('bold');
+    expect(spans[2]!.attrs['font-size']).toBe('10');
+  });
+
+  it('honours node style colours and shapes', () => {
+    expect(svg).toContain('fill="#dbeafe"');
+    expect(svg).toContain('stroke="#2563eb"');
+    expect(svg).toContain('fill="#dcfce7"');
+    // Cylinder is drawn with elliptical arcs rather than a plain rect.
+    expect(svg).toMatch(/<g data-id="db"><path d="M[^"]*A/);
+  });
+
+  it('draws dashed coloured edges with arrow markers', () => {
+    const edge = /<path data-id="e1" [^>]*\/>/.exec(svg)?.[0];
+    expect(edge).toBeDefined();
+    expect(edge).toContain('stroke="#dc2626"');
+    expect(edge).toContain('stroke-dasharray="20 10"');
+    expect(edge).toMatch(/marker-end="url\(#m\d+\)"/);
+    expect(edge).toMatch(/marker-start="url\(#m\d+\)"/);
+    expect(svg).toContain('<marker ');
+    // Orthogonal route from the right side of app (x=240) to the left side of db (x=360).
+    expect(edge).toMatch(/d="M240 108L300 108L300 240L360 240"/);
+    expect(svg).toContain('① 反向');
+    expect(svg).not.toContain('dangling');
+    expect(svg).not.toContain('#abcdef');
+  });
+
+  it('paints containers below edges and contained nodes above them', () => {
+    const zoneIdx = svg.indexOf('data-id="zone"');
+    const edgeIdx = svg.indexOf('data-id="e1"');
+    const appIdx = svg.indexOf('data-id="app"');
+    expect(zoneIdx).toBeGreaterThan(-1);
+    expect(zoneIdx).toBeLessThan(edgeIdx);
+    expect(appIdx).toBeGreaterThan(edgeIdx);
+  });
+
+  it('excludes hidden layers', () => {
+    expect(svg).not.toContain('SecretHiddenNode');
+    expect(svg).not.toContain('#123456');
+  });
+
+  it('copes with negative coordinates and empty pages', () => {
+    const neg = render(
+      `<mxCell id="n" value="Neg" style="fillColor=#eeeeee;" vertex="1" parent="1"><mxGeometry x="-300" y="-120" width="100" height="40" as="geometry"/></mxCell>`,
+    );
+    const vb = /viewBox="(-?\d+) (-?\d+) (\d+) (\d+)"/.exec(neg)!;
+    expect(Number(vb[1])).toBeLessThanOrEqual(-300);
+    expect(Number(vb[2])).toBeLessThanOrEqual(-120);
+    expect(parseXml(neg).root.name).toBe('svg');
+
+    const empty = new CanvasStore().renderFallbackSvg();
+    expect(parseXml(empty).root.name).toBe('svg');
+  });
+
+  it('is deterministic', () => {
+    expect(render([ZONE, APP, DB, EDGE].join('\n'))).toBe(render([ZONE, APP, DB, EDGE].join('\n')));
+  });
+});
+
+describe('CanvasStore.applyPatch no-op handling', () => {
+  it('does not bump revision, undo history, or emit for a patch that applied nothing', () => {
+    const store = new CanvasStore({ initialXml: model(APP) });
+    const events: unknown[] = [];
+    store.on('patch', (o) => events.push(o));
+    const xmlBefore = store.getXml();
+    const revBefore = store.getRevision();
+
+    const outcome = store.applyPatch({
+      schemaVersion: '1.0',
+      patchId: 'reject-unknown',
+      mode: 'direct',
+      ops: [{ op: 'reject_proposal', proposalId: 'does-not-exist' }],
+    });
+
+    expect(outcome.result.appliedOps).toBe(0);
+    expect(outcome.result.warnings.length).toBeGreaterThan(0);
+    expect(outcome.revision).toBe(revBefore);
+    expect(outcome.result.xml).toBe(xmlBefore);
+    expect(store.getRevision()).toBe(revBefore);
+    expect(store.getXml()).toBe(xmlBefore);
+    expect(store.canUndo()).toBe(false);
+    expect(events).toHaveLength(0);
+
+    const real = store.applyPatch({
+      schemaVersion: '1.0',
+      patchId: 'add-one',
+      mode: 'direct',
+      ops: [{ op: 'add_node', id: 'n2', label: 'New' }],
+    });
+    expect(real.revision).toBe(revBefore + 1);
+    expect(store.canUndo()).toBe(true);
+    expect(events).toHaveLength(1);
+  });
+});

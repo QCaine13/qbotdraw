@@ -6,3 +6,4 @@ export * from './codec.js';
 export * from './selection.js';
 export * from './rpc.js';
 export * from './mcp.js';
+export * from './json-schema.js';
