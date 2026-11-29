@@ -240,6 +240,7 @@ export class BridgeServer {
   private readonly activeAnnotationRequests = new Map<string, number>();
   private mcpConnected = false;
   private listeningPort?: number;
+  private stopped = false;
 
   constructor(options: BridgeServerOptions = {}) {
     const env = options.env ?? process.env;
@@ -452,7 +453,29 @@ export class BridgeServer {
     };
   }
 
+  private probeLocalCliModelsInBackground(): void {
+    const adapter = this.localCliAdapter as Partial<LocalCliAdapter>;
+    if (
+      this.stopped ||
+      typeof adapter.probeAvailableModels !== 'function' ||
+      adapter.isDynamicModelProbeDisabled?.()
+    ) {
+      return;
+    }
+    void adapter
+      .probeAvailableModels()
+      .then((changed) => {
+        if (changed && !this.stopped) {
+          this.broadcastStatus();
+        }
+      })
+      .catch(() => {
+        // Best-effort background probe
+      });
+  }
+
   async start(): Promise<{ host: string; port: number; url: string; wsUrl: string; mcpUrl: string }> {
+    this.stopped = false;
     this.store.startWatching();
     await new Promise<void>((resolve, reject) => {
       this.server.once('error', reject);
@@ -465,10 +488,12 @@ export class BridgeServer {
         resolve();
       });
     });
+    this.probeLocalCliModelsInBackground();
     return this.getAddress();
   }
 
   async stop(): Promise<void> {
+    this.stopped = true;
     this.store.stopWatching();
     this.mcpHandler.close();
     this.rejectPendingClientRequests(() => true, 'the Bridge is shutting down');
@@ -611,6 +636,7 @@ export class BridgeServer {
 
     if (url.pathname === '/api/agents' && method === 'GET') {
       this.localCliAdapter.refresh();
+      this.probeLocalCliModelsInBackground();
       const providers = this.getProviders();
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(
@@ -1099,6 +1125,7 @@ export class BridgeServer {
         }
 
         case RPC_METHODS.PROVIDERS_LIST: {
+          this.probeLocalCliModelsInBackground();
           replyResult(this.getProviders());
           return;
         }

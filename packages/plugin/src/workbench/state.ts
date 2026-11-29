@@ -171,6 +171,7 @@ export interface WorkbenchControllerOptions {
 const DEFAULT_FALLBACK_PROVIDERS: ProviderInfo[] = [
   { id: 'cli:claude', provider: 'cli', vendor: 'claude', label: 'Claude Code (本机)', models: [], available: false, reason: '尚未从 Bridge 检测' },
   { id: 'cli:agy', provider: 'cli', vendor: 'agy', label: 'Antigravity (本机)', models: [], available: false, reason: '尚未从 Bridge 检测' },
+  { id: 'cli:bailian', provider: 'cli', vendor: 'bailian', label: '阿里云百炼 (本机)', models: [], available: false, reason: '尚未从 Bridge 检测' },
   { id: 'cli:codex', provider: 'cli', vendor: 'codex', label: 'Codex (本机)', models: [], available: false, reason: '尚未从 Bridge 检测' },
   { id: 'cli:kimi', provider: 'cli', vendor: 'kimi', label: 'Kimi Code (本机)', models: [], available: false, reason: '尚未从 Bridge 检测' },
   { id: 'qbot', provider: 'qbot', label: 'qbot', models: [], available: false },

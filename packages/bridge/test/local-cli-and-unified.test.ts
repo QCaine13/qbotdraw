@@ -18,6 +18,8 @@ import {
   discoverLocalCliModels,
   findClaudeDesktopBinary,
   LocalCliAdapter,
+  parseAgyModelsOutput,
+  parseBailianModelListJson,
   parseClaudeStreamJsonOutput,
   parseUnifiedActionResponse,
   sanitizeModelArg,
@@ -205,6 +207,144 @@ describe('LocalCliAdapter & zero-key CLI discovery', () => {
     );
     expect(parsedFallback.model).toBe('claude-haiku-4-5');
     expect(parsedFallback.text).toBe('ok');
+  });
+
+  it('integrates bailian (bl) CLI with script attribution, stdin messages, and QBOTDRAW_BAILIAN_MODELS override', async () => {
+    const defaultBailian = discoverLocalCliModels('bailian', os.tmpdir(), {});
+    expect(defaultBailian.defaultModel).toBe('qwen3.8-max');
+    expect(defaultBailian.models).toEqual(
+      expect.arrayContaining(['qwen3.8-max', 'qwen4-max', 'qwen-plus']),
+    );
+
+    const customBailian = discoverLocalCliModels('bailian', os.tmpdir(), {
+      QBOTDRAW_BAILIAN_MODELS: 'qwen4-max, qwen-flash',
+    });
+    expect(customBailian.defaultModel).toBe('qwen4-max');
+    expect(customBailian.models).toEqual(['qwen4-max', 'qwen-flash']);
+
+    let seenArgs: string[] = [];
+    let seenStdin = '';
+    let seenEnv: Record<string, string | undefined> = {};
+    const adapter = new LocalCliAdapter({
+      disableLoginShellProbe: true,
+      env: { QBOTDRAW_BRIDGE_TOKEN: 'secret-token' },
+      detectFn: (spec) => (spec.id === 'bailian' ? '/mock/bin/bl' : undefined),
+      runner: async ({ args, stdin, env, onDelta }) => {
+        seenArgs = args;
+        seenStdin = stdin ?? '';
+        seenEnv = env;
+        onDelta?.('百炼答复');
+        return { stdout: '百炼答复', stderr: '', exitCode: 0 };
+      },
+    });
+
+    const bailianProvider = adapter.listProviders().find((p) => p.id === 'cli:bailian');
+    expect(bailianProvider?.available).toBe(true);
+    expect(bailianProvider?.label).toBe('阿里云百炼 (本机)');
+    expect(bailianProvider?.defaultModel).toBe('qwen3.8-max');
+
+    const res = await adapter.runPrompt({
+      cliId: 'bailian',
+      prompt: '检查单点故障',
+      model: 'qwen4-max',
+    });
+
+    expect(seenArgs).toEqual([
+      'text',
+      'chat',
+      '--messages-file',
+      '-',
+      '--model',
+      'qwen4-max',
+      '--enable-search',
+      'false',
+      '--max-tokens',
+      '8192',
+      '--stream',
+      '--output',
+      'text',
+      '--biz-from',
+      'qbotdraw',
+    ]);
+    expect(seenStdin).toBe(JSON.stringify([{ role: 'user', content: '检查单点故障' }]));
+    expect(seenEnv.BAILIAN_CALLER_TYPE).toBe('script');
+    expect(seenEnv.BAILIAN_CALLER_NAME).toBe('qbotdraw');
+    expect(seenEnv.NO_COLOR).toBe('1');
+    expect(seenEnv.QBOTDRAW_BRIDGE_TOKEN).toBeUndefined();
+    expect(res.text).toBe('百炼答复');
+    expect(res.agent).toBe('阿里云百炼 (本机)');
+    expect(res.model).toBe('qwen4-max');
+  });
+
+  it('parses agy models and bl model list JSON outputs and merges probed models across refresh()', async () => {
+    const agyStdout = [
+      '\r⠋ Fetching available models...\r⠙ Fetching available models...\rgemini-4-neon-high             Gemini 4 Neon (High)',
+      'claude-opus-5-5-high           Claude Opus 5.5 (High)',
+      'gpt-oss-120b-medium            GPT-OSS 120B (Medium)',
+      'Usage: ignore-prose-without-dash',
+    ].join('\n');
+    expect(parseAgyModelsOutput(agyStdout)).toEqual([
+      'gemini-4-neon-high',
+      'claude-opus-5-5-high',
+      'gpt-oss-120b-medium',
+    ]);
+
+    const blStdout = JSON.stringify({
+      items: [
+        { model: 'qwen4-max', name: 'Qwen4-Max' },
+        { model: 'qwen3.8-max', name: 'Qwen3.8-Max' },
+        { model: 'deepseek-v3.2', name: 'DeepSeek-V3.2' },
+        { model: 'qwen4-max', name: 'Duplicate' },
+      ],
+    });
+    expect(parseBailianModelListJson(blStdout)).toEqual([
+      'qwen4-max',
+      'qwen3.8-max',
+      'deepseek-v3.2',
+    ]);
+
+    const adapter = new LocalCliAdapter({
+      disableLoginShellProbe: true,
+      detectFn: (spec) =>
+        spec.id === 'agy'
+          ? '/mock/bin/agy'
+          : spec.id === 'bailian'
+            ? '/mock/bin/bl'
+            : undefined,
+      modelProbeRunner: async ({ cliId }) => {
+        if (cliId === 'agy') {
+          return { stdout: agyStdout, stderr: '', exitCode: 0 };
+        }
+        return {
+          stdout: JSON.stringify({
+            items: [{ model: 'qwen4-max' }, { model: 'qwen-long' }],
+          }),
+          stderr: '',
+          exitCode: 0,
+        };
+      },
+    });
+
+    expect(adapter.getDetected('agy')?.models).toEqual([]);
+    const changed = await adapter.probeAvailableModels();
+    expect(changed).toBe(true);
+    expect(adapter.getDetected('agy')?.models).toEqual([
+      'gemini-4-neon-high',
+      'claude-opus-5-5-high',
+      'gpt-oss-120b-medium',
+    ]);
+    expect(adapter.getDetected('bailian')?.models).toEqual(
+      expect.arrayContaining(['qwen3.8-max', 'qwen4-max', 'qwen-long']),
+    );
+
+    // Subsequent refresh() keeps cached probed models
+    adapter.refresh();
+    expect(adapter.getDetected('agy')?.models).toEqual([
+      'gemini-4-neon-high',
+      'claude-opus-5-5-high',
+      'gpt-oss-120b-medium',
+    ]);
+    expect(adapter.getDetected('bailian')?.models).toContain('qwen-long');
   });
 });
 

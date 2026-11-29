@@ -212,6 +212,8 @@ const AGENT_THEMES: Record<string, AgentColorTheme> = {
   openai: { fill: '#dcfce7', stroke: '#16a34a', font: '#14532d' },
   antigravity: { fill: '#dbeafe', stroke: '#2563eb', font: '#1e3a8a' },
   agy: { fill: '#dbeafe', stroke: '#2563eb', font: '#1e3a8a' },
+  bailian: { fill: '#e0f2fe', stroke: '#0284c7', font: '#0c4a6e' },
+  阿里云百炼: { fill: '#e0f2fe', stroke: '#0284c7', font: '#0c4a6e' },
   qbot: { fill: '#f3e8ff', stroke: '#9333ea', font: '#581c87' },
   glm: { fill: '#cffafe', stroke: '#0891b2', font: '#164e63' },
   deepseek: { fill: '#e0e7ff', stroke: '#4f46e5', font: '#312e81' },

@@ -61,7 +61,7 @@ export type ProviderKind = z.infer<typeof ProviderKindSchema>;
 
 export const AgentTargetSchema = z.object({
   provider: ProviderKindSchema,
-  /** Local CLI id when provider === 'cli' (e.g. `claude`, `agy`, `codex`, `kimi`, `gemini`, `opencode`, `grok`). */
+  /** Local CLI id when provider === 'cli' (e.g. `claude`, `agy`, `bailian`, `codex`, `kimi`, `gemini`, `opencode`, `grok`). */
   cliId: z.string().optional(),
   /** LLM vendor/profile id (e.g. `openai`, `anthropic`, `glm`, `deepseek`, `kimi`). */
   vendor: z.string().optional(),

@@ -8,6 +8,7 @@ import { sanitizeErrorMessage } from '../config.js';
 export type LocalCliId =
   | 'claude'
   | 'agy'
+  | 'bailian'
   | 'codex'
   | 'kimi'
   | 'gemini'
@@ -64,12 +65,24 @@ export interface LocalCliAdapterOptions {
   cwd?: string;
   timeoutMs?: number;
   disableLoginShellProbe?: boolean;
+  disableDynamicModelProbe?: boolean;
   runner?: LocalCliRunner;
+  modelProbeRunner?: LocalCliRunner;
   detectFn?: (spec: LocalCliSpec) => string | undefined;
 }
 
 const DEFAULT_TIMEOUT_MS = 180_000;
 const CLAUDE_DEFAULT_ALIASES = ['sonnet', 'opus', 'haiku'] as const;
+const BAILIAN_DEFAULT_MODELS = [
+  'qwen3.8-max',
+  'qwen4-max',
+  'qwen3-max',
+  'qwen-plus',
+  'qwen-flash',
+  'qwen3-coder-plus',
+  'qwq-plus',
+  'deepseek-v3.2',
+] as const;
 
 const STRIPPED_SUBPROCESS_SECRET_ENVS = [
   'QBOTDRAW_BRIDGE_TOKEN',
@@ -157,6 +170,35 @@ export const LOCAL_CLI_SPECS: readonly LocalCliSpec[] = [
           '--print',
           prompt,
         ],
+      };
+    },
+  },
+  {
+    id: 'bailian',
+    displayName: '阿里云百炼',
+    binaryNames: ['bl'],
+    envOverride: 'QBOTDRAW_BAILIAN_BIN',
+    candidateDirs: ['.local/bin', '.npm-global/bin', '.bun/bin'],
+    buildInvocation: (prompt, model) => {
+      const m = sanitizeModelArg(model);
+      return {
+        args: [
+          'text',
+          'chat',
+          '--messages-file',
+          '-',
+          ...(m ? ['--model', m] : []),
+          '--enable-search',
+          'false',
+          '--max-tokens',
+          '8192',
+          '--stream',
+          '--output',
+          'text',
+          '--biz-from',
+          'qbotdraw',
+        ],
+        stdin: JSON.stringify([{ role: 'user', content: prompt }]),
       };
     },
   },
@@ -379,7 +421,74 @@ export function discoverLocalCliModels(
     };
   }
 
+  if (cliId === 'bailian') {
+    const configured = (env.QBOTDRAW_BAILIAN_MODELS ?? '')
+      .split(',')
+      .map((s) => sanitizeModelArg(s))
+      .filter((s): s is string => Boolean(s));
+    if (configured.length > 0) {
+      return {
+        defaultModel: configured[0],
+        models: dedupe(configured),
+      };
+    }
+    return {
+      defaultModel: BAILIAN_DEFAULT_MODELS[0],
+      models: dedupe([...BAILIAN_DEFAULT_MODELS]),
+    };
+  }
+
   return { defaultModel: undefined, models: [] };
+}
+
+/**
+ * Parses `agy models` stdout (stripping ANSI codes and carriage-return spinner
+ * prefixes before the first model) into sanitized, deduplicated model IDs.
+ */
+export function parseAgyModelsOutput(stdout: string): string[] {
+  const clean = stripAnsiSequences(stdout);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of clean.split('\n')) {
+    const afterCr = raw.includes('\r') ? raw.slice(raw.lastIndexOf('\r') + 1) : raw;
+    const line = afterCr.trim();
+    if (!line || /fetching available models/i.test(line)) continue;
+    const token = line.split(/\s+/)[0];
+    const model = sanitizeModelArg(token);
+    if (!model || !/[-./]/.test(model) || seen.has(model)) continue;
+    seen.add(model);
+    out.push(model);
+  }
+  return out;
+}
+
+/**
+ * Parses `bl model list --output json` stdout into sanitized, deduplicated model IDs.
+ */
+export function parseBailianModelListJson(stdout: string): string[] {
+  const clean = stripAnsiSequences(stdout);
+  const start = clean.indexOf('{');
+  const end = clean.lastIndexOf('}');
+  if (start === -1 || end <= start) return [];
+  try {
+    const parsed = JSON.parse(clean.slice(start, end + 1)) as { items?: unknown };
+    if (!Array.isArray(parsed.items)) return [];
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const item of parsed.items) {
+      const rawModel =
+        item && typeof item === 'object' ? (item as { model?: unknown }).model : undefined;
+      if (typeof rawModel !== 'string') continue;
+      const model = sanitizeModelArg(rawModel);
+      if (model && !seen.has(model)) {
+        seen.add(model);
+        out.push(model);
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
 }
 
 export interface ClaudeStreamParseResult {
@@ -596,10 +705,14 @@ export class LocalCliAdapter {
   private readonly cwd: string;
   private readonly timeoutMs: number;
   private readonly disableLoginShellProbe: boolean;
+  private readonly disableDynamicModelProbe: boolean;
   private readonly runner: LocalCliRunner;
+  private readonly modelProbeRunner: LocalCliRunner;
   private readonly customDetectFn?: (spec: LocalCliSpec) => string | undefined;
   private cachedLoginShellDirs?: string[];
   private detected = new Map<LocalCliId, DetectedLocalCli>();
+  private probedModels = new Map<LocalCliId, string[]>();
+  private probeInFlight?: Promise<boolean>;
   private agyMutex: Promise<void> = Promise.resolve();
 
   constructor(options: LocalCliAdapterOptions = {}) {
@@ -608,9 +721,19 @@ export class LocalCliAdapter {
     this.cwd = options.cwd ?? process.cwd();
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.disableLoginShellProbe = options.disableLoginShellProbe ?? false;
+    this.disableDynamicModelProbe =
+      options.disableDynamicModelProbe ??
+      (options.modelProbeRunner
+        ? false
+        : (options.disableLoginShellProbe ?? Boolean(options.detectFn)));
     this.runner = options.runner ?? defaultSpawnRunner;
+    this.modelProbeRunner = options.modelProbeRunner ?? defaultSpawnRunner;
     this.customDetectFn = options.detectFn;
     this.refresh();
+  }
+
+  isDynamicModelProbeDisabled(): boolean {
+    return this.disableDynamicModelProbe;
   }
 
   private getLoginShellSearchDirs(): string[] {
@@ -687,13 +810,26 @@ export class LocalCliAdapter {
     for (const spec of LOCAL_CLI_SPECS) {
       const binaryPath = this.detectBinary(spec);
       const modelInfo = discoverLocalCliModels(spec.id, this.homeDir, this.env);
+      const skipProbed =
+        (spec.id === 'agy' && Boolean(this.env.QBOTDRAW_AGY_MODELS?.trim())) ||
+        (spec.id === 'bailian' && Boolean(this.env.QBOTDRAW_BAILIAN_MODELS?.trim()));
+      const probed = skipProbed ? [] : (this.probedModels.get(spec.id) ?? []);
+      const models: string[] = [];
+      const seen = new Set<string>();
+      for (const raw of [...modelInfo.models, ...probed]) {
+        const m = sanitizeModelArg(raw);
+        if (m && !seen.has(m)) {
+          seen.add(m);
+          models.push(m);
+        }
+      }
       next.set(spec.id, {
         id: spec.id,
         displayName: spec.displayName,
         binaryPath,
         available: Boolean(binaryPath),
         defaultModel: modelInfo.defaultModel,
-        models: modelInfo.models,
+        models,
         reason: binaryPath
           ? `复用本机已登录 CLI (${binaryPath})`
           : `本机未检测到 ${spec.binaryNames[0]} 命令`,
@@ -701,6 +837,84 @@ export class LocalCliAdapter {
     }
     this.detected = next;
     return Array.from(next.values());
+  }
+
+  async probeAvailableModels(options?: { timeoutMs?: number }): Promise<boolean> {
+    if (this.disableDynamicModelProbe) return false;
+    if (this.probeInFlight) return this.probeInFlight;
+
+    const timeoutMs = options?.timeoutMs ?? 12_000;
+    const runProbe = async (): Promise<boolean> => {
+      const before = JSON.stringify(
+        LOCAL_CLI_SPECS.map((s) => [s.id, this.detected.get(s.id)?.models ?? []]),
+      );
+      const cleanEnv = buildCleanCliSubprocessEnv(this.env);
+      const tasks: Array<Promise<void>> = [];
+
+      const agyEntry = this.detected.get('agy');
+      if (agyEntry?.available && agyEntry.binaryPath && !this.env.QBOTDRAW_AGY_MODELS?.trim()) {
+        const agyBin = agyEntry.binaryPath;
+        tasks.push(
+          this.modelProbeRunner({
+            cliId: 'agy',
+            binaryPath: agyBin,
+            args: ['models'],
+            env: cleanEnv,
+            cwd: this.cwd,
+            timeoutMs,
+          }).then((res) => {
+            if (res.exitCode !== 0) return;
+            const models = parseAgyModelsOutput(res.stdout);
+            if (models.length > 0) {
+              this.probedModels.set('agy', models);
+            }
+          }),
+        );
+      }
+
+      const bailianEntry = this.detected.get('bailian');
+      if (
+        bailianEntry?.available &&
+        bailianEntry.binaryPath &&
+        !this.env.QBOTDRAW_BAILIAN_MODELS?.trim()
+      ) {
+        const bailianBin = bailianEntry.binaryPath;
+        tasks.push(
+          this.modelProbeRunner({
+            cliId: 'bailian',
+            binaryPath: bailianBin,
+            args: ['model', 'list', '--capability', 'TG', '--page-size', '25', '--output', 'json'],
+            env: {
+              ...cleanEnv,
+              BAILIAN_CALLER_TYPE: 'script',
+              BAILIAN_CALLER_NAME: 'qbotdraw',
+              NO_COLOR: '1',
+            },
+            cwd: this.cwd,
+            timeoutMs,
+          }).then((res) => {
+            if (res.exitCode !== 0) return;
+            const models = parseBailianModelListJson(res.stdout);
+            if (models.length > 0) {
+              this.probedModels.set('bailian', models);
+            }
+          }),
+        );
+      }
+
+      if (tasks.length === 0) return false;
+      await Promise.allSettled(tasks);
+      this.refresh();
+      const after = JSON.stringify(
+        LOCAL_CLI_SPECS.map((s) => [s.id, this.detected.get(s.id)?.models ?? []]),
+      );
+      return before !== after;
+    };
+
+    this.probeInFlight = runProbe().finally(() => {
+      this.probeInFlight = undefined;
+    });
+    return this.probeInFlight;
   }
 
   getDetected(cliId: string): DetectedLocalCli | undefined {
@@ -766,6 +980,15 @@ export class LocalCliAdapter {
     const sanitizedModel = sanitizeModelArg(options.model);
     const invocation = spec.buildInvocation(options.prompt, sanitizedModel);
     const cleanEnv = buildCleanCliSubprocessEnv(this.env);
+    const subprocessEnv =
+      spec.id === 'bailian'
+        ? {
+            ...cleanEnv,
+            BAILIAN_CALLER_TYPE: 'script',
+            BAILIAN_CALLER_NAME: 'qbotdraw',
+            NO_COLOR: '1',
+          }
+        : cleanEnv;
 
     // Filter Claude stream-json NDJSON chunks so only human prose streams to chat UI.
     let streamLineBuf = '';
@@ -809,7 +1032,7 @@ export class LocalCliAdapter {
         binaryPath,
         args: invocation.args,
         stdin: invocation.stdin,
-        env: cleanEnv,
+        env: subprocessEnv,
         cwd: this.cwd,
         timeoutMs: this.timeoutMs,
         onDelta: streamOnDelta,
@@ -827,7 +1050,7 @@ export class LocalCliAdapter {
           binaryPath,
           args: invocation.retryArgsOnUnsupportedFlag.args,
           stdin: invocation.stdin,
-          env: cleanEnv,
+          env: subprocessEnv,
           cwd: this.cwd,
           timeoutMs: this.timeoutMs,
           onDelta: streamOnDelta,
