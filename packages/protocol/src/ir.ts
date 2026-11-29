@@ -12,11 +12,42 @@ export const HUMAN_OPINION_TAG = 'human_opinion' as const;
 export const HUMAN_ANNOTATION_KIND = 'human_annotation' as const;
 export const HUMAN_LAYER_ID = 'layer-human-notes' as const;
 export const HUMAN_LAYER_NAME = '人类标注 (User Notes)' as const;
+/** Label written into an empty human annotation card; never an actual opinion. */
+export const HUMAN_ANNOTATION_PLACEHOLDER = '双击输入意见…' as const;
+/** Maximum characters stored in a human annotation's `agent_reply` attribute. */
+export const HUMAN_ANNOTATION_REPLY_MAX_CHARS = 280;
+/**
+ * Non-standard `<object>` wrapper attribute on a human annotation card naming
+ * the agent that last answered it. Surfaced in the IR as
+ * `metadata.extra.reply_agent`.
+ */
+export const HUMAN_REPLY_AGENT_ATTR = 'reply_agent' as const;
+/**
+ * Non-standard `<object>` wrapper attribute on a `proposed` human annotation
+ * card holding the draft proposal id that answers it. Surfaced in the IR as
+ * `metadata.extra.pending_proposal`. Cleared when the proposal is accepted or
+ * rejected (or the card leaves the `proposed` state).
+ */
+export const HUMAN_PENDING_PROPOSAL_ATTR = 'pending_proposal' as const;
 
 export const NodeStatusSchema = z.enum(['confirmed', 'draft', 'review', 'deprecated']);
 export type NodeStatus = z.infer<typeof NodeStatusSchema>;
 
-export const HumanAnnotationStateSchema = z.enum(['draft', 'sending', 'feedback', 'resolved']);
+/**
+ * Lifecycle of a human annotation card:
+ * - `draft`: written by the human, not yet sent to an agent.
+ * - `sending`: an agent is currently handling it.
+ * - `feedback`: the agent answered without resolving it (question, error, rejected draft).
+ * - `proposed`: the agent answered with a draft proposal awaiting the human's accept/reject.
+ * - `resolved`: handled (direct change applied or the answering proposal was accepted).
+ */
+export const HumanAnnotationStateSchema = z.enum([
+  'draft',
+  'sending',
+  'feedback',
+  'proposed',
+  'resolved',
+]);
 export type HumanAnnotationState = z.infer<typeof HumanAnnotationStateSchema>;
 
 export const NodeMetadataSchema = z.object({

@@ -28,6 +28,10 @@ import {
   DryRunStep,
   extractSelectionContext,
   GraphPatch,
+  HUMAN_ANNOTATION_OPEN_STATES,
+  HumanAnnotationInfo,
+  HumanAnnotationState,
+  listHumanAnnotationInfos,
   parseMxGraphXml,
   ProposalDecisionParamsSchema,
   ProviderInfo,
@@ -135,6 +139,23 @@ export interface CanvasSyncBridge {
     options?: { background?: string },
   ) => Promise<PageExportObservation>;
   requestXml?: () => Promise<string | null>;
+  /**
+   * Tells the native Draw.io plugin (when present) that a card changed state so
+   * it can track in-flight `sending` cards; the XML is pushed separately.
+   */
+  updateAnnotationState?: (params: {
+    noteId: string;
+    state: HumanAnnotationState;
+    agentReply?: string;
+    agentName?: string;
+  }) => void;
+}
+
+/** Last non-`sending` state of an annotation card, kept so a send can be undone / threaded. */
+interface AnnotationThreadMemo {
+  state: HumanAnnotationState;
+  agentReply?: string;
+  replyAgent?: string;
 }
 
 export interface WorkbenchControllerOptions {
@@ -157,6 +178,15 @@ const DEFAULT_FALLBACK_PROVIDERS: ProviderInfo[] = [
 ];
 
 type StateListener = (state: Readonly<WorkbenchState>) => void;
+
+export interface ChatSendOptions {
+  /** Single human annotation card this turn answers. */
+  annotationId?: string;
+  /** Every human annotation card this turn answers (batch send). */
+  annotationIds?: string[];
+  selectedIds?: string[];
+  skipEmbedFlush?: boolean;
+}
 
 function hasCanvasContent(snapshot: CanvasSnapshot | null): boolean {
   if (!snapshot) return false;
@@ -190,6 +220,12 @@ export class WorkbenchStateController {
   private readonly cleanups: Array<() => void> = [];
   private hasHydratedFromBridge = false;
   private preInspectSelection: { pageId: string; selectedIds: string[] } | null = null;
+  /**
+   * Annotation id → last state/reply seen while NOT `sending`. Moving a card to
+   * `sending` clears its reply in the XML, so this is where the previous agent
+   * answer (for the prompt) and the pre-send state (for a rollback) live.
+   */
+  private readonly annotationThreads = new Map<string, AnnotationThreadMemo>();
 
   constructor(options: WorkbenchControllerOptions = {}) {
     const bridgeHttpUrl = (options.bridgeHttpUrl ?? 'http://127.0.0.1:17734').replace(/\/+$/, '');
@@ -230,7 +266,7 @@ export class WorkbenchStateController {
       chatSubMode: 'propose',
       contextMode: 'selection',
       reviewLayers: listReviewLayers(initialSnapshot, activePageId),
-      humanAnnotations: listHumanAnnotations(initialSnapshot, activePageId),
+      humanAnnotations: this.listAnnotationsAndRemember(initialSnapshot, activePageId),
       reviewProgress: {},
       pendingProposals: listPendingProposals(initialSnapshot, activePageId),
       inspectedProposalId: null,
@@ -327,7 +363,7 @@ export class WorkbenchStateController {
       selectedIds: [],
       selectionContext: extractSelectionContext(nextSnapshot, [], { pageId }),
       reviewLayers: listReviewLayers(nextSnapshot, pageId),
-      humanAnnotations: listHumanAnnotations(nextSnapshot, pageId),
+      humanAnnotations: this.listAnnotationsAndRemember(nextSnapshot, pageId),
       pendingProposals: listPendingProposals(nextSnapshot, pageId),
     });
   }
@@ -432,6 +468,86 @@ export class WorkbenchStateController {
       docTitle: data.docTitle,
       switched: data.switched,
     };
+  }
+
+  private listAnnotationsAndRemember(
+    snapshot: CanvasSnapshot | null,
+    pageId?: string,
+  ): HumanAnnotationSummary[] {
+    const items = listHumanAnnotations(snapshot, pageId);
+    for (const item of items) {
+      if (item.humanState === 'sending') continue;
+      this.annotationThreads.set(item.id, {
+        state: item.humanState,
+        ...(item.agentReply ? { agentReply: item.agentReply } : {}),
+        ...(item.replyAgent ? { replyAgent: item.replyAgent } : {}),
+      });
+    }
+    return items;
+  }
+
+  /**
+   * Applies one local `set_human_annotation_state` patch (synced to the Bridge
+   * and pushed to the canvas) and mirrors each change to the native plugin.
+   */
+  private setHumanAnnotationStates(
+    changes: Array<{
+      id: string;
+      state: HumanAnnotationState;
+      agentReply?: string;
+      agent?: string;
+    }>,
+  ): void {
+    if (changes.length === 0) return;
+    if (this.state.nativePluginActive) {
+      for (const c of changes) {
+        this.canvasBridge?.updateAnnotationState?.({
+          noteId: c.id,
+          state: c.state,
+          ...(c.agentReply !== undefined ? { agentReply: c.agentReply } : {}),
+          ...(c.agent ? { agentName: c.agent } : {}),
+        });
+      }
+    }
+    const result = applyGraphPatchToXml(
+      this.state.xml,
+      {
+        schemaVersion: '1.0',
+        patchId: makeId('human-state'),
+        author: 'user',
+        mode: 'direct',
+        ops: changes.map((c) => ({
+          op: 'set_human_annotation_state' as const,
+          pageId: this.state.activePageId,
+          id: c.id,
+          state: c.state,
+          ...(c.agentReply !== undefined ? { agentReply: c.agentReply } : {}),
+          ...(c.agent ? { agent: c.agent } : {}),
+        })),
+      },
+      { activePageId: this.state.activePageId },
+    );
+    this.updateCanvasXml(result.xml, {
+      pushUndo: false,
+      syncToBridge: true,
+      pushToCanvas: true,
+    });
+  }
+
+  /** Puts cards back to the state they had before a send that never reached the Bridge. */
+  private restoreHumanAnnotationStates(ids: string[]): void {
+    this.setHumanAnnotationStates(
+      ids.map((id) => {
+        const memo = this.annotationThreads.get(id);
+        const state = memo && memo.state !== 'sending' ? memo.state : 'draft';
+        return {
+          id,
+          state,
+          ...(memo?.agentReply ? { agentReply: memo.agentReply } : {}),
+          ...(memo?.replyAgent ? { agent: memo.replyAgent } : {}),
+        };
+      }),
+    );
   }
 
   addHumanAnnotation(params: { targetId?: string; text: string; tag?: string }): string {
@@ -693,7 +809,7 @@ export class WorkbenchStateController {
       selectedIds: filteredSelection,
       selectionContext,
       reviewLayers: listReviewLayers(snapshot, activePageId),
-      humanAnnotations: listHumanAnnotations(snapshot, activePageId),
+      humanAnnotations: this.listAnnotationsAndRemember(snapshot, activePageId),
       pendingProposals: nextProposals,
       ...(keepInspected ? {} : { inspectedProposalId: null }),
       undoStackDepth: this.undoStack.length,
@@ -1091,8 +1207,21 @@ export class WorkbenchStateController {
   async sendChatPrompt(
     prompt: string,
     explicitMode?: ChatActionMode,
-    options?: { annotationId?: string; selectedIds?: string[]; skipEmbedFlush?: boolean },
+    options?: ChatSendOptions,
   ): Promise<string> {
+    return (await this.dispatchChatPrompt(prompt, explicitMode, options)).requestId;
+  }
+
+  /**
+   * Shared body of `sendChatPrompt`. `delivered` is false when the turn never
+   * reached the Bridge (no WebSocket connection), so callers that pre-marked
+   * annotation cards as `sending` can roll them back.
+   */
+  private async dispatchChatPrompt(
+    prompt: string,
+    explicitMode?: ChatActionMode,
+    options?: ChatSendOptions,
+  ): Promise<{ requestId: string; delivered: boolean }> {
     const trimmed = prompt.trim();
     if (!trimmed) throw new Error('提示词不能为空');
 
@@ -1122,7 +1251,7 @@ export class WorkbenchStateController {
         text: '尚未连接到 @qbotdraw/bridge WebSocket，请先启动本地 Bridge 服务后重试。',
         timestamp: Date.now(),
       });
-      return requestId;
+      return { requestId, delivered: false };
     }
 
     if (this.canvasBridge?.requestXml && !options?.skipEmbedFlush) {
@@ -1139,6 +1268,7 @@ export class WorkbenchStateController {
       timestamp: Date.now(),
     });
 
+    const annotationIds = options?.annotationIds?.filter((id) => id.length > 0) ?? [];
     await this.wsClient.request(RPC_METHODS.CHAT_SEND, {
       requestId,
       prompt: trimmed,
@@ -1149,11 +1279,20 @@ export class WorkbenchStateController {
       selectedIds: options?.selectedIds ?? this.state.selectedIds,
       xml: this.state.xml,
       ...(options?.annotationId ? { annotationId: options.annotationId } : {}),
+      ...(annotationIds.length > 0 ? { annotationIds } : {}),
       ...(this.state.activeThreadId ? { threadId: this.state.activeThreadId } : {}),
       ...(history.length > 0 ? { history } : {}),
     });
 
-    return requestId;
+    return { requestId, delivered: true };
+  }
+
+  /** `指向节点 [id]「label」` / free-pointing description used in annotation prompts. */
+  private describeAnnotationTarget(targetId: string | undefined): string {
+    if (!targetId) return '画布上的自由指向标注';
+    const activePage = getActivePage(this.state.snapshot, this.state.activePageId);
+    const targetNode = activePage?.nodes.find((n) => n.id === targetId);
+    return `指向节点 [${targetId}]${targetNode ? `「${stripHtmlForDisplay(targetNode.label || targetNode.id, 36)}」` : ''}`;
   }
 
   async sendHumanAnnotationToAgent(params: {
@@ -1162,6 +1301,8 @@ export class WorkbenchStateController {
     text: string;
     xml?: string;
   }): Promise<string> {
+    // Read the pre-send thread before the plugin's XML (already `sending`, reply cleared) lands.
+    const previous = this.annotationThreads.get(params.noteId);
     if (params.xml && params.xml.trim().length > 0) {
       const clean = stripTransientSpotlightFromXml(params.xml);
       if (clean && clean !== this.state.xml) {
@@ -1173,21 +1314,93 @@ export class WorkbenchStateController {
       }
     }
 
-    const activePage = getActivePage(this.state.snapshot, this.state.activePageId);
-    const targetNode = params.targetId
-      ? activePage?.nodes.find((n) => n.id === params.targetId)
-      : undefined;
-    const targetDesc = params.targetId
-      ? `指向节点 [${params.targetId}]${targetNode ? `「${stripHtmlForDisplay(targetNode.label || targetNode.id, 36)}」` : ''}`
-      : '画布上的自由指向标注';
+    const targetDesc = this.describeAnnotationTarget(params.targetId);
+    const thread =
+      previous?.state === 'feedback' && previous.agentReply
+        ? `\n\n这是在你上一轮回复之后的跟进。你${previous.replyAgent ? `（${previous.replyAgent}）` : ''}上次的回复是：“${previous.agentReply}”`
+        : '';
+    const prompt = `针对我在图上新增的用户标注意见 [${params.noteId}]（${targetDesc}）：\n“${params.text.trim()}”${thread}\n\n如果可以直接改图解决，请直接生成草稿补丁；如果还需要和我确认取舍或补充说明，请直接回复你的建议和问题。`;
 
-    const prompt = `针对我在图上新增的用户标注意见 [${params.noteId}]（${targetDesc}）：\n“${params.text.trim()}”\n\n如果可以直接改图解决，请直接生成草稿补丁；如果还需要和我确认取舍或补充说明，请直接回复你的建议和问题。`;
+    let delivered = false;
+    try {
+      const result = await this.dispatchChatPrompt(prompt, 'auto', {
+        annotationId: params.noteId,
+        selectedIds: params.targetId ? [params.targetId] : [params.noteId],
+        skipEmbedFlush: Boolean(params.xml),
+      });
+      delivered = result.delivered;
+      return result.requestId;
+    } finally {
+      if (!delivered) this.restoreHumanAnnotationStates([params.noteId]);
+    }
+  }
 
-    return this.sendChatPrompt(prompt, 'auto', {
-      annotationId: params.noteId,
-      selectedIds: params.targetId ? [params.targetId] : [params.noteId],
-      skipEmbedFlush: Boolean(params.xml),
+  /**
+   * Sends every open (`draft` / `feedback`), non-empty annotation on the active
+   * page to the agent in ONE chat turn: marks them `sending`, enumerates exactly
+   * those cards in the prompt and passes `annotationIds` so the Bridge updates
+   * each card afterwards. Returns the request id, or null when nothing is open.
+   * Cards are put back to their previous state if the turn never reaches the Bridge.
+   */
+  async sendOpenHumanAnnotationsToAgent(): Promise<string | null> {
+    if (this.canvasBridge?.requestXml) {
+      await this.syncLatestCanvasFromEmbed();
+    }
+    const snapshot = this.state.snapshot;
+    const open: HumanAnnotationInfo[] = snapshot
+      ? listHumanAnnotationInfos(snapshot, {
+          pageId: this.state.activePageId,
+          states: HUMAN_ANNOTATION_OPEN_STATES,
+        })
+      : [];
+    if (open.length === 0) {
+      this.setBannerNotice('当前页没有待处理的标注意见（已处理、处理中或待确认的标注不会重复发送）');
+      return null;
+    }
+
+    const ids = open.map((info) => info.id);
+    // Refresh the memo from this exact snapshot so a rollback restores these replies.
+    for (const info of open) {
+      this.annotationThreads.set(info.id, {
+        state: info.state,
+        ...(info.agentReply ? { agentReply: info.agentReply } : {}),
+        ...(info.replyAgent ? { replyAgent: info.replyAgent } : {}),
+      });
+    }
+
+    const lines = open.map((info) => {
+      const line = `- [${info.id}] → ${this.describeAnnotationTarget(info.targetId)}: "${info.text.replace(/"/g, "'")}"`;
+      if (info.state === 'feedback' && info.agentReply) {
+        const who = info.replyAgent ? `（${info.replyAgent}）` : '';
+        return `${line}\n  你${who}上一轮的回复: "${info.agentReply.replace(/"/g, "'")}"（这是用户的跟进）`;
+      }
+      return line;
     });
+    const prompt = [
+      `请逐条处理我在当前页留下的 ${open.length} 条未处理用户标注意见（只处理下面列出的这些）：`,
+      ...lines,
+      '',
+      '能直接改图解决的请生成草稿补丁；需要和我确认取舍或补充说明的，请针对对应标注 id 直接回复你的建议和问题。',
+    ].join('\n');
+
+    const selectedIds = Array.from(
+      new Set(open.flatMap((info) => (info.targetId ? [info.targetId, info.id] : [info.id]))),
+    );
+
+    this.setHumanAnnotationStates(ids.map((id) => ({ id, state: 'sending' as const })));
+
+    let delivered = false;
+    try {
+      const result = await this.dispatchChatPrompt(prompt, 'auto', {
+        annotationIds: ids,
+        selectedIds,
+        skipEmbedFlush: true,
+      });
+      delivered = result.delivered;
+      return result.requestId;
+    } finally {
+      if (!delivered) this.restoreHumanAnnotationStates(ids);
+    }
   }
 
   async refreshThreads(): Promise<ChatThreadSummary[]> {

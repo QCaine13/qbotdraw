@@ -3,9 +3,15 @@ import {
   GraphEdge,
   GraphNode,
   GraphPage,
+  HUMAN_ANNOTATION_PLACEHOLDER,
+  HUMAN_OPINION_TAG,
+  HUMAN_PENDING_PROPOSAL_ATTR,
+  HUMAN_REPLY_AGENT_ATTR,
+  HumanAnnotationState,
   SelectionContext,
   SelectionContextSchema,
 } from './ir.js';
+
 
 export interface SelectionExtractOptions {
   pageId?: string;
@@ -47,11 +53,12 @@ export function cleanHumanAnnotationLabel(raw: string): string {
     .replace(/&gt;/gi, '>')
     .replace(/&quot;/gi, '"')
     .replace(/&#39;/gi, "'");
-  return stripped
+  const cleaned = stripped
     .replace(/\u00a0/g, ' ')
     .replace(/\s+/g, ' ')
     .replace(/^💬\s*(?:\[用户意见\])?\s*/i, '')
     .trim();
+  return cleaned === HUMAN_ANNOTATION_PLACEHOLDER ? '' : cleaned;
 }
 
 /**
@@ -91,17 +98,163 @@ function safeFromCodePoint(code: number): string {
   }
 }
 
-function formatHumanOpinionLine(ann: GraphNode, nodeById: Map<string, GraphNode>): string {
-  const cleanText = cleanHumanAnnotationLabel(ann.label) || '(empty)';
+/**
+ * Human annotation states an agent should act on. `sending` is already being
+ * handled by an agent, `proposed` is waiting for the human to accept/reject a
+ * draft, and `resolved` is done — those are listed for context only.
+ */
+export const HUMAN_ANNOTATION_OPEN_STATES: readonly HumanAnnotationState[] = ['draft', 'feedback'];
+
+export interface HumanAnnotationInfo {
+  id: string;
+  pageId: string;
+  /** Cleaned plain text; `''` for an empty / placeholder card. */
+  text: string;
+  isEmpty: boolean;
+  /** `draft` when the card has no `human_state` attribute. */
+  state: HumanAnnotationState;
+  targetId?: string;
+  targetLabel?: string;
+  agentReply?: string;
+  /** Wrapper attr `reply_agent` (IR: `metadata.extra.reply_agent`). */
+  replyAgent?: string;
+  /** Wrapper attr `pending_proposal` (IR: `metadata.extra.pending_proposal`). */
+  pendingProposalId?: string;
+  owner: string;
+  tags: string[];
+}
+
+export interface ListHumanAnnotationOptions {
+  /** Defaults to `snapshot.activePageId`. */
+  pageId?: string;
+  /** Only return cards in these states. */
+  states?: readonly HumanAnnotationState[];
+  /** Include empty / placeholder cards (default false). */
+  includeEmpty?: boolean;
+  /** Include cards on hidden layers (default true). */
+  includeHiddenLayers?: boolean;
+}
+
+export function isHumanAnnotationOpen(state: HumanAnnotationState | undefined): boolean {
+  return HUMAN_ANNOTATION_OPEN_STATES.includes(state ?? 'draft');
+}
+
+function toHumanAnnotationInfo(
+  ann: GraphNode,
+  pageId: string,
+  nodeById: Map<string, GraphNode>,
+): HumanAnnotationInfo {
+  const text = cleanHumanAnnotationLabel(ann.label);
   const targetId = ann.metadata.target_id;
   const targetNode = targetId ? nodeById.get(targetId) : undefined;
-  const targetDesc = targetId
-    ? `points to [${targetId}]${targetNode ? ` "${labelToPlainText(targetNode.label)}"` : ''}`
-    : 'free-pointing on canvas';
+  const extra = ann.metadata.extra ?? {};
   const tags =
-    ann.metadata.tags && ann.metadata.tags.length > 0 ? ann.metadata.tags : ['human_opinion'];
-  const owner = ann.metadata.owner ?? 'user';
-  return `- [${ann.id}] (${targetDesc}) "${cleanText}" {HUMAN_OPINION, owner=${owner}, tags=[${tags.join(',')}]}`;
+    ann.metadata.tags && ann.metadata.tags.length > 0 ? ann.metadata.tags : [HUMAN_OPINION_TAG];
+  const info: HumanAnnotationInfo = {
+    id: ann.id,
+    pageId,
+    text,
+    isEmpty: text.length === 0,
+    state: ann.metadata.human_state ?? 'draft',
+    owner: ann.metadata.owner ?? 'user',
+    tags,
+  };
+  if (targetId) info.targetId = targetId;
+  if (targetNode) info.targetLabel = labelToPlainText(targetNode.label);
+  if (ann.metadata.agent_reply) info.agentReply = ann.metadata.agent_reply;
+  if (extra[HUMAN_REPLY_AGENT_ATTR]) info.replyAgent = extra[HUMAN_REPLY_AGENT_ATTR];
+  if (extra[HUMAN_PENDING_PROPOSAL_ATTR]) {
+    info.pendingProposalId = extra[HUMAN_PENDING_PROPOSAL_ATTR];
+  }
+  return info;
+}
+
+function sortOpenFirst<T extends { state: HumanAnnotationState }>(items: T[]): T[] {
+  const open = items.filter((i) => isHumanAnnotationOpen(i.state));
+  const closed = items.filter((i) => !isHumanAnnotationOpen(i.state));
+  return [...open, ...closed];
+}
+
+/**
+ * Lists the human annotation cards on one page (default: the active page) as
+ * compact records, in document order. Empty / placeholder cards are skipped
+ * unless `includeEmpty`.
+ */
+export function listHumanAnnotationInfos(
+  snapshot: CanvasSnapshot,
+  options: ListHumanAnnotationOptions = {},
+): HumanAnnotationInfo[] {
+  const pageId = options.pageId ?? snapshot.activePageId;
+  const page = snapshot.pages.find((p) => p.id === pageId);
+  if (!page) return [];
+  const hiddenLayers = new Set(page.layers.filter((l) => !l.visible).map((l) => l.id));
+  const nodeById = new Map(page.nodes.map((n) => [n.id, n]));
+  const states = options.states ? new Set(options.states) : undefined;
+  return page.nodes
+    .filter((n) => n.isHumanAnnotation)
+    .filter((n) => options.includeHiddenLayers !== false || !hiddenLayers.has(n.layerId))
+    .map((n) => toHumanAnnotationInfo(n, page.id, nodeById))
+    .filter((info) => options.includeEmpty || !info.isEmpty)
+    .filter((info) => !states || states.has(info.state));
+}
+
+function quoteInline(text: string): string {
+  return text.replace(/"/g, "'");
+}
+
+/** One markdown line for a human annotation, including its state and agent reply. */
+export function formatHumanOpinionLine(info: HumanAnnotationInfo): string {
+  const text = info.isEmpty ? '(empty)' : info.text;
+  const targetDesc = info.targetId
+    ? `points to [${info.targetId}]${info.targetLabel !== undefined ? ` "${info.targetLabel}"` : ''}`
+    : 'free-pointing on canvas';
+  const parts = [
+    'HUMAN_OPINION',
+    `state=${info.state}`,
+    `owner=${info.owner}`,
+    `tags=[${info.tags.join(',')}]`,
+  ];
+  if (info.replyAgent) parts.push(`reply_agent=${info.replyAgent}`);
+  if (info.pendingProposalId) parts.push(`pending_proposal=${info.pendingProposalId}`);
+  if (info.agentReply) parts.push(`agent_reply="${quoteInline(info.agentReply)}"`);
+  return `- [${info.id}] (${targetDesc}) "${text}" {${parts.join(', ')}}`;
+}
+
+export const HUMAN_OPINIONS_LEGEND =
+  'Only state=draft and state=feedback items are waiting for an agent; resolved/proposed/sending items are listed for context only.';
+
+/**
+ * Formats a list of human annotations as a markdown section: header with
+ * total/open counts, a one-line legend, then open items first.
+ */
+export function formatHumanOpinionSection(
+  infos: HumanAnnotationInfo[],
+  heading = '### Human Opinions / User Annotations',
+): string[] {
+  if (infos.length === 0) return [];
+  const openCount = infos.filter((i) => isHumanAnnotationOpen(i.state)).length;
+  return [
+    `${heading} (${infos.length} total, ${openCount} open)`,
+    HUMAN_OPINIONS_LEGEND,
+    ...sortOpenFirst(infos).map(formatHumanOpinionLine),
+  ];
+}
+
+/**
+ * Markdown lines (open items first) for every human annotation on a page —
+ * empty cards included as `"(empty)"` — so other packages need not duplicate
+ * the format. Defaults: active page, visible layers only.
+ */
+export function formatHumanOpinionLines(
+  snapshot: CanvasSnapshot,
+  options: ListHumanAnnotationOptions = {},
+): string[] {
+  const infos = listHumanAnnotationInfos(snapshot, {
+    includeEmpty: true,
+    includeHiddenLayers: false,
+    ...options,
+  });
+  return sortOpenFirst(infos).map(formatHumanOpinionLine);
 }
 
 function formatNodeLine(node: GraphNode): string {
@@ -227,10 +380,8 @@ export function extractSelectionContext(
         primaryNodeIds.has(n.metadata.target_id),
     );
     if (pinnedOpinions.length > 0) {
-      lines.push('', '#### Human Opinions on Selected Nodes');
-      for (const ann of pinnedOpinions) {
-        lines.push(formatHumanOpinionLine(ann, nodeById));
-      }
+      const infos = pinnedOpinions.map((ann) => toHumanAnnotationInfo(ann, page.id, nodeById));
+      lines.push('', ...formatHumanOpinionSection(infos, '#### Human Opinions on Selected Nodes'));
     }
   }
 
@@ -290,10 +441,8 @@ export function formatSnapshotForLlm(
       ...edges.map(formatEdgeLine),
     ];
     if (humanAnnotations.length > 0) {
-      lines.push('', `### Human Opinions / User Annotations (${humanAnnotations.length})`);
-      for (const ann of humanAnnotations) {
-        lines.push(formatHumanOpinionLine(ann, nodeById));
-      }
+      const infos = humanAnnotations.map((ann) => toHumanAnnotationInfo(ann, page.id, nodeById));
+      lines.push('', ...formatHumanOpinionSection(infos));
     }
     sections.push(lines.join('\n'));
   }

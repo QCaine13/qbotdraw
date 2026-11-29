@@ -113,9 +113,57 @@ export const McpHighlightCellsInputSchema = z
   .strict();
 export type McpHighlightCellsInput = z.infer<typeof McpHighlightCellsInputSchema>;
 
+/** `list_human_annotations` state filter: `open` (draft + feedback), `all`, or one state. */
+export const McpHumanAnnotationStateFilterSchema = z.union([
+  z.literal('open'),
+  z.literal('all'),
+  HumanAnnotationStateSchema,
+]);
+export type McpHumanAnnotationStateFilter = z.infer<typeof McpHumanAnnotationStateFilterSchema>;
+
+export const McpListHumanAnnotationsInputSchema = z
+  .object({
+    pageId: z.string().optional(),
+    state: McpHumanAnnotationStateFilterSchema.default('open').optional(),
+    includeEmpty: z.boolean().default(false).optional(),
+  })
+  .strict();
+export type McpListHumanAnnotationsInput = z.infer<typeof McpListHumanAnnotationsInputSchema>;
+
+/** States an agent may set when answering a human annotation. */
+export const McpHumanAnnotationReplyStateSchema = z.enum(['feedback', 'resolved', 'proposed']);
+export type McpHumanAnnotationReplyState = z.infer<typeof McpHumanAnnotationReplyStateSchema>;
+
+export const McpReplyHumanAnnotationInputSchema = z
+  .object({
+    pageId: z.string().optional(),
+    id: z.string().min(1),
+    agent: z.string().min(1),
+    reply: z.string().min(1),
+    state: McpHumanAnnotationReplyStateSchema.default('feedback').optional(),
+    proposalId: z.string().min(1).optional(),
+  })
+  .strict();
+export type McpReplyHumanAnnotationInput = z.infer<typeof McpReplyHumanAnnotationInputSchema>;
+
+/**
+ * GraphPatch ops reserved for the human / the Bridge: `propose_patch` and
+ * `apply_patch` reject them so an agent cannot forge or restyle a human
+ * opinion card (agents use `add_review_note` and `reply_human_annotation`).
+ */
+export const MCP_AGENT_FORBIDDEN_PATCH_OPS: readonly string[] = [
+  'add_human_annotation',
+  'set_human_annotation_state',
+];
+
 /** Every GraphPatch op name, derived from the zod discriminated union. */
 export const GRAPH_PATCH_OP_NAMES: readonly string[] = GraphPatchOpSchema.options.map(
   (option) => option.shape.op.value,
+);
+
+/** GraphPatch op names an MCP agent may send through `propose_patch` / `apply_patch`. */
+export const MCP_AGENT_PATCH_OP_NAMES: readonly string[] = GRAPH_PATCH_OP_NAMES.filter(
+  (name) => !MCP_AGENT_FORBIDDEN_PATCH_OPS.includes(name),
 );
 
 export interface McpToolSpec {
@@ -167,14 +215,14 @@ export const QBOTDRAW_MCP_TOOLS: readonly McpToolSpec[] = [
     name: 'propose_patch',
     title: 'Propose draft graph patch',
     description:
-      'Propose a non-destructive GraphPatch as draft elements (dashed nodes/edges, status=draft); mode is forced to draft and existing coordinates/layers are untouched. Required: patch.patchId and patch.ops; always set patch.summary and patch.author. Optional patch.pageId targets a page for ops without their own pageId (default: active page). Drafts are grouped by patchId (unless an op sets proposalId); the user or agent accepts/rejects them via accept_proposal / reject_proposal with proposalId = patchId. Unknown keys are rejected.',
+      `Propose a non-destructive GraphPatch as draft elements (dashed nodes/edges, status=draft); mode is forced to draft and existing coordinates/layers are untouched. Required: patch.patchId and patch.ops; always set patch.summary and patch.author. Optional patch.pageId targets a page for ops without their own pageId (default: active page). Drafts are grouped by patchId (unless an op sets proposalId); the user or agent accepts/rejects them via accept_proposal / reject_proposal with proposalId = patchId. Allowed ops: ${MCP_AGENT_PATCH_OP_NAMES.join(', ')} (human annotation cards are the human's: answer them with reply_human_annotation; deleting/updating one is applied but warned). Unknown keys are rejected.`,
     annotations: { readOnlyHint: false, destructiveHint: false },
   },
   {
     name: 'apply_patch',
     title: 'Apply direct graph patch',
     description:
-      `Apply a GraphPatch directly as confirmed elements: mode defaults to direct here (pass mode: draft for dashed drafts). Required: patch.patchId and patch.ops (each op has an op field: ${GRAPH_PATCH_OP_NAMES.join(', ')}). Optional patch.pageId targets a page for ops without their own pageId (default: active page). Unknown keys are rejected.`,
+      `Apply a GraphPatch directly as confirmed elements: mode defaults to direct here (pass mode: draft for dashed drafts). Required: patch.patchId and patch.ops (each op has an op field: ${MCP_AGENT_PATCH_OP_NAMES.join(', ')}; human annotation cards are the human's: answer them with reply_human_annotation, deleting/updating one is applied but warned). Optional patch.pageId targets a page for ops without their own pageId (default: active page). Unknown keys are rejected.`,
     annotations: { readOnlyHint: false, destructiveHint: true },
   },
   {
@@ -196,6 +244,20 @@ export const QBOTDRAW_MCP_TOOLS: readonly McpToolSpec[] = [
     title: 'Reject draft proposal',
     description:
       'Delete draft proposal nodes/edges (by proposalId = patchId of propose_patch and/or ids) without touching confirmed elements. Zero matches changes nothing and says so.',
+    annotations: { readOnlyHint: false, destructiveHint: false },
+  },
+  {
+    name: 'list_human_annotations',
+    title: 'List human annotations',
+    description:
+      'List the opinion cards the human pinned on the canvas (pageId or the active page): these are the human\'s instructions to agents, each with id, text, state, targetId/targetLabel and any agentReply. state filter: open (default; draft = not answered yet, feedback = answered but may need a follow-up), all, or one of draft | sending | feedback | proposed | resolved. sending = an in-app agent is working on it; proposed = answered with a draft awaiting the human; resolved = done. counts cover the whole page. Answer each open card with reply_human_annotation.',
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  },
+  {
+    name: 'reply_human_annotation',
+    title: 'Answer a human annotation',
+    description:
+      'Answer one human annotation card (id from list_human_annotations) with a short reply shown on the card (capped at 280 chars) and set its state: feedback (default: you answered or asked a question, nothing on the canvas changed), resolved (you already made the requested change, e.g. with apply_patch), or proposed (you created a draft with propose_patch: pass proposalId = its patchId; the card resolves itself when the human accepts it and returns to feedback when they reject it). Restyles the card and its connector; never edits the human\'s text.',
     annotations: { readOnlyHint: false, destructiveHint: false },
   },
   {

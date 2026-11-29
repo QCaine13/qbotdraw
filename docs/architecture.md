@@ -90,21 +90,35 @@ Runs locally on `127.0.0.1:17734` (configurable via `QBOTDRAW_HOST` / `QBOTDRAW_
    - If no live frontend is connected yet, initializes with `createEmptyMxFileXml()` or an optionally loaded `.drawio` file path (`--file <path>`), allowing headless MCP usage + later browser attach!
 
 3. **MCP Server (`mcp-server.ts`)**
-   - Implements all 11 tools in `QBOTDRAW_MCP_TOOLS` (`@qbotdraw/protocol`):
+   - Implements all 13 tools in `QBOTDRAW_MCP_TOOLS` (`@qbotdraw/protocol`):
      - **Read-only (`annotations: { readOnlyHint: true }` → `qbot` `replay: safe`)**:
        - `get_canvas_snapshot` (one page by default — `pageId` or the active page; `allPages`, `format: full|ir|markdown`; always returns a `pages` index; markdown labels are plain text)
        - `get_selection_context`
        - `list_pages`
        - `get_review_notes`
+       - `list_human_annotations` (the human's opinion cards on one page: `state: open` (default, = `draft` + `feedback`) | `all` | one state, `includeEmpty`; returns `HumanAnnotationInfo[]` plus whole-page `counts: { total, open }`)
        - `export_canvas_image` (returns the connected Draw.io frontend's real render via the `canvas.export` RPC — PNG by default, SVG with `format: 'svg'` — reported as `renderer: 'drawio'`; falls back to a simplified SVG preview rendered by the Bridge, reported as `renderer: 'bridge-preview'` plus `fallbackReason`, when no frontend is connected, it does not answer within `QBOTDRAW_EXPORT_TIMEOUT_MS` (default 5000), the frontend cannot confirm it rendered the requested page, or the live image exceeds the size cap; enforces `<= 2` images and `<= 1.4M` base64 chars for `qbot-node`; see *Live Canvas Export* below)
      - **Mutating (`annotations: { readOnlyHint: false }` → `qbot` `replay: never`)**:
        - `propose_patch` (always forces `patch.mode = 'draft'`; drafts grouped by `patchId`, accepted/rejected with `proposalId = patchId`)
        - `apply_patch` (`mode` defaults to `direct` here; explicit `mode: 'draft'` is honoured)
        - Both patch tools publish the generated `GRAPH_PATCH_JSON_SCHEMA` and reject unknown patch keys (`findUnknownGraphPatchKeys`) before applying anything; all MCP tool inputs reject unknown top-level arguments.
+       - Both patch tools reject any patch containing `add_human_annotation` or `set_human_annotation_state` (`MCP_AGENT_FORBIDDEN_PATCH_OPS`; nothing is applied) and leave those ops out of the published schema, so an agent cannot forge a human opinion card. `update_node` / `delete_node` / `update_edge` / `delete_edge` on a human card or its connector are applied but add one warning per id.
        - `add_review_note`
        - `accept_proposal`
-       - `reject_proposal`
+       - `reject_proposal` (both decision tools report `settledAnnotations: [{ id, state }]` when they moved `proposed` human cards to `resolved` / `feedback`)
+       - `reply_human_annotation` (`id`, `agent`, `reply`, `state: feedback | resolved | proposed` (default `feedback`), `proposalId` required with `proposed` and must name a pending draft on that page; applies one direct `set_human_annotation_state` op; warns when the card was `sending`)
        - `highlight_cells` (skips ids missing on the page and reports `missingIds`/`warnings`; an empty call clears the highlight)
+   - **Human annotation state machine** (cards on `layer-human-notes`, wrapper attr `human_state`):
+     ```
+     draft ──(in-app chat send)──> sending ──> feedback | proposed | resolved
+     feedback ──(human follows up)──> sending ...
+     proposed ──accept_proposal──> resolved
+     proposed ──reject_proposal──> feedback  (reply suffixed "草稿已被驳回")
+     ```
+     - `draft` / `feedback` are *open* (waiting for an agent); `sending`, `proposed` and `resolved` are context only.
+     - In-app chat (`chat.send` with `annotationId` and/or `annotationIds`): turn failed → `feedback` (`处理失败：…`); no patch or nothing applied (or only review notes) → `feedback` with the reply; the patch left draft elements on the canvas → `proposed` with `pending_proposal = patchId`; a direct change → `resolved`. Cards are located on any page (page hint, then active page, then the rest) and updated with one `set_human_annotation_state` patch per page; `chat.complete` / `chat.error` echo `annotationId` and, when the request used it, `annotationIds`.
+     - MCP agents answer cards with `reply_human_annotation` (same states); they never create or restyle cards through the patch tools.
+     - Recovery: when the Bridge loads its store (startup) and after a `file_reload`, any card still `sending` that has no `chat.send` in flight in this process is reset to `draft` (one direct patch per page; no patch and no revision bump when there is nothing to reset). Ordinary client syncs never trigger this.
    - **Result shaping for `qbot-node`**: Keep the primary text content block concise (`< 400` chars) whenever returning `structuredContent` so `qbot-node` preserves nested JSON fields rather than flattening them.
 
 4. **Multi-LLM Router (`llm-router.ts`)**

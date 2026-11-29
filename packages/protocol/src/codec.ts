@@ -7,9 +7,13 @@ import {
   GraphNode,
   GraphPage,
   HUMAN_ANNOTATION_KIND,
+  HUMAN_ANNOTATION_PLACEHOLDER,
+  HUMAN_ANNOTATION_REPLY_MAX_CHARS,
   HUMAN_LAYER_ID,
   HUMAN_LAYER_NAME,
   HUMAN_OPINION_TAG,
+  HUMAN_PENDING_PROPOSAL_ATTR,
+  HUMAN_REPLY_AGENT_ATTR,
   HumanAnnotationState,
   LayerKind,
   NodeMetadata,
@@ -28,6 +32,7 @@ import {
   GraphPatchSchema,
   PatchApplyResult,
   RejectProposalOp,
+  SetHumanAnnotationStateOp,
   UpdateEdgeOp,
   UpdateNodeOp,
 } from './patch.js';
@@ -109,6 +114,7 @@ const VALID_HUMAN_STATES = new Set<HumanAnnotationState>([
   'draft',
   'sending',
   'feedback',
+  'proposed',
   'resolved',
 ]);
 const VALID_SEVERITIES = new Set(['info', 'suggestion', 'warning', 'blocker'] as const);
@@ -1207,6 +1213,9 @@ function findVertexHandle(handles: CellHandle[], id: string): CellHandle | undef
 }
 
 function isProposalHandle(handle: CellHandle): boolean {
+  // Human annotation cards/connectors are never agent draft elements, even when
+  // they carry proposal bookkeeping such as `pending_proposal`.
+  if (handle.wrapper?.attrs.qbotdraw_human === '1') return false;
   if (handle.wrapper?.attrs.qbotdraw_proposal === '1') return true;
   if (handle.wrapper?.attrs.status === 'draft') return true;
   if (handle.wrapper?.attrs.proposal_id) {
@@ -1214,6 +1223,183 @@ function isProposalHandle(handle: CellHandle): boolean {
     if (style.dashed === '1') return true;
   }
   return false;
+}
+
+/** Finds the layer handle (direct child of cell "0") that contains `handle`. */
+function findLayerHandle(handles: CellHandle[], handle: CellHandle): CellHandle | undefined {
+  const byId = new Map(handles.map((h) => [h.id, h]));
+  let curr = handle.cell.attrs.parent;
+  const visited = new Set<string>();
+  while (curr && !visited.has(curr)) {
+    visited.add(curr);
+    const parent = byId.get(curr);
+    if (!parent) return undefined;
+    const attrs = parent.cell.attrs;
+    if (attrs.parent === '0' && attrs.vertex !== '1' && attrs.edge !== '1') return parent;
+    curr = attrs.parent;
+  }
+  return undefined;
+}
+
+function hasHumanOpinionTag(handle: CellHandle): boolean {
+  const tags = handle.wrapper?.attrs.tags;
+  return Boolean(tags && tags.split(',').some((t) => t.trim() === HUMAN_OPINION_TAG));
+}
+
+/** Same test the parser uses for `GraphNode.isHumanAnnotation`. */
+function isHumanAnnotationHandle(handles: CellHandle[], handle: CellHandle): boolean {
+  if (handle.cell.attrs.vertex !== '1') return false;
+  if (handle.wrapper?.attrs.qbotdraw_human === '1') return true;
+  const kind = handle.wrapper?.attrs.qbotdraw_kind ?? inferNodeKindFromStyle(handle.cell.attrs.style);
+  if (kind === HUMAN_ANNOTATION_KIND) return true;
+  if (hasHumanOpinionTag(handle)) return true;
+  const layer = findLayerHandle(handles, handle);
+  if (!layer) return false;
+  const layerName = layer.wrapper?.attrs.label ?? layer.cell.attrs.value ?? '';
+  return inferLayerKind(layer, layerName) === 'human';
+}
+
+/** Connector edges attached to a human annotation card. */
+function findHumanConnectorHandles(handles: CellHandle[], card: CellHandle): CellHandle[] {
+  const cardLayer = findLayerHandle(handles, card);
+  return handles.filter((h) => {
+    if (h.cell.attrs.edge !== '1') return false;
+    if (h.cell.attrs.source !== card.id && h.cell.attrs.target !== card.id) return false;
+    if (h.wrapper?.attrs.qbotdraw_human === '1' || hasHumanOpinionTag(h)) return true;
+    return Boolean(cardLayer) && findLayerHandle(handles, h) === cardLayer;
+  });
+}
+
+/** Collapses whitespace, trims and caps a reply at `max` chars (appending `…` when cut). */
+function normalizeAgentReply(raw: string, max = HUMAN_ANNOTATION_REPLY_MAX_CHARS): string {
+  const collapsed = raw.replace(/\s+/g, ' ').trim();
+  if (collapsed.length <= max) return collapsed;
+  return `${collapsed.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
+}
+
+/** Appends `suffix` to `reply` once, keeping the result within the reply cap. */
+function appendReplySuffix(reply: string, suffix: string): string {
+  const marker = suffix.trim();
+  if (reply.includes(marker)) return reply;
+  if (!reply) return marker;
+  const max = HUMAN_ANNOTATION_REPLY_MAX_CHARS;
+  if (reply.length + suffix.length <= max) return `${reply}${suffix}`;
+  const room = Math.max(0, max - suffix.length - 1);
+  return `${reply.slice(0, room).trimEnd()}…${suffix}`;
+}
+
+export const HUMAN_DRAFT_REJECTED_SUFFIX = ' （草稿已被驳回）';
+
+interface HumanAnnotationTransition {
+  state: HumanAnnotationState;
+  agentReply?: string;
+  agent?: string;
+  proposalId?: string;
+  /** Appended once to the (new or kept) reply. */
+  replySuffix?: string;
+}
+
+/**
+ * Single implementation of a human annotation state change: writes
+ * `human_state`, merges the state theme into the card and connector styles
+ * (keeping user geometry and unrelated style keys), and maintains
+ * `agent_reply` / `reply_agent` / `pending_proposal`. Returns warnings.
+ */
+function transitionHumanAnnotation(
+  rootEl: XmlElementNode,
+  handles: CellHandle[],
+  card: CellHandle,
+  t: HumanAnnotationTransition,
+): string[] {
+  const warnings: string[] = [];
+  const wrapper = promoteCellToObject(rootEl, card);
+  const attrs = wrapper.attrs;
+  attrs.human_state = t.state;
+  card.cell.attrs.style = mergeStyle(
+    card.cell.attrs.style,
+    parseStyle(buildHumanAnnotationStyle(t.state)),
+  );
+
+  if (t.agentReply !== undefined) {
+    const reply = normalizeAgentReply(t.agentReply);
+    if (reply) attrs.agent_reply = reply;
+    else delete attrs.agent_reply;
+  } else if (t.state === 'draft' || t.state === 'sending') {
+    delete attrs.agent_reply;
+  }
+  if (t.replySuffix) {
+    attrs.agent_reply = appendReplySuffix(attrs.agent_reply ?? '', t.replySuffix);
+  }
+
+  if (t.agent !== undefined) {
+    const agent = t.agent.trim();
+    if (agent) attrs[HUMAN_REPLY_AGENT_ATTR] = agent;
+  }
+
+  if (t.state === 'proposed') {
+    if (t.proposalId) {
+      attrs[HUMAN_PENDING_PROPOSAL_ATTR] = t.proposalId;
+    } else if (!attrs[HUMAN_PENDING_PROPOSAL_ATTR]) {
+      warnings.push(
+        `set_human_annotation_state: annotation "${card.id}" is "proposed" without a proposalId; it cannot be auto-resolved when the proposal is accepted or rejected.`,
+      );
+    }
+  } else {
+    if (t.proposalId) {
+      warnings.push(
+        `set_human_annotation_state: proposalId "${t.proposalId}" ignored for annotation "${card.id}" because state is "${t.state}" (only "proposed" tracks a pending proposal).`,
+      );
+    }
+    delete attrs[HUMAN_PENDING_PROPOSAL_ATTR];
+  }
+
+  const connectorPatch = parseStyle(buildHumanConnectorStyle(t.state));
+  for (const edge of findHumanConnectorHandles(handles, card)) {
+    edge.cell.attrs.style = mergeStyle(edge.cell.attrs.style, connectorPatch);
+  }
+  return warnings;
+}
+
+/**
+ * After accept/reject touched `proposalIds`, moves `proposed` cards whose
+ * pending proposal has no draft elements left: accept → resolved,
+ * reject → feedback (reply suffixed with HUMAN_DRAFT_REJECTED_SUFFIX).
+ * Returns true when any card changed.
+ */
+function settleProposedHumanAnnotations(
+  rootEl: XmlElementNode,
+  handles: CellHandle[],
+  proposalIds: Set<string>,
+  outcome: 'accepted' | 'rejected',
+  warnings: string[],
+): boolean {
+  let changed = false;
+  for (const pid of proposalIds) {
+    const remaining = handles.some(
+      (h) => isProposalHandle(h) && h.wrapper?.attrs.proposal_id === pid,
+    );
+    if (remaining) continue;
+    const cards = handles.filter(
+      (h) =>
+        h.wrapper?.attrs[HUMAN_PENDING_PROPOSAL_ATTR] === pid &&
+        h.wrapper.attrs.human_state === 'proposed' &&
+        isHumanAnnotationHandle(handles, h),
+    );
+    for (const card of cards) {
+      warnings.push(
+        ...transitionHumanAnnotation(
+          rootEl,
+          handles,
+          card,
+          outcome === 'accepted'
+            ? { state: 'resolved' }
+            : { state: 'feedback', replySuffix: HUMAN_DRAFT_REJECTED_SUFFIX },
+        ),
+      );
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 /**
@@ -1863,7 +2049,7 @@ export function applyGraphPatchToXml(
           );
 
         const trimmedText = annOp.text.trim();
-        const label = trimmedText || '双击输入意见…';
+        const label = trimmedText || HUMAN_ANNOTATION_PLACEHOLDER;
         const tag = annOp.tag?.trim() || HUMAN_OPINION_TAG;
         const author = annOp.author?.trim() || 'user';
 
@@ -1980,6 +2166,47 @@ export function applyGraphPatchToXml(
         break;
       }
 
+      case 'set_human_annotation_state': {
+        const stateOp: SetHumanAnnotationStateOp = op;
+        const card = handles.find((h) => h.id === stateOp.id);
+        if (!card) {
+          const elsewhere = pages.filter((p) => {
+            if (p.id === currentPage.id) return false;
+            const pageHandles = getCellHandles(p.rootEl);
+            return pageHandles.some(
+              (h) => h.id === stateOp.id && isHumanAnnotationHandle(pageHandles, h),
+            );
+          });
+          const hint =
+            elsewhere.length > 0
+              ? ` A human annotation "${stateOp.id}" exists on ${elsewhere
+                  .map((p) => `page "${p.id}" ("${p.name}")`)
+                  .join(', ')} — set pageId on the op or patch if you meant that page.`
+              : '';
+          warnings.push(
+            `set_human_annotation_state: annotation "${stateOp.id}" not found on page "${page.id}".${hint}`,
+          );
+          break;
+        }
+        if (!isHumanAnnotationHandle(handles, card)) {
+          warnings.push(
+            `set_human_annotation_state: "${stateOp.id}" is not a human annotation; left untouched.`,
+          );
+          break;
+        }
+        warnings.push(
+          ...transitionHumanAnnotation(page.rootEl, handles, card, {
+            state: stateOp.state,
+            agentReply: stateOp.agentReply,
+            agent: stateOp.agent,
+            proposalId: stateOp.proposalId,
+          }),
+        );
+        affectedPages.add(page.id);
+        appliedOps++;
+        break;
+      }
+
       case 'accept_proposal': {
         const acceptOp: AcceptProposalOp = op;
         const idFilter = acceptOp.ids ? new Set(acceptOp.ids) : undefined;
@@ -1997,8 +2224,10 @@ export function applyGraphPatchToXml(
           break;
         }
 
+        const acceptedProposalIds = new Set<string>();
         for (const h of targets) {
           const wrapper = promoteCellToObject(page.rootEl, h);
+          if (wrapper.attrs.proposal_id) acceptedProposalIds.add(wrapper.attrs.proposal_id);
           const isEdge = h.cell.attrs.edge === '1';
           const kind = wrapper.attrs.qbotdraw_kind;
           wrapper.attrs.status = 'confirmed';
@@ -2023,6 +2252,13 @@ export function applyGraphPatchToXml(
             }
           }
         }
+        settleProposedHumanAnnotations(
+          page.rootEl,
+          handles,
+          acceptedProposalIds,
+          'accepted',
+          warnings,
+        );
         affectedPages.add(page.id);
         appliedOps++;
         break;
@@ -2058,7 +2294,9 @@ export function applyGraphPatchToXml(
         }
 
         const removedNodeIds = new Set<string>();
+        const rejectedProposalIds = new Set<string>();
         for (const h of targets) {
+          if (h.wrapper?.attrs.proposal_id) rejectedProposalIds.add(h.wrapper.attrs.proposal_id);
           if (h.cell.attrs.vertex === '1') removedNodeIds.add(h.id);
           removeHandle(page.rootEl, handles, h.id);
         }
@@ -2078,6 +2316,13 @@ export function applyGraphPatchToXml(
           }
         }
 
+        settleProposedHumanAnnotations(
+          page.rootEl,
+          handles,
+          rejectedProposalIds,
+          'rejected',
+          warnings,
+        );
         affectedPages.add(page.id);
         appliedOps++;
         break;

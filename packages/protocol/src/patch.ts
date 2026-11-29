@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { NodeMetadataSchema } from './ir.js';
+import { HumanAnnotationStateSchema, NodeMetadataSchema } from './ir.js';
 
 /**
  * Deterministic GraphPatch DSL.
@@ -150,6 +150,30 @@ export const AddHumanAnnotationOpSchema = z.object({
 });
 export type AddHumanAnnotationOp = z.infer<typeof AddHumanAnnotationOpSchema>;
 
+export const SetHumanAnnotationStateOpSchema = z.object({
+  op: z.literal('set_human_annotation_state'),
+  pageId: z.string().min(1).optional(),
+  id: z.string().min(1).describe('id of the human annotation card (qbotdraw_kind=human_annotation)'),
+  state: HumanAnnotationStateSchema.describe(
+    'new card state: draft | sending | feedback | proposed (answered by a draft proposal awaiting accept/reject) | resolved',
+  ),
+  agentReply: z
+    .string()
+    .optional()
+    .describe(
+      'short answer shown on the card; whitespace collapsed and capped at 280 chars. Omitted with state draft/sending clears the old reply',
+    ),
+  agent: z.string().optional().describe('agent that answered the card (stored as reply_agent)'),
+  proposalId: z
+    .string()
+    .min(1)
+    .optional()
+    .describe(
+      'draft proposal answering the card (stored as pending_proposal); with state proposed, accepting/rejecting it resolves/reopens the card',
+    ),
+});
+export type SetHumanAnnotationStateOp = z.infer<typeof SetHumanAnnotationStateOpSchema>;
+
 export const AcceptProposalOpSchema = z.object({
   op: z.literal('accept_proposal'),
   pageId: z.string().min(1).optional(),
@@ -184,6 +208,7 @@ export const GraphPatchOpSchema = z.discriminatedUnion('op', [
   DeleteEdgeOpSchema,
   AddReviewNoteOpSchema,
   AddHumanAnnotationOpSchema,
+  SetHumanAnnotationStateOpSchema,
   AcceptProposalOpSchema,
   RejectProposalOpSchema,
   AddPageOpSchema,

@@ -209,7 +209,9 @@ timeout_secs = 60
 
 ---
 
-## MCP 工具清单（共 11 个）
+## MCP 工具清单（共 13 个）
+
+画布上的人类意见卡片状态：`draft → sending → feedback | proposed | resolved`（`proposed` 在草稿被接受后变为 `resolved`，被驳回后回到 `feedback`）；`propose_patch` / `apply_patch` 不允许创建或改写人类意见卡片。
 
 | 工具名 | `readOnlyHint` | 说明 |
 | :--- | :---: | :--- |
@@ -217,12 +219,14 @@ timeout_secs = 60
 | `get_selection_context` | `true` | 获取当前选中节点/连线 + 一跳邻居 + `<object>` 元数据 |
 | `list_pages` | `true` | 列出所有 `<diagram>` 页面及其节点/连线/图层统计 |
 | `get_review_notes` | `true` | 读取已有评审批注（可按页面或 Agent 过滤） |
+| `list_human_annotations` | `true` | 列出页面上人类钉在画布上的意见卡片（默认只列待处理的 `draft` + `feedback`，也可 `all` 或指定单一状态），并给出整页计数 |
 | `export_canvas_image` | `true` | 返回已连接 Draw.io 前端的真实渲染图（PNG 或 SVG，`renderer: drawio`）；无前端应答时回退为 Bridge 渲染的简化 SVG 预览（`renderer: bridge-preview`） |
 | `propose_patch` | `false` | 强制以虚线草稿模式（`draft`）应用 `GraphPatch`（建议填写 `patch.summary` 说明改图目的） |
 | `apply_patch` | `false` | 以确认态应用 `GraphPatch`（`mode` 默认 `direct`；如结构修改或新增对比页面） |
 | `add_review_note` | `false` | 向独立批注图层 `layer-review-<agent>` 写入带严重级别的评审意见 |
 | `accept_proposal` | `false` | 将指定 `proposalId` 或单元 ID 的草稿提案转正为 `status="confirmed"` |
 | `reject_proposal` | `false` | 安全删除草稿提案元素，绝不影响已确认的正式元素 |
+| `reply_human_annotation` | `false` | 回复一张人类意见卡片并设置状态：`feedback`（默认）、`resolved`，或 `proposed` + `proposalId`（草稿被接受后自动 resolved，被驳回后回到 feedback） |
 | `highlight_cells` | `false` | 在已连接的前端画布上高亮已存在的节点和连线（报告缺失 id；空调用清除高亮） |
 
 ---

@@ -619,7 +619,7 @@ describe('BridgeServer E2E unified auto chat via LocalCliAdapter', () => {
     expect(built.promptText).toContain('HUMAN_OPINION');
   });
 
-  it('serves GET /api/config, PreConfig.js / PostConfig.js plugin injection, and resolves/feedbacks annotationId turns', async () => {
+  it('serves GET /api/config, PreConfig.js / PostConfig.js plugin injection, and feedbacks/proposes annotationId turns', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qbotdraw-drawio-web-'));
     tempDirs.push(dir);
     fs.mkdirSync(path.join(dir, 'js'), { recursive: true });
@@ -714,7 +714,7 @@ describe('BridgeServer E2E unified auto chat via LocalCliAdapter', () => {
       expect(annNode.metadata.human_state).toBe('feedback');
       expect(annNode.metadata.agent_reply).toContain('QPS');
 
-      // 2. Patch response marks annotation as resolved
+      // 2. A draft proposal answers the card: proposed until the human accepts it
       await callRpc(3, RPC_METHODS.CHAT_SEND, {
         requestId: 'r-res',
         prompt: '直接帮我加限流草稿',
@@ -722,8 +722,9 @@ describe('BridgeServer E2E unified auto chat via LocalCliAdapter', () => {
         annotationId: 'h-1',
       });
       annNode = bridge.store.getSnapshot().pages[0]!.nodes.find((n) => n.id === 'h-1')!;
-      expect(annNode.metadata.human_state).toBe('resolved');
-      expect(annNode.style).toContain('#16a34a');
+      expect(annNode.metadata.human_state).toBe('proposed');
+      expect(annNode.metadata.extra?.pending_proposal).toBe('p-resize');
+      expect(annNode.style).toContain('#0284c7');
 
       ws.close();
     } finally {

@@ -212,18 +212,22 @@ Enable `mcp.qbotdraw.*` on the desired bots in `qbot`. Read-only tools carry `an
 
 ## MCP Tools Reference
 
+13 tools. Human opinion cards pinned on the canvas move `draft → sending → feedback | proposed | resolved` (`proposed → resolved` on accept, `→ feedback` on reject); `propose_patch` / `apply_patch` refuse to create or restyle them.
+
 | Tool | `readOnlyHint` | Purpose |
 | :--- | :---: | :--- |
 | `get_canvas_snapshot` | `true` | Return the parsed IR and plain-text Markdown summary of one page (or `allPages`), a page index, and optional uncompressed XML |
 | `get_selection_context` | `true` | Return currently selected nodes/edges + 1-hop neighbors + `<object>` metadata |
 | `list_pages` | `true` | List all `<diagram>` pages with node/edge/layer counts |
 | `get_review_notes` | `true` | Read existing review notes, optionally filtered by page or agent |
+| `list_human_annotations` | `true` | List the human's opinion cards on a page (default: open = `draft` + `feedback`; or `all` / one state) with whole-page counts |
 | `export_canvas_image` | `true` | Return the connected Draw.io frontend's real render of a page (PNG or SVG, `renderer: drawio`); falls back to a simplified Bridge-rendered SVG preview (`renderer: bridge-preview`) when no frontend answers |
 | `propose_patch` | `false` | Apply a non-destructive `GraphPatch` forced into `draft` mode (with `patch.summary` purpose) |
 | `apply_patch` | `false` | Apply a `GraphPatch` as confirmed elements (`mode` defaults to `direct`; e.g. structural edits or `add_page`) |
 | `add_review_note` | `false` | Attach a severity-tagged review note & connector on `layer-review-<agent>` |
 | `accept_proposal` | `false` | Promote draft nodes/edges (by `proposalId` or `ids`) to `status="confirmed"` |
 | `reject_proposal` | `false` | Remove draft proposal cells safely without touching confirmed elements |
+| `reply_human_annotation` | `false` | Answer a human opinion card and set its state: `feedback` (default), `resolved`, or `proposed` + `proposalId` (resolves on accept, back to feedback on reject) |
 | `highlight_cells` | `false` | Highlight existing nodes/edges on live connected canvas frontends (missing ids reported; empty call clears) |
 
 ---

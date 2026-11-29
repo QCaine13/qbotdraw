@@ -15,11 +15,19 @@ import {
   encodeXmlAttr,
   EmbedPluginMessage,
   EmbedPluginMessageSchema,
+  getHumanAnnotationTheme,
   HUMAN_ANNOTATION_KIND,
+  HUMAN_ANNOTATION_PLACEHOLDER,
+  HUMAN_ANNOTATION_REPLY_MAX_CHARS,
   HUMAN_LAYER_ID,
   HUMAN_LAYER_NAME,
   HUMAN_OPINION_TAG,
+  HUMAN_PENDING_PROPOSAL_ATTR,
+  HUMAN_PROPOSED_THEME,
+  HUMAN_REPLY_AGENT_ATTR,
   HumanAnnotationState,
+  mergeStyle,
+  parseStyle,
   RPC_METHODS,
 } from '@qbotdraw/protocol';
 import {
@@ -226,6 +234,19 @@ export interface InstalledDrawioPlugin {
 }
 
 const DEFAULT_BRIDGE_WS_URL = 'ws://127.0.0.1:17734/ws';
+
+/**
+ * How long a card may stay `sending` (as seen by this plugin instance) before
+ * the overlay treats the request as lost and offers a resend.
+ */
+export const HUMAN_SENDING_STALE_MS = 120_000;
+
+/** Same normalisation the protocol applies to `agent_reply` (collapse whitespace, cap length). */
+function normalizeAgentReply(raw: string, max = HUMAN_ANNOTATION_REPLY_MAX_CHARS): string {
+  const collapsed = raw.replace(/\s+/g, ' ').trim();
+  if (collapsed.length <= max) return collapsed;
+  return `${collapsed.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
+}
 
 function getGlobalValue<T>(key: string): T | undefined {
   return (globalThis as Record<string, unknown>)[key] as T | undefined;
@@ -592,6 +613,14 @@ export function installQbotDrawPlugin(
   let highlightTooltip: string | undefined;
   const activeOverlays = new Map<string, { cell: MxCellLike; overlay: unknown }>();
   const lastKnownLabels = new Map<string, string>();
+  /**
+   * In-memory note id → time this plugin instance saw the card go `sending`
+   * (via its own send button or a host `update_annotation_state`). A `sending`
+   * card missing here (plugin reloaded / Bridge restarted) or older than
+   * HUMAN_SENDING_STALE_MS is shown as stale with a resend button.
+   */
+  const sendingSince = new Map<string, number>();
+  let staleTimer: ReturnType<typeof setTimeout> | null = null;
   let overlaySyncScheduled = false;
   let disposed = false;
 
@@ -857,36 +886,79 @@ export function installQbotDrawPlugin(
     return fallback && !edges.length ? fallback : undefined;
   }
 
+  /**
+   * Writes a set of wrapper attributes in one model change. Uses
+   * `model.setValue` with a cloned `<object>` when Draw.io provides it (so the
+   * change is undoable and reaches autosave even when the style is unchanged),
+   * otherwise mutates the value in place (tests / plain-object values).
+   */
+  function writeCellAttrs(cell: MxCellLike, attrs: Record<string, string | undefined>): void {
+    const value = cell.value as { cloneNode?: (deep: boolean) => unknown } | null | undefined;
+    if (
+      typeof graph.model.setValue === 'function' &&
+      value &&
+      typeof value === 'object' &&
+      typeof value.cloneNode === 'function'
+    ) {
+      const clone = value.cloneNode(true);
+      const probe: MxCellLike = { id: cell.id, value: clone };
+      for (const [k, v] of Object.entries(attrs)) setCellAttr(probe, k, v);
+      graph.model.setValue(cell, clone);
+      return;
+    }
+    for (const [k, v] of Object.entries(attrs)) setCellAttr(cell, k, v);
+  }
+
+  function setCellStyleInModel(cell: MxCellLike, style: string): void {
+    if (typeof graph.model.setStyle === 'function') {
+      graph.model.setStyle(cell, style);
+    } else {
+      cell.style = style;
+    }
+  }
+
+  /**
+   * Local mirror of the protocol's `set_human_annotation_state` op so the canvas
+   * path and the XML patch path cannot drift: merges the state theme into the
+   * card and connector styles (keeping unrelated / user keys), normalises the
+   * reply, clears `agent_reply` when moving to `draft` / `sending` without a new
+   * reply, records `reply_agent`, and drops `pending_proposal` when leaving
+   * `proposed`.
+   */
   function updateAnnotationStateInModel(
     noteId: string,
     nextState: HumanAnnotationState,
     agentReply?: string,
+    agentName?: string,
   ): boolean {
     const cell = graph.model.getCell(noteId);
     if (!cell) return false;
-    const nextStyle = buildHumanAnnotationStyle(nextState);
-    const nextEdgeStyle = buildHumanConnectorStyle(nextState);
+    const cardPatch = parseStyle(buildHumanAnnotationStyle(nextState));
+    const edgePatch = parseStyle(buildHumanConnectorStyle(nextState));
     const attached = resolveAttachedHumanEdges(cell);
+
+    const attrs: Record<string, string | undefined> = { human_state: nextState };
+    if (agentReply !== undefined) {
+      attrs.agent_reply = normalizeAgentReply(agentReply) || undefined;
+    } else if (nextState === 'draft' || nextState === 'sending') {
+      attrs.agent_reply = undefined;
+    }
+    const agent = agentName?.trim();
+    if (agent) attrs[HUMAN_REPLY_AGENT_ATTR] = agent;
+    if (nextState !== 'proposed') attrs[HUMAN_PENDING_PROPOSAL_ATTR] = undefined;
+
+    if (nextState === 'sending') {
+      if (!sendingSince.has(noteId)) sendingSince.set(noteId, Date.now());
+    } else {
+      sendingSince.delete(noteId);
+    }
 
     graph.model.beginUpdate?.();
     try {
-      setCellAttr(cell, 'human_state', nextState);
-      if (agentReply !== undefined) {
-        setCellAttr(cell, 'agent_reply', agentReply);
-      } else if (nextState === 'draft') {
-        setCellAttr(cell, 'agent_reply', undefined);
-      }
-      if (typeof graph.model.setStyle === 'function') {
-        graph.model.setStyle(cell, nextStyle);
-      } else {
-        cell.style = nextStyle;
-      }
+      writeCellAttrs(cell, attrs);
+      setCellStyleInModel(cell, mergeStyle(cell.style, cardPatch));
       for (const edge of attached) {
-        if (typeof graph.model.setStyle === 'function') {
-          graph.model.setStyle(edge, nextEdgeStyle);
-        } else {
-          edge.style = nextEdgeStyle;
-        }
+        setCellStyleInModel(edge, mergeStyle(edge.style, edgePatch));
       }
     } finally {
       graph.model.endUpdate?.();
@@ -1059,7 +1131,7 @@ export function installQbotDrawPlugin(
     graph.stopEditing?.(false);
 
     const text = cleanHumanAnnotationLabel(getCellRawLabel(cell));
-    if (!text || text === '双击输入意见…') {
+    if (!text || text === HUMAN_ANNOTATION_PLACEHOLDER) {
       if (typeof graph.setSelectionCell === 'function') {
         graph.setSelectionCell(cell);
       } else {
@@ -1070,6 +1142,8 @@ export function installQbotDrawPlugin(
     }
 
     lastKnownLabels.set(noteId, getCellRawLabel(cell));
+    // A resend of a stale card restarts its in-flight clock.
+    sendingSince.delete(noteId);
     updateAnnotationStateInModel(noteId, 'sending');
 
     const targetId = resolveBoundTargetId(cell);
@@ -1157,6 +1231,31 @@ export function installQbotDrawPlugin(
           background: #16a34a;
           color: #ffffff;
         }
+        .qbotdraw-card-badge.proposed {
+          background: ${HUMAN_PROPOSED_THEME.stroke};
+          color: #ffffff;
+        }
+        .qbotdraw-card-badge.stale {
+          background: rgba(220, 38, 38, 0.12);
+          color: #991b1b;
+          border: 1px solid rgba(220, 38, 38, 0.45);
+        }
+        .qbotdraw-card-link {
+          pointer-events: auto;
+          border: 0;
+          background: transparent;
+          color: #14532d;
+          font-size: 10px;
+          font-weight: 600;
+          line-height: 1.15;
+          padding: 2px 4px;
+          cursor: pointer;
+          white-space: nowrap;
+          text-decoration: underline;
+        }
+        .qbotdraw-card-link:hover {
+          color: #16a34a;
+        }
         .qbotdraw-card-del {
           pointer-events: auto;
           border: 0;
@@ -1201,7 +1300,76 @@ export function installQbotDrawPlugin(
     graph.container.appendChild(overlayRoot);
   }
 
+  /**
+   * Drops in-flight entries for cards that are gone or no longer `sending` and
+   * re-arms a single timer for the earliest live card's stale deadline so the
+   * overlay flips to "resend" without waiting for another model change.
+   */
+  function reconcileSendingCards(now: number): void {
+    for (const id of Array.from(sendingSince.keys())) {
+      const cell = graph.model.getCell(id);
+      if (!cell || getCellAttr(cell, 'human_state') !== 'sending') sendingSince.delete(id);
+    }
+    if (staleTimer !== null) {
+      clearTimeout(staleTimer);
+      staleTimer = null;
+    }
+    if (disposed) return;
+    let earliest = Infinity;
+    for (const started of sendingSince.values()) {
+      const deadline = started + HUMAN_SENDING_STALE_MS;
+      if (deadline > now && deadline < earliest) earliest = deadline;
+    }
+    if (earliest !== Infinity) {
+      staleTimer = setTimeout(() => {
+        staleTimer = null;
+        syncHumanOverlaysNow();
+      }, Math.max(0, earliest - now));
+    }
+  }
+
+  function isStaleSending(noteId: string, now: number): boolean {
+    const started = sendingSince.get(noteId);
+    return started === undefined || now - started >= HUMAN_SENDING_STALE_MS;
+  }
+
+  function createOverlayButton(
+    doc: Document,
+    className: string,
+    dataAttr: string,
+    noteId: string,
+    text: string,
+    onClick: () => void,
+    title?: string,
+  ): HTMLButtonElement {
+    const btn = doc.createElement('button');
+    btn.type = 'button';
+    btn.className = className;
+    btn.setAttribute(dataAttr, noteId);
+    btn.textContent = text;
+    if (title) btn.title = title;
+    // Never let overlay controls start a canvas drag / rubber-band selection.
+    const stop = (ev: Event) => ev.stopPropagation();
+    btn.addEventListener('pointerdown', stop);
+    btn.addEventListener('mousedown', stop);
+    btn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      onClick();
+    });
+    return btn;
+  }
+
+  function createBadge(doc: Document, variant: string, text: string): HTMLSpanElement {
+    const badge = doc.createElement('span');
+    badge.className = `qbotdraw-card-badge ${variant}`;
+    badge.textContent = text;
+    return badge;
+  }
+
   function syncHumanOverlaysNow(): void {
+    const now = Date.now();
+    reconcileSendingCards(now);
     if (disposed || !overlayRoot || !containerDoc) return;
     overlayRoot.innerHTML = '';
 
@@ -1214,72 +1382,93 @@ export function installQbotDrawPlugin(
 
       const humanState = (getCellAttr(cell, 'human_state') as HumanAnnotationState | undefined) ?? 'draft';
       const agentReply = getCellAttr(cell, 'agent_reply') ?? '';
+      const replyAgent = getCellAttr(cell, HUMAN_REPLY_AGENT_ATTR)?.trim() ?? '';
       const scale = graph.view?.scale ?? 1;
       const showCompact = scale >= 0.4;
       if (!showCompact) continue;
 
+      const noteId = cell.id;
+      const stale = humanState === 'sending' && isStaleSending(noteId, now);
       const footer = containerDoc.createElement('div');
       footer.className = 'qbotdraw-card-footer';
-      footer.setAttribute('data-qbotdraw-note-id', cell.id);
+      footer.setAttribute('data-qbotdraw-note-id', noteId);
+      footer.setAttribute('data-qbotdraw-state', stale ? 'sending-stale' : humanState);
       footer.style.left = `${Math.round(state.x)}px`;
       footer.style.top = `${Math.round(state.y + state.height - 26)}px`;
       footer.style.width = `${Math.round(state.width)}px`;
 
-      if (humanState === 'sending') {
-        const badge = containerDoc.createElement('span');
-        badge.className = 'qbotdraw-card-badge sending';
-        badge.textContent = '⏳ Agent 处理中…';
-        footer.appendChild(badge);
-      } else if (humanState === 'resolved') {
-        const badge = containerDoc.createElement('span');
-        badge.className = 'qbotdraw-card-badge resolved';
-        badge.textContent = '✓ 已调整';
-        footer.appendChild(badge);
-      } else {
-        const sendBtn = containerDoc.createElement('button');
-        sendBtn.type = 'button';
-        sendBtn.className = 'qbotdraw-card-btn';
-        sendBtn.setAttribute('data-qbotdraw-send', cell.id);
-        sendBtn.textContent = '✦ 发给 Agent';
-        const stop = (ev: Event) => ev.stopPropagation();
-        sendBtn.addEventListener('pointerdown', stop);
-        sendBtn.addEventListener('mousedown', stop);
-        sendBtn.addEventListener('click', (ev) => {
-          ev.preventDefault();
-          ev.stopPropagation();
-          sendHumanAnnotation(cell.id);
+      const sendButton = (label: string, dataAttr = 'data-qbotdraw-send') =>
+        createOverlayButton(containerDoc, 'qbotdraw-card-btn', dataAttr, noteId, label, () => {
+          sendHumanAnnotation(noteId);
         });
-        footer.appendChild(sendBtn);
+
+      let showDelete = true;
+      let showReply = false;
+      if (humanState === 'sending' && !stale) {
+        footer.appendChild(createBadge(containerDoc, 'sending', '⏳ Agent 处理中…'));
+        showDelete = false;
+      } else if (humanState === 'sending') {
+        footer.appendChild(createBadge(containerDoc, 'stale', '⚠ 上次发送未完成'));
+        footer.appendChild(sendButton('重发', 'data-qbotdraw-resend'));
+      } else if (humanState === 'resolved') {
+        footer.appendChild(createBadge(containerDoc, 'resolved', '✓ 已调整'));
+        footer.appendChild(
+          createOverlayButton(
+            containerDoc,
+            'qbotdraw-card-link',
+            'data-qbotdraw-reopen',
+            noteId,
+            '↺ 重新打开',
+            () => {
+              updateAnnotationStateInModel(noteId, 'draft');
+            },
+            '重新打开此标注，可修改后再次发给 Agent',
+          ),
+        );
+        showReply = true;
+      } else if (humanState === 'proposed') {
+        footer.appendChild(createBadge(containerDoc, 'proposed', '📝 草稿待确认'));
+        showReply = true;
+      } else {
+        footer.appendChild(sendButton('✦ 发给 Agent'));
+        showReply = humanState === 'feedback';
       }
 
-      if (humanState !== 'sending') {
-        const delBtn = containerDoc.createElement('button');
-        delBtn.type = 'button';
-        delBtn.className = 'qbotdraw-card-del';
-        delBtn.setAttribute('data-qbotdraw-delete', cell.id);
-        delBtn.title = '删除标注';
-        delBtn.textContent = '✕';
-        const stop = (ev: Event) => ev.stopPropagation();
-        delBtn.addEventListener('pointerdown', stop);
-        delBtn.addEventListener('mousedown', stop);
-        delBtn.addEventListener('click', (ev) => {
-          ev.preventDefault();
-          ev.stopPropagation();
-          deleteAnnotationInModel(cell.id);
-        });
-        footer.appendChild(delBtn);
+      if (showDelete) {
+        footer.appendChild(
+          createOverlayButton(
+            containerDoc,
+            'qbotdraw-card-del',
+            'data-qbotdraw-delete',
+            noteId,
+            '✕',
+            () => {
+              deleteAnnotationInModel(noteId);
+            },
+            '删除标注',
+          ),
+        );
       }
 
       overlayRoot.appendChild(footer);
 
-      if (humanState === 'feedback' && agentReply) {
+      if (showReply && agentReply) {
         const fb = containerDoc.createElement('div');
-        fb.className = 'qbotdraw-card-feedback';
-        fb.setAttribute('data-qbotdraw-feedback', cell.id);
+        fb.className = `qbotdraw-card-feedback ${humanState}`;
+        fb.setAttribute('data-qbotdraw-feedback', noteId);
         fb.style.left = `${Math.round(state.x)}px`;
         fb.style.top = `${Math.round(state.y + state.height + 4)}px`;
         fb.style.width = `${Math.round(Math.max(state.width, 230))}px`;
-        fb.textContent = `🤖 ${agentReply}`;
+        const theme = getHumanAnnotationTheme(humanState);
+        if (humanState !== 'feedback') {
+          fb.style.borderColor = theme.stroke;
+          fb.style.color = theme.font;
+          fb.style.background = theme.fill;
+        }
+        fb.textContent = replyAgent ? `🤖 ${replyAgent}：${agentReply}` : `🤖 ${agentReply}`;
+        const stop = (ev: Event) => ev.stopPropagation();
+        fb.addEventListener('pointerdown', stop);
+        fb.addEventListener('mousedown', stop);
         overlayRoot.appendChild(fb);
       }
     }
@@ -1454,7 +1643,12 @@ export function installQbotDrawPlugin(
         handleAnnotateDragCancel();
         break;
       case 'qbotdraw:update_annotation_state':
-        updateAnnotationStateInModel(parsed.noteId, parsed.state, parsed.agentReply);
+        updateAnnotationStateInModel(
+          parsed.noteId,
+          parsed.state,
+          parsed.agentReply,
+          parsed.agentName,
+        );
         break;
       case 'qbotdraw:delete_annotation':
         deleteAnnotationInModel(parsed.noteId);
@@ -1502,7 +1696,12 @@ export function installQbotDrawPlugin(
         const currLabel = getCellRawLabel(cell);
         const prevLabel = lastKnownLabels.get(cell.id);
         const hState = getCellAttr(cell, 'human_state');
-        if (prevLabel !== undefined && prevLabel !== currLabel && hState === 'resolved') {
+        // Editing an answered card's text re-opens it (`feedback` stays `feedback`).
+        if (
+          prevLabel !== undefined &&
+          prevLabel !== currLabel &&
+          (hState === 'resolved' || hState === 'proposed')
+        ) {
           lastKnownLabels.set(cell.id, currLabel);
           resettingResolved = true;
           try {
@@ -1566,6 +1765,11 @@ export function installQbotDrawPlugin(
     syncHumanOverlaysNow,
     dispose() {
       disposed = true;
+      if (staleTimer !== null) {
+        clearTimeout(staleTimer);
+        staleTimer = null;
+      }
+      sendingSince.clear();
       clearHighlights();
       setDragHoverCell(null);
       graph.getCellStyle = originalGetCellStyle;

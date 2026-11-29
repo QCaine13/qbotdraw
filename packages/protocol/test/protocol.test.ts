@@ -498,7 +498,7 @@ describe('WebSocket JSON-RPC schemas & helpers', () => {
     expect(freeArrow.target).toBe('');
 
     const llmText = formatSnapshotForLlm(withAnnotations.snapshot);
-    expect(llmText).toContain('Human Opinions / User Annotations (2)');
+    expect(llmText).toContain('Human Opinions / User Annotations (2 total, 2 open)');
     expect(llmText).toContain('points to [n-gw] "IM Gateway"');
     expect(llmText).toContain('这里需要加连接限流');
     expect(llmText).toContain('HUMAN_OPINION');

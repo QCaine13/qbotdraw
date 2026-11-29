@@ -83,7 +83,7 @@ describe('MCP Streamable HTTP & Stdio Server', () => {
     );
     expect(notif.status).toBe(202);
 
-    // tools/list verifies all 11 tools and readOnlyHint annotations
+    // tools/list verifies all 13 tools and readOnlyHint annotations
     const list = await postMcp(
       addr.mcpUrl,
       { jsonrpc: '2.0', id: 2, method: 'tools/list' },

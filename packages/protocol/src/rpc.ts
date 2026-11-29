@@ -237,6 +237,12 @@ export const ChatSendParamsSchema = z.object({
   xml: z.string().optional(),
   threadId: z.string().optional(),
   annotationId: z.string().optional(),
+  /**
+   * Several human annotation cards answered by this one chat turn (the
+   * "send all open annotations" action). The Bridge applies the outcome to
+   * every listed card. `annotationId` remains the single-card form.
+   */
+  annotationIds: z.array(z.string().min(1)).max(50).optional(),
   history: z.array(ChatHistoryItemSchema).max(20).optional(),
 });
 export type ChatSendParams = z.infer<typeof ChatSendParamsSchema>;
@@ -394,6 +400,7 @@ export const ChatCompleteEventSchema = z.object({
   requestId: z.string().min(1),
   threadId: z.string().optional(),
   annotationId: z.string().optional(),
+  annotationIds: z.array(z.string().min(1)).max(50).optional(),
   text: z.string(),
   agent: z.string().optional(),
   model: z.string().optional(),
@@ -408,6 +415,7 @@ export type ChatCompleteEvent = z.infer<typeof ChatCompleteEventSchema>;
 export const ChatErrorEventSchema = z.object({
   requestId: z.string().min(1),
   annotationId: z.string().optional(),
+  annotationIds: z.array(z.string().min(1)).max(50).optional(),
   code: z.string(),
   message: z.string(),
   agent: z.string().optional(),

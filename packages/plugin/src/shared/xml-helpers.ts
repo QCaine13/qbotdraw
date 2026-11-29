@@ -9,7 +9,10 @@ import {
   GraphNode,
   GraphPage,
   HumanAnnotationState,
+  HUMAN_ANNOTATION_PLACEHOLDER,
   HUMAN_OPINION_TAG,
+  isHumanAnnotationOpen,
+  listHumanAnnotationInfos,
   parseXml,
   serializeCanvasSnapshot,
   serializeXml,
@@ -199,7 +202,10 @@ export function listReviewLayers(
 
 export interface HumanAnnotationSummary {
   id: string;
+  /** Cleaned display text; the placeholder (`双击输入意见…`) for an empty card. */
   text: string;
+  /** True when the card holds no opinion yet (empty or placeholder label). */
+  isEmpty: boolean;
   rawLabel: string;
   targetId?: string;
   targetLabel?: string;
@@ -207,56 +213,63 @@ export interface HumanAnnotationSummary {
   author: string;
   humanState: HumanAnnotationState;
   agentReply?: string;
+  /** Agent that last answered the card (wrapper attr `reply_agent`). */
+  replyAgent?: string;
+  /** Draft proposal answering a `proposed` card (wrapper attr `pending_proposal`). */
+  pendingProposalId?: string;
 }
 
+/**
+ * Lists every human annotation card on a page (document order, empty cards
+ * included) for the Workbench UI. Text clean-up and state/metadata reading come
+ * from `listHumanAnnotationInfos` in `@qbotdraw/protocol` so the sidebar and the
+ * agent prompt context can never disagree.
+ */
 export function listHumanAnnotations(
   snapshot: CanvasSnapshot | null,
   pageId?: string,
 ): HumanAnnotationSummary[] {
   const page = getActivePage(snapshot, pageId);
-  if (!page) return [];
+  if (!snapshot || !page) return [];
 
   const nodeById = new Map(page.nodes.map((n) => [n.id, n]));
-  return page.nodes
-    .filter((n) => n.isHumanAnnotation)
-    .map((n) => {
-      const normalized = n.label
-        .replace(/<br\s*\/?>/gi, '\n')
-        .replace(/<\/(?:div|p|li|h[1-6])>/gi, '\n')
-        .replace(/<[^>]*>/g, '')
-        .replace(/&nbsp;/gi, ' ')
-        .replace(/&amp;/gi, '&')
-        .replace(/&lt;/gi, '<')
-        .replace(/&gt;/gi, '>')
-        .replace(/&quot;/gi, '"')
-        .replace(/&#39;/gi, "'")
-        .replace(/\u00a0/g, ' ');
-      const allLines = normalized
-        .split(/\r?\n/)
-        .map((line) => line.replace(/\s+/g, ' ').trim())
-        .filter((line) => line.length > 0)
-        .join(' ');
-      const text =
-        allLines.replace(/^💬\s*(?:\[用户意见\])?\s*/i, '').trim() ||
-        allLines ||
-        '双击输入意见…';
-      const targetId = n.metadata.target_id;
-      const targetNode = targetId ? nodeById.get(targetId) : undefined;
+  return listHumanAnnotationInfos(snapshot, { pageId: page.id, includeEmpty: true }).map(
+    (info) => {
+      const node = nodeById.get(info.id);
+      const targetNode = info.targetId ? nodeById.get(info.targetId) : undefined;
       const targetLabel = targetNode
         ? stripHtmlForDisplay(targetNode.label || targetNode.id, 28) || targetNode.id
-        : targetId;
+        : info.targetId;
       return {
-        id: n.id,
-        text,
-        rawLabel: n.label,
-        ...(targetId ? { targetId } : {}),
+        id: info.id,
+        text: info.isEmpty ? HUMAN_ANNOTATION_PLACEHOLDER : info.text,
+        isEmpty: info.isEmpty,
+        rawLabel: node?.label ?? '',
+        ...(info.targetId ? { targetId: info.targetId } : {}),
         ...(targetLabel ? { targetLabel } : {}),
-        tag: n.metadata.tags?.[0] ?? HUMAN_OPINION_TAG,
-        author: n.metadata.owner ?? 'user',
-        humanState: n.metadata.human_state ?? 'draft',
-        ...(n.metadata.agent_reply ? { agentReply: n.metadata.agent_reply } : {}),
+        tag: info.tags[0] ?? HUMAN_OPINION_TAG,
+        author: info.owner,
+        humanState: info.state,
+        ...(info.agentReply ? { agentReply: info.agentReply } : {}),
+        ...(info.replyAgent ? { replyAgent: info.replyAgent } : {}),
+        ...(info.pendingProposalId ? { pendingProposalId: info.pendingProposalId } : {}),
       };
-    });
+    },
+  );
+}
+
+/** Open (`draft` / `feedback`) cards first, each group keeping document order. */
+export function sortHumanAnnotationsOpenFirst(
+  items: readonly HumanAnnotationSummary[],
+): HumanAnnotationSummary[] {
+  const open = items.filter((i) => isHumanAnnotationOpen(i.humanState));
+  const closed = items.filter((i) => !isHumanAnnotationOpen(i.humanState));
+  return [...open, ...closed];
+}
+
+/** Non-empty cards still waiting for an agent (`draft` / `feedback`). */
+export function countOpenHumanAnnotations(items: readonly HumanAnnotationSummary[]): number {
+  return items.filter((i) => !i.isEmpty && isHumanAnnotationOpen(i.humanState)).length;
 }
 
 function getPageRootElement(docRoot: XmlElementNode, pageId?: string): XmlElementNode | null {

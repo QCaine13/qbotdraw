@@ -3,6 +3,8 @@
  * styling, and per-agent color palettes for non-destructive review layers.
  */
 
+import type { HumanAnnotationState } from './ir.js';
+
 export interface StyleEntry {
   key: string;
   value?: string;
@@ -271,10 +273,25 @@ export const HUMAN_RESOLVED_THEME: AgentColorTheme = {
   font: '#14532d',
 };
 
-export function buildHumanAnnotationStyle(
-  state: 'draft' | 'sending' | 'feedback' | 'resolved' = 'draft',
-): string {
-  const theme = state === 'resolved' ? HUMAN_RESOLVED_THEME : HUMAN_ANNOTATION_THEME;
+/**
+ * Calm sky-blue theme for cards answered by a draft proposal awaiting
+ * accept/reject (distinct from the amber draft/feedback and green resolved
+ * themes, and from every agent review palette).
+ */
+export const HUMAN_PROPOSED_THEME: AgentColorTheme = {
+  fill: '#e0f2fe',
+  stroke: '#0284c7',
+  font: '#0c4a6e',
+};
+
+export function getHumanAnnotationTheme(state: HumanAnnotationState = 'draft'): AgentColorTheme {
+  if (state === 'resolved') return HUMAN_RESOLVED_THEME;
+  if (state === 'proposed') return HUMAN_PROPOSED_THEME;
+  return HUMAN_ANNOTATION_THEME;
+}
+
+export function buildHumanAnnotationStyle(state: HumanAnnotationState = 'draft'): string {
+  const theme = getHumanAnnotationTheme(state);
   return serializeStyle({
     rounded: '1',
     whiteSpace: 'wrap',
@@ -291,10 +308,8 @@ export function buildHumanAnnotationStyle(
   });
 }
 
-export function buildHumanConnectorStyle(
-  state: 'draft' | 'sending' | 'feedback' | 'resolved' = 'draft',
-): string {
-  const theme = state === 'resolved' ? HUMAN_RESOLVED_THEME : HUMAN_ANNOTATION_THEME;
+export function buildHumanConnectorStyle(state: HumanAnnotationState = 'draft'): string {
+  const theme = getHumanAnnotationTheme(state);
   return serializeStyle({
     endArrow: 'block',
     endFill: '1',

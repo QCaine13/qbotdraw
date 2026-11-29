@@ -6,8 +6,6 @@ import { WebSocket, WebSocketServer } from 'ws';
 import {
   AgentTarget,
   BridgeStatusEvent,
-  buildHumanAnnotationStyle,
-  buildHumanConnectorStyle,
   CanvasApplyPatchParamsSchema,
   CanvasExportFormat,
   CanvasExportParams,
@@ -28,6 +26,9 @@ import {
   GraphPatch,
   GraphPatchSchema,
   HelloParamsSchema,
+  HumanAnnotationState,
+  MCP_AGENT_FORBIDDEN_PATCH_OPS,
+  listHumanAnnotationInfos,
   makeRpcError,
   makeRpcNotification,
   makeRpcRequest,
@@ -61,7 +62,12 @@ import {
   buildUnifiedTurnPrompt,
   parseUnifiedActionResponse,
 } from './adapters/unified-action.js';
-import { CanvasStore, CanvasStoreOptions, suggestSaveAsPath } from './canvas-store.js';
+import {
+  ApplyPatchOutcome,
+  CanvasStore,
+  CanvasStoreOptions,
+  suggestSaveAsPath,
+} from './canvas-store.js';
 import {
   resolveDefaultThreadStorePath,
   ThreadStore,
@@ -113,6 +119,29 @@ interface PendingClientRequest {
   resolve: (result: unknown) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+}
+
+/** Card state an agent turn leaves a human annotation in. */
+type AnnotationTurnState = Extract<HumanAnnotationState, 'feedback' | 'resolved' | 'proposed'>;
+
+interface AnnotationTurnOutcome {
+  state: AnnotationTurnState;
+  reply: string;
+  agent?: string;
+  /** Draft proposal answering the card (only with `proposed`). */
+  proposalId?: string;
+  /** Page hint: the page the turn worked on. */
+  pageId?: string;
+}
+
+/** `[...annotationIds, annotationId]`, de-duplicated, empty ids dropped. */
+function collectAnnotationIds(params: { annotationId?: unknown; annotationIds?: unknown }): string[] {
+  const ids: string[] = [];
+  if (Array.isArray(params.annotationIds)) {
+    for (const id of params.annotationIds) if (typeof id === 'string' && id) ids.push(id);
+  }
+  if (typeof params.annotationId === 'string' && params.annotationId) ids.push(params.annotationId);
+  return Array.from(new Set(ids));
 }
 
 /** Frontend modes that embed a real Draw.io editor and can answer `canvas.export`. */
@@ -204,6 +233,11 @@ export class BridgeServer {
   private readonly clients = new Set<ClientSession>();
   private readonly pendingClientRequests = new Map<string, PendingClientRequest>();
   private activityCounter = 0;
+  /**
+   * Human annotation ids with a CHAT_SEND in flight in this process (ref-counted).
+   * Any other card persisted as `sending` is stale and reset to `draft`.
+   */
+  private readonly activeAnnotationRequests = new Map<string, number>();
   private mcpConnected = false;
   private listeningPort?: number;
 
@@ -281,6 +315,8 @@ export class BridgeServer {
         selectedIds: this.store.getSelectedIds(),
         revision: evt.revision,
       });
+      // After the sync so clients receive the reset as a patch on top of the reloaded file.
+      this.recoverStaleSendingAnnotations();
     });
 
     this.store.on('layer_visibility', (evt) => {
@@ -323,6 +359,60 @@ export class BridgeServer {
         this.onWsConnection(ws, req, url);
       });
     });
+
+    // A card persisted as `sending` (e.g. the Bridge stopped mid-request) has no
+    // request in flight any more: give it back to the human as a draft.
+    this.recoverStaleSendingAnnotations();
+  }
+
+  /**
+   * Resets every human annotation in state `sending` that this process is not
+   * currently answering to `draft` (one direct patch per page). Returns the reset
+   * ids; creates no patch (and keeps the revision) when there is nothing to reset.
+   * Not run on ordinary client syncs: a client syncs a card as `sending` right
+   * before its CHAT_SEND arrives.
+   */
+  recoverStaleSendingAnnotations(): string[] {
+    const snapshot = this.store.getSnapshot();
+    const reset: string[] = [];
+    for (const page of snapshot.pages) {
+      const stale = listHumanAnnotationInfos(snapshot, {
+        pageId: page.id,
+        states: ['sending'],
+        includeEmpty: true,
+      }).filter((info) => !this.activeAnnotationRequests.has(info.id));
+      if (stale.length === 0) continue;
+      try {
+        const outcome = this.store.applyPatch(
+          {
+            schemaVersion: '1.0',
+            patchId: `ann-recover-${crypto.randomUUID().slice(0, 8)}`,
+            author: 'qbotdraw-bridge',
+            summary: 'Reset stale sending human annotations',
+            mode: 'direct',
+            ops: stale.map((info) => ({
+              op: 'set_human_annotation_state' as const,
+              pageId: page.id,
+              id: info.id,
+              state: 'draft' as const,
+            })),
+          },
+          { highlightCreated: false },
+        );
+        if (outcome.result.appliedOps > 0) reset.push(...stale.map((info) => info.id));
+      } catch {
+        // Recovery is best-effort; never block startup or a file reload.
+      }
+    }
+    return reset;
+  }
+
+  private trackAnnotationRequest(ids: string[], delta: 1 | -1): void {
+    for (const id of ids) {
+      const next = (this.activeAnnotationRequests.get(id) ?? 0) + delta;
+      if (next > 0) this.activeAnnotationRequests.set(id, next);
+      else this.activeAnnotationRequests.delete(id);
+    }
   }
 
   getAllSecrets(): string[] {
@@ -1219,17 +1309,23 @@ export class BridgeServer {
 
         case RPC_METHODS.CHAT_SEND: {
           const params = ChatSendParamsSchema.parse(msg.params);
-          if (params.xml) {
-            this.store.syncFromClient({
-              xml: params.xml,
-              activePageId: params.pageId,
-              selectedIds: params.selectedIds ?? this.store.getSelectedIds(),
-              revision: this.store.getRevision() + 1,
-              baseRevision: this.store.getRevision(),
-            });
+          const annotationIds = collectAnnotationIds(params);
+          this.trackAnnotationRequest(annotationIds, 1);
+          try {
+            if (params.xml) {
+              this.store.syncFromClient({
+                xml: params.xml,
+                activePageId: params.pageId,
+                selectedIds: params.selectedIds ?? this.store.getSelectedIds(),
+                revision: this.store.getRevision() + 1,
+                baseRevision: this.store.getRevision(),
+              });
+            }
+            const result = await this.executeChatTurn(params);
+            replyResult({ ok: true, requestId: params.requestId, ...result });
+          } finally {
+            this.trackAnnotationRequest(annotationIds, -1);
           }
-          const result = await this.executeChatTurn(params);
-          replyResult({ ok: true, requestId: params.requestId, ...result });
           return;
         }
 
@@ -1256,7 +1352,7 @@ export class BridgeServer {
           // Apply each agent's review notes sequentially so revisions stay deterministic
           for (const item of results) {
             if (item.status === 'done' && item.patch) {
-              this.store.applyPatch(item.patch, { highlightCreated: false });
+              this.applyAgentPatch(item.patch, { highlightCreated: false });
             }
           }
 
@@ -1381,17 +1477,25 @@ export class BridgeServer {
     } catch (err) {
       const cleanMsg = sanitizeErrorMessage(err, this.getAllSecrets());
       if (msg.method === RPC_METHODS.CHAT_SEND && msg.params && typeof msg.params === 'object') {
-        const chatObj = msg.params as { requestId?: string; annotationId?: string };
-        const reqIdVal = chatObj.requestId ?? 'unknown';
-        if (chatObj.annotationId) {
-          this.applyAnnotationOutcome(chatObj.annotationId, {
-            resolved: false,
+        const chatObj = msg.params as {
+          requestId?: unknown;
+          annotationId?: unknown;
+          annotationIds?: unknown;
+          pageId?: unknown;
+        };
+        const reqIdVal = typeof chatObj.requestId === 'string' ? chatObj.requestId : 'unknown';
+        const annotationIds = collectAnnotationIds(chatObj);
+        if (annotationIds.length > 0) {
+          this.applyAnnotationOutcome(annotationIds, {
+            state: 'feedback',
             reply: `处理失败：${cleanMsg.slice(0, 180)}`,
+            pageId: typeof chatObj.pageId === 'string' ? chatObj.pageId : undefined,
           });
         }
         this.broadcastNotification(RPC_METHODS.CHAT_ERROR, {
           requestId: reqIdVal,
-          ...(chatObj.annotationId ? { annotationId: chatObj.annotationId } : {}),
+          ...(typeof chatObj.annotationId === 'string' ? { annotationId: chatObj.annotationId } : {}),
+          ...(Array.isArray(chatObj.annotationIds) && annotationIds.length > 0 ? { annotationIds } : {}),
           code: 'chat_error',
           message: cleanMsg,
         } satisfies ChatErrorEvent);
@@ -1400,65 +1504,134 @@ export class BridgeServer {
     }
   }
 
-  private applyAnnotationOutcome(
-    annotationId: string,
-    opts: { resolved: boolean; reply: string; pageId?: string },
-  ): void {
-    const snapshot = this.store.getSnapshot();
-    const targetPage =
-      (opts.pageId ? snapshot.pages.find((p) => p.id === opts.pageId) : undefined) ??
-      snapshot.pages.find((p) => p.id === snapshot.activePageId) ??
-      snapshot.pages[0];
-    if (!targetPage) return;
+  /**
+   * Applies a patch authored by an agent (chat turn, review run, external CLI).
+   * Human-only ops (`add_human_annotation`, `set_human_annotation_state`) are
+   * stripped first: an agent must never be able to plant a card that later
+   * reads as the human's own instruction, nor flip a card's state by hand.
+   * The Bridge sets card state itself via `applyAnnotationOutcome`.
+   * Returns undefined when nothing is left to apply.
+   */
+  private applyAgentPatch(
+    patch: GraphPatch,
+    options: { enforceDraft?: boolean; highlightCreated?: boolean } = {},
+  ): ApplyPatchOutcome | undefined {
+    const ops = patch.ops.filter((op) => !MCP_AGENT_FORBIDDEN_PATCH_OPS.includes(op.op));
+    if (ops.length === 0) return undefined;
+    const safePatch = ops.length === patch.ops.length ? patch : { ...patch, ops };
+    return this.store.applyPatch(safePatch, options);
+  }
 
-    const note = targetPage.nodes.find((n) => n.id === annotationId);
-    if (!note) return;
-
-    const nextState = opts.resolved ? 'resolved' : 'feedback';
-    const trimmedReply = opts.reply.replace(/\s+/g, ' ').trim();
-    const conciseReply =
-      trimmedReply.length > 220 ? `${trimmedReply.slice(0, 217)}...` : trimmedReply;
-
-    const ops: GraphPatch['ops'] = [
-      {
-        op: 'update_node',
-        pageId: targetPage.id,
-        id: annotationId,
-        style: buildHumanAnnotationStyle(nextState),
-        metadata: {
-          human_state: nextState,
-          ...(conciseReply ? { agent_reply: conciseReply } : {}),
-        },
-      },
-    ];
-
-    const attachedConnectors = targetPage.edges.filter(
-      (e) =>
-        (e.isHumanConnector || e.layerId === note.layerId) &&
-        (e.source === annotationId || e.target === annotationId),
+  /**
+   * Maps the result of an agent turn to the state its human annotation card(s)
+   * should take: nothing applied -> feedback with the reply; a draft proposal
+   * left on the canvas (draft elements grouped under the patchId, as `enforceDraft`
+   * turns produce) -> proposed (resolved/reopened by accept/reject); a direct
+   * change -> resolved. A patch of only review notes is a comment, so
+   * feedback.
+   */
+  private annotationOutcomeForTurn(input: {
+    applied?: ApplyPatchOutcome;
+    text: string;
+    agent?: string;
+    pageId?: string;
+  }): AnnotationTurnOutcome {
+    const { applied } = input;
+    const base = { agent: input.agent, pageId: input.pageId };
+    if (!applied || applied.result.appliedOps === 0) {
+      return { ...base, state: 'feedback', reply: input.text || '已回复意见' };
+    }
+    const patch = applied.patch;
+    const summary = patch.summary || input.text;
+    if (patch.ops.every((op) => op.op === 'add_review_note')) {
+      return { ...base, state: 'feedback', reply: input.text || patch.summary || '已添加评审意见' };
+    }
+    // Drafts are grouped by patchId unless an op set its own proposalId: find the
+    // pending group(s) that hold elements this patch created.
+    const created = new Set(applied.result.createdIds);
+    const pendingIds = applied.result.affectedPageIds.flatMap((pageId) =>
+      this.store
+        .getProposals(pageId)
+        .filter(
+          (group) =>
+            group.proposalId === patch.patchId ||
+            [...group.nodeIds, ...group.edgeIds].some((id) => created.has(id)),
+        )
+        .map((group) => group.proposalId),
     );
-    for (const edge of attachedConnectors) {
-      ops.push({
-        op: 'update_edge',
-        pageId: targetPage.id,
-        id: edge.id,
-        style: buildHumanConnectorStyle(nextState),
-      });
+    const proposalId = pendingIds.includes(patch.patchId) ? patch.patchId : pendingIds[0];
+    // enforceDraft only turns add ops into drafts; a draft turn whose ops were all
+    // updates changed the canvas directly, so only pending draft elements mean "proposed".
+    if (proposalId) {
+      return {
+        ...base,
+        state: 'proposed',
+        reply: summary || '已生成草稿，等待确认',
+        proposalId,
+      };
+    }
+    return { ...base, state: 'resolved', reply: summary || '已根据标注调整画布' };
+  }
+
+  /**
+   * Sets the state of every listed human annotation card, wherever it lives:
+   * the hinted page first, then the active page, then any other page. One
+   * `set_human_annotation_state` patch per page. A `proposed` outcome whose draft
+   * is not on the card's page cannot auto-settle there, so that card gets
+   * `feedback` instead.
+   */
+  private applyAnnotationOutcome(annotationIds: string[], outcome: AnnotationTurnOutcome): void {
+    if (annotationIds.length === 0) return;
+    const snapshot = this.store.getSnapshot();
+    const order = [
+      ...(outcome.pageId ? [outcome.pageId] : []),
+      snapshot.activePageId,
+      ...snapshot.pages.map((p) => p.id),
+    ];
+    const pageOrder = Array.from(new Set(order))
+      .map((id) => snapshot.pages.find((p) => p.id === id))
+      .filter((p): p is NonNullable<typeof p> => Boolean(p));
+
+    const byPage = new Map<string, string[]>();
+    for (const id of annotationIds) {
+      const page = pageOrder.find((p) => p.nodes.some((n) => n.id === id && n.isHumanAnnotation));
+      if (!page) continue; // deleted meanwhile
+      byPage.set(page.id, [...(byPage.get(page.id) ?? []), id]);
     }
 
-    try {
-      this.store.applyPatch(
-        {
-          schemaVersion: '1.0',
-          patchId: `ann-outcome-${crypto.randomUUID().slice(0, 8)}`,
-          author: 'qbotdraw-bridge',
-          mode: 'direct',
-          ops,
-        },
-        { highlightCreated: false },
-      );
-    } catch {
-      // Non-fatal if annotation was concurrently deleted
+    for (const [pageId, ids] of byPage) {
+      let state: AnnotationTurnState = outcome.state;
+      let proposalId = outcome.proposalId;
+      if (
+        state === 'proposed' &&
+        !(proposalId && this.store.getProposals(pageId).some((g) => g.proposalId === proposalId))
+      ) {
+        state = 'feedback';
+        proposalId = undefined;
+      }
+      try {
+        this.store.applyPatch(
+          {
+            schemaVersion: '1.0',
+            patchId: `ann-outcome-${crypto.randomUUID().slice(0, 8)}`,
+            author: 'qbotdraw-bridge',
+            summary: 'Update human annotation state',
+            mode: 'direct',
+            ops: ids.map((id) => ({
+              op: 'set_human_annotation_state' as const,
+              pageId,
+              id,
+              state,
+              agentReply: outcome.reply,
+              ...(outcome.agent ? { agent: outcome.agent } : {}),
+              ...(proposalId ? { proposalId } : {}),
+            })),
+          },
+          { highlightCreated: false },
+        );
+      } catch {
+        // Non-fatal if the annotation was concurrently deleted
+      }
     }
   }
 
@@ -1505,6 +1678,8 @@ export class BridgeServer {
     selectedIds?: string[];
     threadId?: string;
     annotationId?: string;
+    /** Every annotation card this turn answers (includes `annotationId`). */
+    annotationIds?: string[];
     history?: ChatHistoryItem[];
   }): Promise<{
     text: string;
@@ -1524,6 +1699,12 @@ export class BridgeServer {
       params.target.agentId ??
       params.target.provider;
 
+    const annotationIds = collectAnnotationIds(params);
+    // Echo the list form only when the request used it.
+    const annotationEcho = {
+      ...(params.annotationId ? { annotationId: params.annotationId } : {}),
+      ...(params.annotationIds && params.annotationIds.length > 0 ? { annotationIds } : {}),
+    };
     const persistThreadTurn = params.mode !== 'dry_run';
     let resolvedThreadId = params.threadId;
     if (persistThreadTurn) {
@@ -1620,24 +1801,23 @@ export class BridgeServer {
         fallbackTargetId,
       );
 
-      if (parsed.patch) {
-        this.store.applyPatch(parsed.patch, {
-          enforceDraft: parsed.detectedAction === 'propose_patch',
-          highlightCreated: parsed.detectedAction === 'propose_patch',
-        });
-      }
+      const enforceDraft = parsed.detectedAction === 'propose_patch';
+      const applied = parsed.patch
+        ? this.applyAgentPatch(parsed.patch, {
+            enforceDraft,
+            highlightCreated: enforceDraft,
+          })
+        : undefined;
 
-      if (params.annotationId) {
-        const adjusted = Boolean(parsed.patch);
-        const summaryReply = adjusted
-          ? parsed.patch?.summary || parsed.text || '已根据标注调整画布'
-          : parsed.text || '已回复意见';
-        this.applyAnnotationOutcome(params.annotationId, {
-          resolved: adjusted,
-          reply: summaryReply,
+      this.applyAnnotationOutcome(
+        annotationIds,
+        this.annotationOutcomeForTurn({
+          applied,
+          text: parsed.text,
+          agent: resolvedAgent,
           pageId: activePageId,
-        });
-      }
+        }),
+      );
 
       if (persistThreadTurn && resolvedThreadId) {
         this.threadStore.appendMessage(resolvedThreadId, {
@@ -1655,7 +1835,7 @@ export class BridgeServer {
       this.broadcastNotification(RPC_METHODS.CHAT_COMPLETE, {
         requestId: params.requestId,
         ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
-        ...(params.annotationId ? { annotationId: params.annotationId } : {}),
+        ...annotationEcho,
         text: parsed.text,
         agent: resolvedAgent,
         ...(resolvedModel ? { model: resolvedModel } : {}),
@@ -1690,21 +1870,23 @@ export class BridgeServer {
         onDelta,
       });
 
-      if (res.patch) {
-        this.store.applyPatch(res.patch, {
-          enforceDraft: params.mode === 'propose',
-          highlightCreated: true,
-        });
-      }
+      const enforceDraft = params.mode === 'propose';
+      const applied = res.patch
+        ? this.applyAgentPatch(res.patch, {
+            enforceDraft,
+            highlightCreated: true,
+          })
+        : undefined;
 
-      if (params.annotationId) {
-        const adjusted = Boolean(res.patch);
-        this.applyAnnotationOutcome(params.annotationId, {
-          resolved: adjusted,
-          reply: adjusted ? res.patch?.summary || res.text || '已根据标注调整画布' : res.text,
+      this.applyAnnotationOutcome(
+        annotationIds,
+        this.annotationOutcomeForTurn({
+          applied,
+          text: res.text,
+          agent: res.agent,
           pageId: params.pageId,
-        });
-      }
+        }),
+      );
 
       if (persistThreadTurn && resolvedThreadId) {
         this.threadStore.appendMessage(resolvedThreadId, {
@@ -1721,7 +1903,7 @@ export class BridgeServer {
       this.broadcastNotification(RPC_METHODS.CHAT_COMPLETE, {
         requestId: params.requestId,
         ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
-        ...(params.annotationId ? { annotationId: params.annotationId } : {}),
+        ...annotationEcho,
         text: res.text,
         agent: res.agent,
         ...(res.model ? { model: res.model } : {}),
@@ -1796,6 +1978,7 @@ export class BridgeServer {
     }
 
     let patch: GraphPatch | undefined;
+    let applied: ApplyPatchOutcome | undefined;
     let dryRunSteps: ReturnType<typeof parseDryRunSteps>['steps'] | undefined;
 
     if (params.mode === 'propose') {
@@ -1806,7 +1989,7 @@ export class BridgeServer {
         selectionContext.selectedNodeIds[0],
       );
       patch = parsed.patch;
-      this.store.applyPatch(patch, { enforceDraft: true, highlightCreated: true });
+      applied = this.applyAgentPatch(patch, { enforceDraft: true, highlightCreated: true });
     } else if (params.mode === 'review') {
       const parsed = parseReviewOrFallback(
         text,
@@ -1815,11 +1998,21 @@ export class BridgeServer {
         selectionContext.selectedNodeIds[0],
       );
       patch = parsed.patch;
-      this.store.applyPatch(patch, { highlightCreated: false });
+      applied = this.applyAgentPatch(patch, { highlightCreated: false });
     } else if (params.mode === 'dry_run') {
       const parsed = parseDryRunSteps(text, activePageId);
       dryRunSteps = parsed.steps;
     }
+
+    this.applyAnnotationOutcome(
+      annotationIds,
+      this.annotationOutcomeForTurn({
+        applied,
+        text,
+        agent: agentLabel,
+        pageId: activePageId,
+      }),
+    );
 
     if (persistThreadTurn && resolvedThreadId) {
       this.threadStore.appendMessage(resolvedThreadId, {
@@ -1836,6 +2029,7 @@ export class BridgeServer {
     this.broadcastNotification(RPC_METHODS.CHAT_COMPLETE, {
       requestId: params.requestId,
       ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
+      ...annotationEcho,
       text,
       agent: agentLabel,
       ...(resolvedModel ? { model: resolvedModel } : {}),

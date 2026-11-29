@@ -1,5 +1,12 @@
 import { getAgentReviewTheme, GraphNode, HUMAN_ANNOTATION_THEME } from '@qbotdraw/protocol';
-import { buildMcpConfigSnippets, getActivePage, stripHtmlForDisplay } from '../shared/xml-helpers.js';
+import {
+  buildMcpConfigSnippets,
+  countOpenHumanAnnotations,
+  getActivePage,
+  HumanAnnotationSummary,
+  sortHumanAnnotationsOpenFirst,
+  stripHtmlForDisplay,
+} from '../shared/xml-helpers.js';
 import { EmbedBridgeController } from './embed-bridge.js';
 import { WorkbenchState, WorkbenchStateController, WorkflowMode } from './state.js';
 
@@ -82,6 +89,79 @@ export function renderChatMarkdown(raw: string): string {
   }
 
   return out.join('') || `<p class="chat-md-p">${escapeHtml(raw)}</p>`;
+}
+
+/** Sidebar suffix for a human annotation row's state. */
+export function humanAnnotationStateBadge(state: HumanAnnotationSummary['humanState']): string {
+  switch (state) {
+    case 'resolved':
+      return ' · ✓ 已调整';
+    case 'sending':
+      return ' · ⏳ 处理中';
+    case 'feedback':
+      return ' · 🤖 有反馈';
+    case 'proposed':
+      return ' · 📝 草稿待确认';
+    default:
+      return '';
+  }
+}
+
+export interface HumanAnnotationPanelView {
+  total: number;
+  open: number;
+  countText: string;
+  countTitle: string;
+  sendLabel: string;
+  sendDisabled: boolean;
+  rowsHtml: string;
+}
+
+/**
+ * Pure view model for the Human Tools list: open cards first, a one-line agent
+ * reply under `feedback` / `proposed` / `resolved` rows, and a send-all button
+ * that only counts open (`draft` / `feedback`, non-empty) cards.
+ */
+export function buildHumanAnnotationPanelView(
+  annotations: readonly HumanAnnotationSummary[],
+): HumanAnnotationPanelView {
+  const total = annotations.length;
+  const open = countOpenHumanAnnotations(annotations);
+  const rowsHtml = sortHumanAnnotationsOpenFirst(annotations)
+    .map((ann) => {
+      const targetText = ann.targetLabel ? `→ ${ann.targetLabel}` : '↗ 自由指向';
+      const stateBadge = humanAnnotationStateBadge(ann.humanState);
+      const showReply =
+        Boolean(ann.agentReply) &&
+        (ann.humanState === 'feedback' ||
+          ann.humanState === 'proposed' ||
+          ann.humanState === 'resolved');
+      const replyText = showReply
+        ? `🤖 ${ann.replyAgent ? `${ann.replyAgent}：` : ''}${stripHtmlForDisplay(ann.agentReply ?? '', 60)}`
+        : '';
+      return `
+            <div class="item-row human-ann-row" data-human-state="${escapeHtml(ann.humanState)}">
+              <button type="button" class="human-ann-locate" data-locate-human="${escapeHtml(ann.id)}" title="在画布中选中此标注">
+                <span class="human-ann-target">${escapeHtml(targetText)}${escapeHtml(stateBadge)}</span>
+                <span class="human-ann-text">${escapeHtml(stripHtmlForDisplay(ann.text, 48))}</span>${
+                  replyText
+                    ? `\n                <span class="human-ann-reply" title="${escapeHtml(ann.agentReply ?? '')}">${escapeHtml(replyText)}</span>`
+                    : ''
+                }
+              </button>
+              <button type="button" class="icon-btn icon-btn-sm" data-delete-human="${escapeHtml(ann.id)}" title="删除此条标注">✕</button>
+            </div>`;
+    })
+    .join('');
+  return {
+    total,
+    open,
+    countText: String(open),
+    countTitle: `当前页共 ${total} 条标注，其中 ${open} 条未处理（草稿或有反馈待跟进）`,
+    sendLabel: open > 0 ? `发给 Agent 处理 ${open} 条未处理标注` : '没有未处理的标注',
+    sendDisabled: open === 0,
+    rowsHtml,
+  };
 }
 
 function byId<T extends HTMLElement>(doc: Document, id: string): T | null {
@@ -758,13 +838,10 @@ export function mountWorkbenchSidebar(
   });
 
   sendAnnotationsToAgentBtn?.addEventListener('click', async () => {
-    const count = controller.getState().humanAnnotations.length;
-    if (count === 0) return;
+    if (countOpenHumanAnnotations(controller.getState().humanAnnotations) === 0) return;
     setAnnotatePopoverOpen(false);
     try {
-      await controller.sendChatPrompt(
-        '请查看当前画布中带 #human_opinion 标签的「用户标注意见」（包括箭头指向的节点），逐条回应我的意见，并在需要改图时生成草稿补丁。',
-      );
+      await controller.sendOpenHumanAnnotationsToAgent();
     } catch (err) {
       controller.setBannerNotice(err instanceof Error ? err.message : '发送标注给 Agent 失败');
     }
@@ -1185,36 +1262,25 @@ export function mountWorkbenchSidebar(
 
     // Human Tools annotations badge & list
     const annotations = state.humanAnnotations;
+    const annotationView = buildHumanAnnotationPanelView(annotations);
     if (humanAnnotationCount) {
-      humanAnnotationCount.textContent = String(annotations.length);
-      humanAnnotationCount.classList.toggle('hidden', annotations.length === 0);
+      humanAnnotationCount.textContent = annotationView.countText;
+      humanAnnotationCount.title = annotationView.countTitle;
+      humanAnnotationCount.classList.toggle('hidden', annotationView.open === 0);
+    }
+    if (toolAnnotateBtn) {
+      toolAnnotateBtn.title = `查看或管理当前页用户标注意见（${annotationView.countTitle}）`;
+    }
+    if (sendAnnotationsToAgentBtn) {
+      sendAnnotationsToAgentBtn.textContent = annotationView.sendLabel;
+      sendAnnotationsToAgentBtn.disabled = annotationView.sendDisabled;
     }
     if (humanAnnotationListWrap && humanAnnotationList) {
       humanAnnotationListWrap.classList.toggle('hidden', annotations.length === 0);
       if (annotations.length === 0) {
         humanAnnotationList.innerHTML = '';
       } else {
-        humanAnnotationList.innerHTML = annotations
-          .map((ann) => {
-            const targetText = ann.targetLabel ? `→ ${ann.targetLabel}` : '↗ 自由指向';
-            const stateBadge =
-              ann.humanState === 'resolved'
-                ? ' · ✓ 已调整'
-                : ann.humanState === 'sending'
-                  ? ' · ⏳ 处理中'
-                  : ann.humanState === 'feedback'
-                    ? ' · 🤖 有反馈'
-                    : '';
-            return `
-            <div class="item-row human-ann-row">
-              <button type="button" class="human-ann-locate" data-locate-human="${escapeHtml(ann.id)}" title="在画布中选中此标注">
-                <span class="human-ann-target">${escapeHtml(targetText)}${escapeHtml(stateBadge)}</span>
-                <span class="human-ann-text">${escapeHtml(stripHtmlForDisplay(ann.text, 48))}</span>
-              </button>
-              <button type="button" class="icon-btn icon-btn-sm" data-delete-human="${escapeHtml(ann.id)}" title="删除此条标注">✕</button>
-            </div>`;
-          })
-          .join('');
+        humanAnnotationList.innerHTML = annotationView.rowsHtml;
         humanAnnotationList
           .querySelectorAll<HTMLButtonElement>('[data-locate-human]')
           .forEach((btn) => {

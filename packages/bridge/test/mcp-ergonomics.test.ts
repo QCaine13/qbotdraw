@@ -67,7 +67,8 @@ describe('MCP tools/list schemas', () => {
       expect(patch.required).toEqual(expect.arrayContaining(['patchId', 'ops']));
       expect(patch.additionalProperties).toBe(false);
       const ops = (patch.properties as Record<string, { items: { oneOf: unknown[] } }>).ops!;
-      expect(ops.items.oneOf.length).toBeGreaterThanOrEqual(11);
+      // Every op except the two human-only ones (add_human_annotation, set_human_annotation_state).
+      expect(ops.items.oneOf.length).toBeGreaterThanOrEqual(10);
     }
     const apply = tools.find((t) => t.name === 'apply_patch')!;
     const applyMode = (

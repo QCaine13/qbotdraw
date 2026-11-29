@@ -2,21 +2,30 @@ import crypto from 'node:crypto';
 import type http from 'node:http';
 import {
   CanvasHighlightParams,
+  CanvasSnapshot,
   findUnknownGraphPatchKeys,
   formatUnknownGraphPatchKeys,
   GRAPH_PATCH_JSON_SCHEMA,
   GraphPage,
   GraphPatchSchema,
+  HUMAN_ANNOTATION_OPEN_STATES,
+  HumanAnnotationInfo,
+  HumanAnnotationState,
+  isHumanAnnotationOpen,
+  listHumanAnnotationInfos,
+  MCP_AGENT_FORBIDDEN_PATCH_OPS,
   McpAddReviewNoteInputSchema,
   McpExportCanvasImageInputSchema,
   McpGetCanvasSnapshotInputSchema,
   McpGetReviewNotesInputSchema,
   McpGetSelectionContextInputSchema,
   McpHighlightCellsInputSchema,
+  McpListHumanAnnotationsInputSchema,
   McpListPagesInputSchema,
   McpProposalDecisionInputSchema,
   McpProposePatchInputSchema,
   McpRejectProposalInputSchema,
+  McpReplyHumanAnnotationInputSchema,
   QBOTDRAW_MCP_TOOLS,
 } from '@qbotdraw/protocol';
 import { CanvasStore } from './canvas-store.js';
@@ -73,7 +82,26 @@ export interface McpServerOptions {
 
 type JsonObject = Record<string, unknown>;
 
-const GRAPH_PATCH_PROPERTIES = GRAPH_PATCH_JSON_SCHEMA.properties;
+const HUMAN_ONLY_PATCH_OPS: ReadonlySet<string> = new Set(MCP_AGENT_FORBIDDEN_PATCH_OPS);
+
+/**
+ * GraphPatch properties as published to agents: the `ops.items.oneOf` drops the
+ * human-only ops (`add_human_annotation`, `set_human_annotation_state`). Shallow
+ * copies only — the shared `GRAPH_PATCH_JSON_SCHEMA` object is never mutated.
+ */
+function buildAgentPatchProperties(): Record<string, unknown> {
+  const props = GRAPH_PATCH_JSON_SCHEMA.properties;
+  const ops = props.ops as JsonObject;
+  const items = ops.items as JsonObject;
+  const variants = Array.isArray(items.oneOf) ? (items.oneOf as JsonObject[]) : [];
+  const allowed = variants.filter((variant) => {
+    const opProp = (variant.properties as JsonObject | undefined)?.op as JsonObject | undefined;
+    return !(typeof opProp?.const === 'string' && HUMAN_ONLY_PATCH_OPS.has(opProp.const));
+  });
+  return { ...props, ops: { ...ops, items: { ...items, oneOf: allowed } } };
+}
+
+const GRAPH_PATCH_PROPERTIES = buildAgentPatchProperties();
 
 /** `apply_patch` defaults to direct mode, so its published patch schema says so (shallow copy). */
 const APPLY_PATCH_JSON_SCHEMA: JsonObject = {
@@ -93,6 +121,7 @@ const APPLY_PATCH_JSON_SCHEMA: JsonObject = {
 
 const PROPOSE_PATCH_JSON_SCHEMA: JsonObject = {
   ...GRAPH_PATCH_JSON_SCHEMA,
+  properties: GRAPH_PATCH_PROPERTIES,
   description:
     'GraphPatch proposed as draft elements: mode is forced to draft; always set summary (shown on the proposal card) and author. Accept/reject later with proposalId = patchId.',
 };
@@ -152,7 +181,7 @@ const TOOL_JSON_SCHEMAS: Record<string, JsonObject> = {
         enum: ['png', 'svg'],
         default: 'png',
         description:
-          'Requested format. Live Draw.io export is not wired yet, so a simplified SVG preview is returned either way.',
+          'Requested format. Without a connected Draw.io frontend a simplified SVG preview is returned either way (renderer: bridge-preview).',
       },
     },
     additionalProperties: false,
@@ -209,6 +238,51 @@ const TOOL_JSON_SCHEMAS: Record<string, JsonObject> = {
       pageId: { type: 'string' },
       proposalId: { type: 'string', description: 'patchId used in propose_patch (or an op-level proposalId).' },
       ids: { type: 'array', items: { type: 'string' } },
+    },
+    additionalProperties: false,
+  },
+  list_human_annotations: {
+    type: 'object',
+    properties: {
+      pageId: { type: 'string', description: 'Page to read; defaults to the active page. Unknown ids are an error.' },
+      state: {
+        type: 'string',
+        enum: ['open', 'all', 'draft', 'sending', 'feedback', 'proposed', 'resolved'],
+        default: 'open',
+        description: 'open (default) = draft + feedback, the cards waiting for an agent; all; or one state.',
+      },
+      includeEmpty: {
+        type: 'boolean',
+        default: false,
+        description: 'Include cards the human has not typed anything into yet.',
+      },
+    },
+    additionalProperties: false,
+  },
+  reply_human_annotation: {
+    type: 'object',
+    required: ['id', 'agent', 'reply'],
+    properties: {
+      pageId: { type: 'string', description: 'Page of the card; defaults to the active page.' },
+      id: { type: 'string', minLength: 1, description: 'Human annotation id from list_human_annotations.' },
+      agent: { type: 'string', minLength: 1, description: 'Your agent name, shown on the card.' },
+      reply: {
+        type: 'string',
+        minLength: 1,
+        description: 'Short answer shown on the card (whitespace collapsed, capped at 280 chars).',
+      },
+      state: {
+        type: 'string',
+        enum: ['feedback', 'resolved', 'proposed'],
+        default: 'feedback',
+        description:
+          'feedback: answered/asked a question, canvas unchanged; resolved: you made the change directly; proposed: you created a draft with propose_patch (requires proposalId).',
+      },
+      proposalId: {
+        type: 'string',
+        minLength: 1,
+        description: 'Only with state proposed: the patchId of your propose_patch draft on this page.',
+      },
     },
     additionalProperties: false,
   },
@@ -307,6 +381,87 @@ interface ResolvedPage {
   pages: GraphPage[];
 }
 
+function rawPatchOps(rawPatch: unknown): JsonObject[] {
+  if (!isPlainObject(rawPatch) || !Array.isArray(rawPatch.ops)) return [];
+  return rawPatch.ops.filter(isPlainObject);
+}
+
+/** Indexes of ops an agent may not send (human annotation creation / state changes). */
+function findHumanOnlyOps(rawPatch: unknown): Array<{ index: number; op: string }> {
+  const found: Array<{ index: number; op: string }> = [];
+  if (!isPlainObject(rawPatch) || !Array.isArray(rawPatch.ops)) return found;
+  rawPatch.ops.forEach((op, index) => {
+    if (isPlainObject(op) && typeof op.op === 'string' && HUMAN_ONLY_PATCH_OPS.has(op.op)) {
+      found.push({ index, op: op.op });
+    }
+  });
+  return found;
+}
+
+/**
+ * Warnings for update/delete ops that touch a human annotation card or one of
+ * its connectors. Computed from the snapshot before the patch is applied; the
+ * ops still run (the human may have asked their agent to clean up).
+ */
+function humanContentWarnings(snapshot: CanvasSnapshot, rawPatch: unknown): string[] {
+  const warnings: string[] = [];
+  const patchPageId =
+    isPlainObject(rawPatch) && typeof rawPatch.pageId === 'string' ? rawPatch.pageId : undefined;
+  const defaultPageId = snapshot.pages.some((p) => p.id === snapshot.activePageId)
+    ? snapshot.activePageId
+    : snapshot.pages[0]?.id;
+  for (const op of rawPatchOps(rawPatch)) {
+    const kind = op.op;
+    if (kind !== 'delete_node' && kind !== 'update_node' && kind !== 'delete_edge' && kind !== 'update_edge') {
+      continue;
+    }
+    if (typeof op.id !== 'string') continue;
+    const pageId = typeof op.pageId === 'string' ? op.pageId : patchPageId ?? defaultPageId;
+    const page = snapshot.pages.find((p) => p.id === pageId);
+    if (!page) continue;
+    const verb = kind.startsWith('delete') ? 'removed' : 'changed';
+    if (kind === 'delete_node' || kind === 'update_node') {
+      const node = page.nodes.find((n) => n.id === op.id);
+      if (node?.isHumanAnnotation) {
+        warnings.push(
+          `${kind} "${node.id}" ${verb} a human annotation (owner=${node.metadata.owner ?? 'user'}).`,
+        );
+      }
+      continue;
+    }
+    const edge = page.edges.find((e) => e.id === op.id);
+    if (!edge) continue;
+    const card = page.nodes.find(
+      (n) => n.isHumanAnnotation && (n.id === edge.source || n.id === edge.target),
+    );
+    if (card || edge.isHumanConnector) {
+      warnings.push(
+        `${kind} "${edge.id}" ${verb} the connector of a human annotation${card ? ` "${card.id}" (owner=${card.metadata.owner ?? 'user'})` : ''}.`,
+      );
+    }
+  }
+  return warnings;
+}
+
+function humanStateMap(snapshot: CanvasSnapshot, pageId: string): Map<string, HumanAnnotationState> {
+  return new Map(
+    listHumanAnnotationInfos(snapshot, { pageId, includeEmpty: true }).map((info) => [info.id, info.state]),
+  );
+}
+
+/** Cards that left `proposed` between two snapshots (accept/reject settling them). */
+function settledAnnotations(
+  before: Map<string, HumanAnnotationState>,
+  after: Map<string, HumanAnnotationState>,
+): Array<{ id: string; state: HumanAnnotationState }> {
+  const settled: Array<{ id: string; state: HumanAnnotationState }> = [];
+  for (const [id, prev] of before) {
+    const next = after.get(id);
+    if (prev === 'proposed' && next && next !== 'proposed') settled.push({ id, state: next });
+  }
+  return settled;
+}
+
 interface JsonRpcRequest {
   jsonrpc: '2.0';
   id?: string | number | null;
@@ -390,6 +545,15 @@ export class McpServerHandler {
 
   private callPatchTool(name: 'propose_patch' | 'apply_patch', argsObj: JsonObject): McpToolCallResult {
     const rawPatch = argsObj.patch;
+    const humanOnly = findHumanOnlyOps(rawPatch);
+    if (humanOnly.length > 0) {
+      return this.errorResult(
+        `${name} rejected, nothing was applied: ${humanOnly
+          .map((h) => `patch.ops[${h.index}] is "${h.op}"`)
+          .join(', ')}. Human annotations are created by the human in the canvas; agents comment with add_review_note and answer annotations with reply_human_annotation.`,
+      );
+    }
+
     // zod strips unknown patch keys silently; reject them here so nothing lands on the
     // wrong page or loses geometry. The agent can fix and retry cleanly.
     const unknownKeys = findUnknownGraphPatchKeys(rawPatch);
@@ -405,6 +569,7 @@ export class McpServerHandler {
     }
     const input = McpProposePatchInputSchema.parse(args);
     const isPropose = name === 'propose_patch';
+    const humanWarnings = humanContentWarnings(this.store.getSnapshot(), input.patch);
     const outcome = this.store.applyPatch(input.patch, {
       enforceDraft: isPropose,
       highlightCreated: input.highlightCreated ?? true,
@@ -428,7 +593,11 @@ export class McpServerHandler {
     const text = isPropose
       ? `Draft patch applied (rev ${outcome.revision}): ${result.appliedOps} op(s), ${result.createdIds.length} created${pagesText}.${proposalIds.length > 0 ? ` Accept/reject with proposalId ${proposalIds.map((p) => `"${p}"`).join(', ')}.` : ''}`
       : `Patch applied in ${mode} mode (rev ${outcome.revision}): ${result.appliedOps} op(s), ${result.createdIds.length} created, ${result.deletedIds.length} deleted${pagesText}.`;
-    const warningsText = result.warnings.length > 0 ? ` ${result.warnings.length} warning(s).` : '';
+    const warnings = [...humanWarnings, ...result.warnings];
+    const warningsText =
+      warnings.length > 0
+        ? ` ${warnings.length} warning(s)${humanWarnings.length > 0 ? `, ${humanWarnings.length} about human annotations` : ''}.`
+        : '';
 
     return {
       content: [{ type: 'text', text: truncateSummary(text + warningsText) }],
@@ -440,7 +609,137 @@ export class McpServerHandler {
         deletedIds: result.deletedIds,
         affectedPageIds: result.affectedPageIds,
         ...(proposalIds.length > 0 ? { proposalIds } : {}),
-        warnings: result.warnings,
+        warnings,
+      },
+    };
+  }
+
+  private callListHumanAnnotations(argsObj: JsonObject): McpToolCallResult {
+    const input = McpListHumanAnnotationsInputSchema.parse(argsObj);
+    const { page } = this.resolvePage(input.pageId);
+    const state = input.state ?? 'open';
+    const snapshot = this.store.getSnapshot();
+    const everything = listHumanAnnotationInfos(snapshot, { pageId: page.id, includeEmpty: true });
+    const states: readonly HumanAnnotationState[] | undefined =
+      state === 'all'
+        ? undefined
+        : state === 'open'
+          ? HUMAN_ANNOTATION_OPEN_STATES
+          : [state as HumanAnnotationState];
+    const annotations: HumanAnnotationInfo[] = listHumanAnnotationInfos(snapshot, {
+      pageId: page.id,
+      states,
+      includeEmpty: input.includeEmpty ?? false,
+    });
+    // An empty card (the human placed it but has not written anything yet) is
+    // not something an agent can act on, so it is counted apart from `open`.
+    const counts = {
+      total: everything.length,
+      open: everything.filter((info) => !info.isEmpty && isHumanAnnotationOpen(info.state)).length,
+      empty: everything.filter((info) => info.isEmpty).length,
+    };
+    const label = state === 'all' ? '' : `${state} `;
+    const emptyNote = counts.empty > 0 ? `, ${counts.empty} empty` : '';
+    let text = `${annotations.length} ${label}human annotation(s) on page "${page.name}" (${page.id}) (${counts.total} total, ${counts.open} open${emptyNote}).`;
+    if (annotations.length > 0 && isHumanAnnotationOpen(annotations[0]?.state)) {
+      text += ' Answer open ones with reply_human_annotation.';
+    }
+    return {
+      content: [{ type: 'text', text: truncateSummary(text) }],
+      structuredContent: { pageId: page.id, state, annotations, counts },
+    };
+  }
+
+  private callReplyHumanAnnotation(argsObj: JsonObject): McpToolCallResult {
+    const input = McpReplyHumanAnnotationInputSchema.parse(argsObj);
+    const { page, pages } = this.resolvePage(input.pageId);
+    const state = input.state ?? 'feedback';
+    const snapshot = this.store.getSnapshot();
+    const infos = listHumanAnnotationInfos(snapshot, { pageId: page.id, includeEmpty: true });
+    const card = infos.find((info) => info.id === input.id);
+    if (!card) {
+      const elsewhere = pages.filter(
+        (p) =>
+          p.id !== page.id && p.nodes.some((n) => n.id === input.id && n.isHumanAnnotation),
+      );
+      if (elsewhere.length > 0) {
+        throw new McpToolInputError(
+          `Human annotation "${input.id}" is on page ${describePages(elsewhere)}, not on page ${page.id}; pass pageId: "${elsewhere[0]!.id}". Nothing was changed.`,
+        );
+      }
+      const open = infos.filter((info) => isHumanAnnotationOpen(info.state)).map((info) => info.id);
+      const isOtherCell =
+        page.nodes.some((n) => n.id === input.id) || page.edges.some((e) => e.id === input.id);
+      throw new McpToolInputError(
+        `${isOtherCell ? `"${input.id}" is not a human annotation` : `No human annotation "${input.id}"`} on page ${page.id}; nothing was changed. Open human annotations on this page: ${open.length > 0 ? open.join(', ') : '(none)'} (see list_human_annotations).`,
+      );
+    }
+    if (input.proposalId !== undefined && state !== 'proposed') {
+      throw new McpToolInputError(
+        `proposalId is only valid with state "proposed" (got state "${state}"); nothing was changed.`,
+      );
+    }
+    if (state === 'proposed') {
+      const pending = this.store.getProposals(page.id).map((g) => g.proposalId);
+      if (!input.proposalId) {
+        throw new McpToolInputError(
+          `state "proposed" requires proposalId (the patchId of your propose_patch draft); nothing was changed. Pending proposals on page ${page.id}: ${pending.length > 0 ? pending.join(', ') : '(none)'}.`,
+        );
+      }
+      if (!pending.includes(input.proposalId)) {
+        throw new McpToolInputError(
+          `proposalId "${input.proposalId}" has no pending draft elements on page ${page.id}; nothing was changed. Pending proposals: ${pending.length > 0 ? pending.join(', ') : '(none)'}. Create the draft with propose_patch first, or use state "resolved" if it was already accepted.`,
+        );
+      }
+    }
+
+    const warnings: string[] = [];
+    if (card.state === 'sending') {
+      warnings.push(
+        `Human annotation "${card.id}" was in state "sending" (an in-app agent turn is working on it); your reply was applied anyway and that turn may overwrite it.`,
+      );
+    }
+    const patch = GraphPatchSchema.parse({
+      schemaVersion: '1.0',
+      patchId: `mcp-human-reply-${crypto.randomUUID().slice(0, 8)}`,
+      author: input.agent,
+      summary: `Reply to human annotation ${card.id}`,
+      mode: 'direct',
+      ops: [
+        {
+          op: 'set_human_annotation_state',
+          pageId: page.id,
+          id: card.id,
+          state,
+          agentReply: input.reply,
+          agent: input.agent,
+          ...(input.proposalId ? { proposalId: input.proposalId } : {}),
+        },
+      ],
+    });
+    const outcome = this.store.applyPatch(patch, { highlightCreated: false });
+    warnings.push(...outcome.result.warnings);
+    if (outcome.result.appliedOps === 0) {
+      return this.errorResult(
+        `reply_human_annotation applied nothing for "${card.id}" on page ${page.id}: ${warnings.join(' ') || 'unknown reason'}`,
+      );
+    }
+    return {
+      content: [
+        {
+          type: 'text',
+          text: truncateSummary(
+            `Human annotation "${card.id}" on page ${page.id}: ${card.state} -> ${state} (rev ${outcome.revision}).${state === 'proposed' ? ` It resolves when proposal "${input.proposalId}" is accepted.` : ''}${warnings.length > 0 ? ` ${warnings.length} warning(s).` : ''}`,
+          ),
+        },
+      ],
+      structuredContent: {
+        revision: outcome.revision,
+        pageId: page.id,
+        id: card.id,
+        state,
+        previousState: card.state,
+        warnings,
       },
     };
   }
@@ -678,6 +977,7 @@ export class McpServerHandler {
           const input = McpProposalDecisionInputSchema.parse(argsObj);
           const { page } = this.resolvePage(input.pageId);
           const before = this.proposalElementIds(page.id);
+          const humanBefore = humanStateMap(this.store.getSnapshot(), page.id);
           const patch = GraphPatchSchema.parse({
             schemaVersion: '1.0',
             patchId: `mcp-accept-${crypto.randomUUID().slice(0, 8)}`,
@@ -701,6 +1001,7 @@ export class McpServerHandler {
               .filter((id) => !stillDraft.has(id)),
           );
           const nothing = acceptedIds.length === 0 && outcome.result.appliedOps === 0;
+          const settled = settledAnnotations(humanBefore, humanStateMap(this.store.getSnapshot(), page.id));
           return {
             content: [
               {
@@ -709,6 +1010,7 @@ export class McpServerHandler {
                   nothing
                     ? `No matching draft proposal found on page ${page.id}; nothing changed.`
                     : `Accepted ${acceptedIds.length} draft element(s) on page ${page.id} (rev ${outcome.revision}).` +
+                        (settled.length > 0 ? ` ${settled.length} human annotation(s) resolved.` : '') +
                         (outcome.result.warnings.length > 0
                           ? ` ${outcome.result.warnings.length} warning(s): ${outcome.result.warnings[0]}`
                           : ''),
@@ -720,6 +1022,7 @@ export class McpServerHandler {
               pageId: page.id,
               appliedOps: outcome.result.appliedOps,
               acceptedIds,
+              ...(settled.length > 0 ? { settledAnnotations: settled } : {}),
               warnings: outcome.result.warnings,
             },
           };
@@ -728,6 +1031,7 @@ export class McpServerHandler {
         case 'reject_proposal': {
           const input = McpRejectProposalInputSchema.parse(argsObj);
           const { page } = this.resolvePage(input.pageId);
+          const humanBefore = humanStateMap(this.store.getSnapshot(), page.id);
           const patch = GraphPatchSchema.parse({
             schemaVersion: '1.0',
             patchId: `mcp-reject-${crypto.randomUUID().slice(0, 8)}`,
@@ -744,6 +1048,7 @@ export class McpServerHandler {
           });
           const outcome = this.store.applyPatch(patch, { highlightCreated: false });
           const deleted = outcome.result.deletedIds.length;
+          const settled = settledAnnotations(humanBefore, humanStateMap(this.store.getSnapshot(), page.id));
           return {
             content: [
               {
@@ -751,7 +1056,8 @@ export class McpServerHandler {
                 text: truncateSummary(
                   deleted === 0
                     ? `No matching draft proposal found on page ${page.id}; nothing changed.`
-                    : `Rejected proposal on page ${page.id}: deleted ${deleted} draft element(s) (rev ${outcome.revision}).`,
+                    : `Rejected proposal on page ${page.id}: deleted ${deleted} draft element(s) (rev ${outcome.revision}).` +
+                        (settled.length > 0 ? ` ${settled.length} human annotation(s) reopened as feedback.` : ''),
                 ),
               },
             ],
@@ -760,10 +1066,17 @@ export class McpServerHandler {
               pageId: page.id,
               appliedOps: outcome.result.appliedOps,
               deletedIds: outcome.result.deletedIds,
+              ...(settled.length > 0 ? { settledAnnotations: settled } : {}),
               warnings: outcome.result.warnings,
             },
           };
         }
+
+        case 'list_human_annotations':
+          return this.callListHumanAnnotations(argsObj);
+
+        case 'reply_human_annotation':
+          return this.callReplyHumanAnnotation(argsObj);
 
         case 'highlight_cells': {
           const input = McpHighlightCellsInputSchema.parse(argsObj);

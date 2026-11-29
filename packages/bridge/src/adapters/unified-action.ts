@@ -3,14 +3,15 @@ import { z } from 'zod';
 import {
   CanvasSnapshot,
   ChatHistoryItem,
-  cleanHumanAnnotationLabel,
   ContextMode,
   DetectedAction,
   DryRunStep,
   extractSelectionContext,
+  formatHumanOpinionLines,
   formatSnapshotForLlm,
   GraphPatch,
   GraphPatchSchema,
+  HUMAN_OPINIONS_LEGEND,
   ReviewSeveritySchema,
   SelectionContext,
 } from '@qbotdraw/protocol';
@@ -136,7 +137,9 @@ Based on the user's message, conversation history, and canvas context, automatic
 Important: Output at most ONE \`\`\`qbotdraw-action ... \`\`\` block at the very end when a diagram action is actually needed; otherwise reply purely in prose.
 
 Human Annotations:
-- Any nodes marked \`HUMAN_OPINION\` or \`tags=[human_opinion]\` (listed under \`### Human Opinions / User Annotations\` or \`## Human Opinions Pinned on This Page\`) represent explicit feedback/questions pinned by the human user directly onto the canvas (often with a draggable arrow pointing at a specific target node). Always recognize, address, and respect these user opinions carefully when answering or proposing diagram changes.`;
+- Any nodes marked \`HUMAN_OPINION\` or \`tags=[human_opinion]\` (listed under \`### Human Opinions / User Annotations\` or \`## Human Opinions Pinned on This Page\`) represent explicit feedback/questions pinned by the human user directly onto the canvas (often with a draggable arrow pointing at a specific target node). Always recognize, address, and respect these user opinions carefully when answering or proposing diagram changes.
+- Each item carries \`state=\`. Only \`state=draft\` and \`state=feedback\` items are waiting for you (\`feedback\` means an agent already replied — see \`agent_reply\` — and the human may have followed up). Items with \`state=resolved\`, \`state=proposed\` (a draft proposal is awaiting the human's accept/reject) or \`state=sending\` (another agent turn is handling it) are context only: do NOT redo or re-propose them.
+- Never create, delete or restyle human annotation cards yourself; the Bridge updates their state after your turn.`;
 
 export function buildUnifiedTurnPrompt(options: {
   snapshot: CanvasSnapshot;
@@ -171,26 +174,11 @@ export function buildUnifiedTurnPrompt(options: {
     const activePage =
       options.snapshot.pages.find((p) => p.id === activePageId) ?? options.snapshot.pages[0];
     if (activePage) {
-      const visibleLayers = new Set(activePage.layers.filter((l) => l.visible).map((l) => l.id));
-      const pageNodesById = new Map(activePage.nodes.map((n) => [n.id, n]));
-      const pinnedAnnotations = activePage.nodes.filter(
-        (n) => visibleLayers.has(n.layerId) && n.isHumanAnnotation,
-      );
-      if (pinnedAnnotations.length > 0) {
-        const lines = pinnedAnnotations.map((ann) => {
-          const cleanText = cleanHumanAnnotationLabel(ann.label) || '(empty)';
-          const targetId = ann.metadata.target_id;
-          const targetNode = targetId ? pageNodesById.get(targetId) : undefined;
-          const targetDesc = targetId
-            ? `points to [${targetId}]${targetNode ? ` "${targetNode.label.replace(/\s+/g, ' ').trim()}"` : ''}`
-            : 'free-pointing on canvas';
-          const tags =
-            ann.metadata.tags && ann.metadata.tags.length > 0
-              ? ann.metadata.tags
-              : ['human_opinion'];
-          return `- [${ann.id}] (${targetDesc}) "${cleanText}" {HUMAN_OPINION, owner=${ann.metadata.owner ?? 'user'}, tags=[${tags.join(',')}]}`;
-        });
-        sections.push(`## Human Opinions Pinned on This Page\n${lines.join('\n')}`);
+      const lines = formatHumanOpinionLines(options.snapshot, { pageId: activePage.id });
+      if (lines.length > 0) {
+        sections.push(
+          `## Human Opinions Pinned on This Page\n${HUMAN_OPINIONS_LEGEND}\n${lines.join('\n')}`,
+        );
       }
     }
   }

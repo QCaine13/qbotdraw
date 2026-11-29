@@ -150,6 +150,17 @@ async function bootstrapWorkbench(): Promise<void> {
       requestPageExport: (format, pageId, options) =>
         embedBridge.requestPageExport(format, pageId, options),
       requestXml: () => embedBridge.requestCurrentXml(),
+      updateAnnotationState: ({ noteId, state, agentReply, agentName }) => {
+        if (embedBridge.hasNativePlugin()) {
+          embedBridge.sendPluginMessage({
+            type: 'qbotdraw:update_annotation_state',
+            noteId,
+            state,
+            ...(agentReply !== undefined ? { agentReply } : {}),
+            ...(agentName ? { agentName } : {}),
+          });
+        }
+      },
     },
   });
 

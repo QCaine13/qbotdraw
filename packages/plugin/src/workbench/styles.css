@@ -1472,3 +1472,32 @@ html[data-theme='light'] .human-ann-target {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.human-ann-reply {
+  font-size: 10.5px;
+  color: var(--text-muted, #94a3b8);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.human-ann-row[data-human-state='proposed'] .human-ann-target {
+  color: #38bdf8;
+}
+
+html[data-theme='light'] .human-ann-row[data-human-state='proposed'] .human-ann-target {
+  color: #0284c7;
+}
+
+.human-ann-row[data-human-state='resolved'] .human-ann-target {
+  color: #4ade80;
+}
+
+html[data-theme='light'] .human-ann-row[data-human-state='resolved'] .human-ann-target {
+  color: #15803d;
+}
+
+#btn-send-annotations-to-agent:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
