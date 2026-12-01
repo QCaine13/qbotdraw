@@ -13,7 +13,8 @@ export type LocalCliId =
   | 'kimi'
   | 'gemini'
   | 'opencode'
-  | 'grok';
+  | 'grok'
+  | 'pi';
 
 export interface LocalCliSpec {
   id: LocalCliId;
@@ -89,8 +90,11 @@ const STRIPPED_SUBPROCESS_SECRET_ENVS = [
   'QBOTDRAW_MCP_BEARER_TOKEN',
   'QBOTDRAW_MCP_TOKEN',
   'QBOT_TOKEN',
+  'QBOT_API_TOKEN',
   'QBOT_CF_ACCESS_CLIENT_ID',
   'QBOT_CF_ACCESS_CLIENT_SECRET',
+  'CF_ACCESS_CLIENT_ID',
+  'CF_ACCESS_CLIENT_SECRET',
   'OPENAI_API_KEY',
   'ANTHROPIC_API_KEY',
   'DEEPSEEK_API_KEY',
@@ -111,6 +115,83 @@ export function sanitizeModelArg(model?: string): string | undefined {
   }
   return trimmed;
 }
+
+/** Read-only built-in tool set handed to Pi; no bash / edit / write. */
+export const PI_READ_ONLY_TOOLS = 'read,grep,find,ls' as const;
+
+/**
+ * Splits a Pi model selector `provider/model-id` (the form Pi's own
+ * `get_available_models` reports). Model ids may contain further slashes.
+ */
+export function parsePiModelSelector(
+  model?: string,
+): { provider: string; modelId: string } | undefined {
+  const safe = sanitizeModelArg(model);
+  if (!safe) return undefined;
+  const slash = safe.indexOf('/');
+  if (slash <= 0) return undefined;
+  const provider = safe.slice(0, slash);
+  const modelId = safe.slice(slash + 1);
+  if (!/^[A-Za-z0-9._-]+$/.test(provider)) return undefined;
+  if (!modelId || modelId.startsWith('-') || modelId.startsWith('/')) return undefined;
+  return { provider, modelId };
+}
+
+/**
+ * Pi trims a piped prompt and, when it then starts with `@`, reads the whole text as a
+ * file reference instead of sending it. A fixed first line keeps such a prompt literal;
+ * `@` anywhere later in the text is already literal.
+ */
+export function guardPiStdinPrompt(prompt: string): string {
+  return /^\s*@/.test(prompt) ? `User message:\n${prompt}` : prompt;
+}
+
+/**
+ * Vendor API key variables that the Bridge strips from every local CLI, keyed by the
+ * Pi provider ids (and aliases) that read them. Pi is the only local CLI that talks to
+ * a vendor API with a directly configured key, so it gets back the key of the one
+ * provider selected for the turn — never the others, and never a Bridge / qbot token.
+ */
+const PI_PROVIDER_KEY_ENVS: Readonly<Record<string, readonly string[]>> = {
+  openai: ['OPENAI_API_KEY'],
+  anthropic: ['ANTHROPIC_API_KEY'],
+  deepseek: ['DEEPSEEK_API_KEY'],
+  'deep-seek': ['DEEPSEEK_API_KEY'],
+  zhipuai: ['ZHIPU_API_KEY'],
+  zhipu: ['ZHIPU_API_KEY'],
+  glm: ['ZHIPU_API_KEY'],
+  'zhipuai-coding-plan': ['ZHIPU_API_KEY'],
+  zai: ['ZHIPU_API_KEY'],
+  'zai-coding-plan': ['ZHIPU_API_KEY'],
+  moonshotai: ['MOONSHOT_API_KEY', 'KIMI_API_KEY'],
+  moonshot: ['MOONSHOT_API_KEY', 'KIMI_API_KEY'],
+  kimi: ['MOONSHOT_API_KEY', 'KIMI_API_KEY'],
+  'moonshotai-cn': ['MOONSHOT_API_KEY'],
+  'kimi-for-coding': ['KIMI_API_KEY'],
+  'kimi-coding': ['KIMI_API_KEY'],
+  'kimi-code': ['KIMI_API_KEY'],
+};
+
+/**
+ * Environment for a Pi turn: the clean local CLI environment plus the API key
+ * variable(s) of the selected Pi provider, when the Bridge had stripped them.
+ */
+export function buildPiSubprocessEnv(
+  baseEnv: Record<string, string | undefined>,
+  piProvider: string,
+): Record<string, string | undefined> {
+  const env = buildCleanCliSubprocessEnv(baseEnv);
+  for (const key of PI_PROVIDER_KEY_ENVS[piProvider.toLowerCase()] ?? []) {
+    const value = baseEnv[key];
+    if (value !== undefined && value !== '') {
+      env[key] = value;
+    }
+  }
+  return env;
+}
+
+const PI_MODEL_REQUIRED_MESSAGE =
+  'Pi 需要明确的 provider/model（例如 deepseek/deepseek-chat）：请在 QBOTDRAW_PI_MODELS 中配置，并在模型选择器里选择其中一个。';
 
 export const LOCAL_CLI_SPECS: readonly LocalCliSpec[] = [
   {
@@ -275,6 +356,42 @@ export const LOCAL_CLI_SPECS: readonly LocalCliSpec[] = [
       };
     },
   },
+  {
+    id: 'pi',
+    displayName: 'Pi',
+    binaryNames: ['pi'],
+    envOverride: 'QBOTDRAW_PI_BIN',
+    candidateDirs: ['.local/bin', '.npm-global/bin', '.bun/bin'],
+    buildInvocation: (prompt, model) => {
+      // Pi without an explicit model falls back to whatever login it finds on the
+      // machine, so a turn is only ever built for a concrete `provider/model`.
+      const selector = parsePiModelSelector(model);
+      if (!selector) {
+        throw new Error(PI_MODEL_REQUIRED_MESSAGE);
+      }
+      return {
+        args: [
+          '-p',
+          '--mode',
+          'text',
+          '--no-session',
+          '--no-extensions',
+          '--no-skills',
+          '--no-prompt-templates',
+          '--no-context-files',
+          '--approval-mode',
+          'always-ask',
+          '--tools',
+          PI_READ_ONLY_TOOLS,
+          '--provider',
+          selector.provider,
+          '--model',
+          selector.modelId,
+        ],
+        stdin: guardPiStdinPrompt(prompt),
+      };
+    },
+  },
 ];
 
 export function stripAnsiSequences(text: string): string {
@@ -435,6 +552,20 @@ export function discoverLocalCliModels(
     return {
       defaultModel: BAILIAN_DEFAULT_MODELS[0],
       models: dedupe([...BAILIAN_DEFAULT_MODELS]),
+    };
+  }
+
+  if (cliId === 'pi') {
+    // Explicit allowlist only: Pi's own inventory also lists every provider it finds a
+    // login for on this machine, which is not what the user chose for the canvas.
+    const configured = (env.QBOTDRAW_PI_MODELS ?? '')
+      .split(',')
+      .map((s) => sanitizeModelArg(s))
+      .filter((s): s is string => Boolean(s) && parsePiModelSelector(s) !== undefined);
+    const models = dedupe(configured);
+    return {
+      defaultModel: models[0],
+      models,
     };
   }
 
@@ -823,16 +954,19 @@ export class LocalCliAdapter {
           models.push(m);
         }
       }
+      const needsConfiguredModel = spec.id === 'pi' && models.length === 0;
       next.set(spec.id, {
         id: spec.id,
         displayName: spec.displayName,
         binaryPath,
-        available: Boolean(binaryPath),
+        available: Boolean(binaryPath) && !needsConfiguredModel,
         defaultModel: modelInfo.defaultModel,
         models,
-        reason: binaryPath
-          ? `复用本机已登录 CLI (${binaryPath})`
-          : `本机未检测到 ${spec.binaryNames[0]} 命令`,
+        reason: !binaryPath
+          ? `本机未检测到 ${spec.binaryNames[0]} 命令`
+          : needsConfiguredModel
+            ? `已检测到 pi (${binaryPath})，但未配置模型：请设置 QBOTDRAW_PI_MODELS=provider/model,…`
+            : `复用本机已登录 CLI (${binaryPath})`,
       });
     }
     this.detected = next;
@@ -977,11 +1111,25 @@ export class LocalCliAdapter {
     }
 
     const binaryPath = entry.binaryPath;
-    const sanitizedModel = sanitizeModelArg(options.model);
+    // Pi never runs on an implicit model: a turn without one uses the first configured entry.
+    const sanitizedModel =
+      spec.id === 'pi'
+        ? (sanitizeModelArg(options.model) ?? entry.defaultModel)
+        : sanitizeModelArg(options.model);
+    const piSelector = spec.id === 'pi' ? parsePiModelSelector(sanitizedModel) : undefined;
+    if (spec.id === 'pi') {
+      if (!piSelector || !sanitizedModel) {
+        throw new Error(PI_MODEL_REQUIRED_MESSAGE);
+      }
+      if (!entry.models.includes(sanitizedModel)) {
+        throw new Error(`Pi 模型 "${sanitizedModel}" 不在 QBOTDRAW_PI_MODELS 配置的列表中。`);
+      }
+    }
     const invocation = spec.buildInvocation(options.prompt, sanitizedModel);
     const cleanEnv = buildCleanCliSubprocessEnv(this.env);
-    const subprocessEnv =
-      spec.id === 'bailian'
+    const subprocessEnv = piSelector
+      ? buildPiSubprocessEnv(this.env, piSelector.provider)
+      : spec.id === 'bailian'
         ? {
             ...cleanEnv,
             BAILIAN_CALLER_TYPE: 'script',

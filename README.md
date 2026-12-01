@@ -247,6 +247,7 @@ Enable `mcp.qbotdraw.*` on the desired bots in `qbot`. Read-only tools carry `an
 | **GLM (Zhipu AI)** | `GLM_API_KEY`, `GLM_BASE_URL` | `https://open.bigmodel.cn/api/paas/v4` |
 | **qbot (`qbotd`)** | `QBOT_URL` (`QBOT_BASE_URL`), `QBOT_TOKEN`, `QBOT_DEVICE_ID` | Enforces `https://` or loopback `http://`; optional `CF_ACCESS_CLIENT_ID`/`SECRET`, `QBOT_AGENT_BOTS` |
 | **ACP Agent** | `QBOTDRAW_ACP_CMD` | Command string to spawn a local stdio JSON-RPC ACP agent |
+| **Pi agent (direct models)** | `QBOTDRAW_PI_MODELS`, `QBOTDRAW_PI_BIN` | Comma-separated `provider/model` list for the local `pi` CLI, e.g. `deepseek/deepseek-chat,zhipuai/glm-4.6`; Pi stays unavailable until at least one is set. Runs read-only (`read,grep,find,ls`). Of the vendor keys the Bridge strips from local CLIs (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, `KIMI_API_KEY`, `MOONSHOT_API_KEY`, `ZHIPU_API_KEY`), Pi gets back only the selected provider's. Any other variable in the Bridge environment (e.g. `DASHSCOPE_API_KEY`, `XIAOMI_API_KEY`) reaches every local CLI unchanged. Verified with the Rust `pi` 0.7.x |
 
 ---
 

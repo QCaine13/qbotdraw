@@ -246,6 +246,7 @@ timeout_secs = 60
 | **GLM (智谱)** | `GLM_API_KEY`, `GLM_BASE_URL` | `https://open.bigmodel.cn/api/paas/v4` |
 | **qbot (`qbotd`)** | `QBOT_URL` (`QBOT_BASE_URL`), `QBOT_TOKEN`, `QBOT_DEVICE_ID` | 强制 `https://` 或回环 `http://`；可选 `CF_ACCESS_CLIENT_ID`/`SECRET`、`QBOT_AGENT_BOTS` |
 | **ACP Agent** | `QBOTDRAW_ACP_CMD` | 启动本地 stdio JSON-RPC ACP Agent 的命令 |
+| **Pi Agent（直连模型）** | `QBOTDRAW_PI_MODELS`, `QBOTDRAW_PI_BIN` | 本机 `pi` CLI 可用的 `provider/model` 列表（逗号分隔），如 `deepseek/deepseek-chat,zhipuai/glm-4.6`；至少配置一个 Pi 才可用。Pi 以只读方式运行（`read,grep,find,ls`）。Bridge 会从本机 CLI 环境中剔除的厂商 Key（`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`DEEPSEEK_API_KEY`、`KIMI_API_KEY`、`MOONSHOT_API_KEY`、`ZHIPU_API_KEY`）里，Pi 只拿回所选 provider 的那一个；Bridge 环境中的其他变量（如 `DASHSCOPE_API_KEY`、`XIAOMI_API_KEY`）会原样传给所有本机 CLI。已在 Rust 版 `pi` 0.7.x 上验证 |
 
 ---
 

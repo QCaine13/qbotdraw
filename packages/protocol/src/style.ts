@@ -218,6 +218,7 @@ const AGENT_THEMES: Record<string, AgentColorTheme> = {
   glm: { fill: '#cffafe', stroke: '#0891b2', font: '#164e63' },
   deepseek: { fill: '#e0e7ff', stroke: '#4f46e5', font: '#312e81' },
   kimi: { fill: '#fce7f3', stroke: '#db2777', font: '#831843' },
+  pi: { fill: '#ecfccb', stroke: '#65a30d', font: '#365314' },
 };
 
 const FALLBACK_THEMES: AgentColorTheme[] = [

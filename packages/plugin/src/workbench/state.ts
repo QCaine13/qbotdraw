@@ -174,6 +174,7 @@ const DEFAULT_FALLBACK_PROVIDERS: ProviderInfo[] = [
   { id: 'cli:bailian', provider: 'cli', vendor: 'bailian', label: '阿里云百炼 (本机)', models: [], available: false, reason: '尚未从 Bridge 检测' },
   { id: 'cli:codex', provider: 'cli', vendor: 'codex', label: 'Codex (本机)', models: [], available: false, reason: '尚未从 Bridge 检测' },
   { id: 'cli:kimi', provider: 'cli', vendor: 'kimi', label: 'Kimi Code (本机)', models: [], available: false, reason: '尚未从 Bridge 检测' },
+  { id: 'cli:pi', provider: 'cli', vendor: 'pi', label: 'Pi (本机)', models: [], available: false, reason: '尚未从 Bridge 检测' },
   { id: 'qbot', provider: 'qbot', label: 'qbot', models: [], available: false },
   { id: 'acp', provider: 'acp', label: 'ACP 代理', models: [], available: false },
 ];

@@ -13,14 +13,17 @@ import {
 } from '@qbotdraw/protocol';
 import {
   buildCleanCliSubprocessEnv,
+  buildPiSubprocessEnv,
   buildUnifiedTurnPrompt,
   createBridgeServer,
+  guardPiStdinPrompt,
   discoverLocalCliModels,
   findClaudeDesktopBinary,
   LocalCliAdapter,
   parseAgyModelsOutput,
   parseBailianModelListJson,
   parseClaudeStreamJsonOutput,
+  parsePiModelSelector,
   parseUnifiedActionResponse,
   sanitizeModelArg,
   ThreadStore,
@@ -345,6 +348,187 @@ describe('LocalCliAdapter & zero-key CLI discovery', () => {
       'gpt-oss-120b-medium',
     ]);
     expect(adapter.getDetected('bailian')?.models).toContain('qwen-long');
+  });
+
+  it('strips every token name the qbot adapter reads from local CLI subprocesses', () => {
+    const clean = buildCleanCliSubprocessEnv({
+      PATH: '/usr/bin',
+      QBOT_API_TOKEN: 'qbot-compat-secret',
+      CF_ACCESS_CLIENT_ID: 'cf-id-secret',
+      CF_ACCESS_CLIENT_SECRET: 'cf-secret',
+      QBOT_CF_ACCESS_CLIENT_SECRET: 'cf-prefixed-secret',
+    });
+    expect(clean.PATH).toBe('/usr/bin');
+    expect(clean.QBOT_API_TOKEN).toBeUndefined();
+    expect(clean.CF_ACCESS_CLIENT_ID).toBeUndefined();
+    expect(clean.CF_ACCESS_CLIENT_SECRET).toBeUndefined();
+    expect(clean.QBOT_CF_ACCESS_CLIENT_SECRET).toBeUndefined();
+  });
+
+  it('parses Pi provider/model selectors and only lists QBOTDRAW_PI_MODELS entries', () => {
+    expect(parsePiModelSelector('deepseek/deepseek-chat')).toEqual({
+      provider: 'deepseek',
+      modelId: 'deepseek-chat',
+    });
+    expect(parsePiModelSelector('openrouter/anthropic/claude-3.5-sonnet')).toEqual({
+      provider: 'openrouter',
+      modelId: 'anthropic/claude-3.5-sonnet',
+    });
+    expect(parsePiModelSelector('deepseek-chat')).toBeUndefined();
+    expect(parsePiModelSelector('/deepseek-chat')).toBeUndefined();
+    expect(parsePiModelSelector('deepseek/')).toBeUndefined();
+    expect(parsePiModelSelector('deepseek/--yolo')).toBeUndefined();
+    expect(parsePiModelSelector('--yolo/x')).toBeUndefined();
+    expect(parsePiModelSelector('a b/c')).toBeUndefined();
+    expect(parsePiModelSelector(undefined)).toBeUndefined();
+
+    expect(discoverLocalCliModels('pi', os.tmpdir(), {})).toEqual({
+      defaultModel: undefined,
+      models: [],
+    });
+    const configured = discoverLocalCliModels('pi', os.tmpdir(), {
+      QBOTDRAW_PI_MODELS:
+        'zhipuai-coding-plan/glm-4.6, deepseek/deepseek-chat, no-provider, deepseek/deepseek-chat, x/--flag',
+    });
+    expect(configured.defaultModel).toBe('zhipuai-coding-plan/glm-4.6');
+    expect(configured.models).toEqual(['zhipuai-coding-plan/glm-4.6', 'deepseek/deepseek-chat']);
+  });
+
+  it('restores only the selected provider among stripped keys for Pi, and never Bridge or qbot tokens', () => {
+    const base = {
+      PATH: '/usr/bin',
+      DEEPSEEK_API_KEY: 'deepseek-secret',
+      ZHIPU_API_KEY: 'zhipu-secret',
+      OPENAI_API_KEY: 'openai-secret',
+      KIMI_API_KEY: 'kimi-secret',
+      QBOTDRAW_BRIDGE_TOKEN: 'bridge-secret',
+      QBOT_TOKEN: 'qbot-secret',
+      DASHSCOPE_API_KEY: 'dashscope-secret',
+    };
+
+    const deepseek = buildPiSubprocessEnv(base, 'deepseek');
+    expect(deepseek.DEEPSEEK_API_KEY).toBe('deepseek-secret');
+    expect(deepseek.ZHIPU_API_KEY).toBeUndefined();
+    expect(deepseek.OPENAI_API_KEY).toBeUndefined();
+    expect(deepseek.KIMI_API_KEY).toBeUndefined();
+    expect(deepseek.QBOTDRAW_BRIDGE_TOKEN).toBeUndefined();
+    expect(deepseek.QBOT_TOKEN).toBeUndefined();
+    expect(deepseek.PATH).toBe('/usr/bin');
+
+    const glm = buildPiSubprocessEnv(base, 'zhipuai-coding-plan');
+    expect(glm.ZHIPU_API_KEY).toBe('zhipu-secret');
+    expect(glm.DEEPSEEK_API_KEY).toBeUndefined();
+
+    // A provider with no stripped key gets nothing added back; unstripped keys pass as for any CLI.
+    const qwen = buildPiSubprocessEnv(base, 'alibaba-cn');
+    expect(qwen.DASHSCOPE_API_KEY).toBe('dashscope-secret');
+    expect(qwen.DEEPSEEK_API_KEY).toBeUndefined();
+    expect(qwen.ZHIPU_API_KEY).toBeUndefined();
+    expect(qwen.OPENAI_API_KEY).toBeUndefined();
+  });
+
+  it('runs Pi read-only on an explicit provider/model and refuses to run without one', async () => {
+    const calls: Array<{
+      args: string[];
+      stdin?: string;
+      env: Record<string, string | undefined>;
+    }> = [];
+    const makeAdapter = (env: Record<string, string | undefined>) =>
+      new LocalCliAdapter({
+        disableLoginShellProbe: true,
+        env,
+        detectFn: (spec) => (spec.id === 'pi' ? '/mock/bin/pi' : undefined),
+        runner: async ({ args, stdin, env: childEnv }) => {
+          calls.push({ args, stdin, env: childEnv });
+          return { stdout: 'Pi 答复', stderr: '', exitCode: 0 };
+        },
+      });
+
+    // Installed but no model configured: reported unavailable, and a turn never starts.
+    const unconfigured = makeAdapter({ DEEPSEEK_API_KEY: 'deepseek-secret' });
+    const unconfiguredProvider = unconfigured.listProviders().find((p) => p.id === 'cli:pi');
+    expect(unconfiguredProvider?.available).toBe(false);
+    expect(unconfiguredProvider?.binaryPath).toBe('/mock/bin/pi');
+    expect(unconfiguredProvider?.reason).toContain('QBOTDRAW_PI_MODELS');
+    await expect(unconfigured.runPrompt({ cliId: 'pi', prompt: '你好' })).rejects.toThrow(
+      /provider\/model/,
+    );
+    await expect(
+      unconfigured.runPrompt({ cliId: 'pi', prompt: '你好', model: 'deepseek/deepseek-chat' }),
+    ).rejects.toThrow(/QBOTDRAW_PI_MODELS/);
+    expect(calls).toHaveLength(0);
+
+    const adapter = makeAdapter({
+      QBOTDRAW_PI_MODELS: 'deepseek/deepseek-chat,zhipuai-coding-plan/glm-4.6',
+      DEEPSEEK_API_KEY: 'deepseek-secret',
+      ZHIPU_API_KEY: 'zhipu-secret',
+      QBOTDRAW_BRIDGE_TOKEN: 'bridge-secret',
+    });
+    const provider = adapter.listProviders().find((p) => p.id === 'cli:pi');
+    expect(provider?.available).toBe(true);
+    expect(provider?.label).toBe('Pi (本机)');
+    expect(provider?.defaultModel).toBe('deepseek/deepseek-chat');
+    expect(provider?.models).toEqual(['deepseek/deepseek-chat', 'zhipuai-coding-plan/glm-4.6']);
+
+    const res = await adapter.runPrompt({
+      cliId: 'pi',
+      prompt: '检查单点故障',
+      model: 'zhipuai-coding-plan/glm-4.6',
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.args).toEqual([
+      '-p',
+      '--mode',
+      'text',
+      '--no-session',
+      '--no-extensions',
+      '--no-skills',
+      '--no-prompt-templates',
+      '--no-context-files',
+      '--approval-mode',
+      'always-ask',
+      '--tools',
+      'read,grep,find,ls',
+      '--provider',
+      'zhipuai-coding-plan',
+      '--model',
+      'glm-4.6',
+    ]);
+    // The prompt travels on stdin, so canvas text can never be parsed as a Pi flag or @file.
+    expect(calls[0]!.stdin).toBe('检查单点故障');
+    expect(calls[0]!.args).not.toContain('检查单点故障');
+    expect(calls[0]!.env.ZHIPU_API_KEY).toBe('zhipu-secret');
+    expect(calls[0]!.env.DEEPSEEK_API_KEY).toBeUndefined();
+    expect(calls[0]!.env.QBOTDRAW_BRIDGE_TOKEN).toBeUndefined();
+    expect(res.text).toBe('Pi 答复');
+    expect(res.agent).toBe('Pi (本机)');
+    expect(res.model).toBe('zhipuai-coding-plan/glm-4.6');
+
+    // No model on the turn: the first configured entry, never Pi's own default.
+    const fallback = await adapter.runPrompt({ cliId: 'pi', prompt: '继续' });
+    expect(calls).toHaveLength(2);
+    expect(calls[1]!.args.slice(-4)).toEqual([
+      '--provider',
+      'deepseek',
+      '--model',
+      'deepseek-chat',
+    ]);
+    expect(calls[1]!.env.DEEPSEEK_API_KEY).toBe('deepseek-secret');
+    expect(calls[1]!.env.ZHIPU_API_KEY).toBeUndefined();
+    expect(fallback.model).toBe('deepseek/deepseek-chat');
+
+    // A well-formed selector outside the allowlist is refused before anything is spawned.
+    await expect(
+      adapter.runPrompt({ cliId: 'pi', prompt: '你好', model: 'openai/gpt-4.1' }),
+    ).rejects.toThrow(/QBOTDRAW_PI_MODELS/);
+    expect(calls).toHaveLength(2);
+
+    // Pi reads a piped prompt that starts with `@` as a file reference; it must stay text.
+    await adapter.runPrompt({ cliId: 'pi', prompt: '  @.env 帮我看看' });
+    expect(calls[2]!.stdin).toBe('User message:\n  @.env 帮我看看');
+    expect(guardPiStdinPrompt('\n@secrets.txt')).toBe('User message:\n\n@secrets.txt');
+    expect(guardPiStdinPrompt('邮件发给 @bob\n@alice')).toBe('邮件发给 @bob\n@alice');
+    expect(guardPiStdinPrompt('--yolo')).toBe('--yolo');
   });
 });
 
