@@ -47,8 +47,10 @@ export interface EmbedBridgeOptions {
   initialXml?: string;
   /** Target origin for iframe postMessage (defaults to '*' for embed.diagrams.net compatibility). */
   targetOrigin?: string;
-  /** Allowed origins for inbound Draw.io postMessage events; empty array accepts any origin (testing/local). */
+  /** Allowed origins for inbound events. Omitted uses safe browser/Draw.io defaults; explicit [] accepts any origin. */
   allowedOrigins?: string[];
+  /** Draw.io custom XML libraries loaded by the configure action. */
+  customLibraryUrls?: string[];
   /** Timeout (ms) waiting for Draw.io `init` before falling back to offline/demo canvas. 0 disables timeout. */
   loadTimeoutMs?: number;
   /** Optional Draw.io `configure` payload merged with defaults. */
@@ -77,6 +79,18 @@ export interface PageExportOptions {
 
 /** Key Draw.io echoes back inside `message`, used to pair an export reply with its request. */
 const EXPORT_ID_KEY = 'qbotdrawExportId';
+
+function getDefaultAllowedOrigins(targetOrigin: string): string[] {
+  const origins = [
+    ...(typeof window !== 'undefined' && window.location?.origin
+      ? [window.location.origin]
+      : []),
+    'https://embed.diagrams.net',
+    'https://app.diagrams.net',
+  ];
+  if (targetOrigin && targetOrigin !== '*') origins.push(targetOrigin);
+  return Array.from(new Set(origins));
+}
 
 export function extractXmlFromExportPayload(payload: DrawioEmbedEvent): string | null {
   const tryDecode = (raw: unknown): string | null => {
@@ -127,6 +141,7 @@ export class EmbedBridgeController {
   private readonly allowedOrigins: Set<string>;
   private readonly loadTimeoutMs: number;
   private readonly configurePayload: Record<string, unknown>;
+  private customLibraryUrls: string[];
   private readonly windowBus: WindowMessageBus | null;
   private readonly getIframeWindow: () => PostMessageTarget | null | undefined;
   private readonly callbacks: EmbedBridgeCallbacks;
@@ -146,13 +161,17 @@ export class EmbedBridgeController {
   constructor(options: EmbedBridgeOptions) {
     this.currentXml = options.initialXml ?? createEmptyMxFileXml();
     this.targetOrigin = options.targetOrigin ?? '*';
-    this.allowedOrigins = new Set(options.allowedOrigins ?? []);
+    this.allowedOrigins = new Set(
+      options.allowedOrigins ?? getDefaultAllowedOrigins(this.targetOrigin),
+    );
     this.loadTimeoutMs = options.loadTimeoutMs ?? 12000;
+    this.customLibraryUrls = [...(options.customLibraryUrls ?? [])];
     this.configurePayload = {
       compressXml: false,
       defaultEdgeLength: 60,
       ...(options.configurePayload ?? {}),
     };
+    if (this.customLibraryUrls.length > 0) this.syncCustomLibraryConfiguration();
     this.windowBus =
       options.windowBus ??
       (typeof window !== 'undefined' ? (window as unknown as WindowMessageBus) : null);
@@ -198,6 +217,11 @@ export class EmbedBridgeController {
 
   getCurrentXml(): string {
     return this.currentXml;
+  }
+
+  setCustomLibraryUrls(urls: string[]): void {
+    this.customLibraryUrls = [...urls];
+    this.syncCustomLibraryConfiguration();
   }
 
   /**
@@ -419,7 +443,10 @@ export class EmbedBridgeController {
    * and self-hosted `Draw.loadPlugin` plain JS objects).
    */
   handleMessageEvent(ev: { data: unknown; origin?: string; source?: unknown }): void {
-    if (this.allowedOrigins.size > 0 && ev.origin && !this.allowedOrigins.has(ev.origin)) {
+    if (
+      this.allowedOrigins.size > 0 &&
+      (!ev.origin || !this.allowedOrigins.has(ev.origin))
+    ) {
       return;
     }
 
@@ -546,6 +573,16 @@ export class EmbedBridgeController {
       default:
         break;
     }
+  }
+
+  private syncCustomLibraryConfiguration(): void {
+    if (this.customLibraryUrls.length === 0) {
+      delete this.configurePayload.defaultCustomLibraries;
+      delete this.configurePayload.customLibraries;
+      return;
+    }
+    this.configurePayload.defaultCustomLibraries = [...this.customLibraryUrls];
+    this.configurePayload.customLibraries = [...this.customLibraryUrls];
   }
 
   private postDrawioAction(actionObj: Record<string, unknown>): boolean {

@@ -12,10 +12,15 @@ import {
   CanvasSetLayerVisibilityParamsSchema,
   CanvasSyncParamsSchema,
   cleanHumanAnnotationLabel,
+  DiagramThemeId,
   encodeXmlAttr,
   EmbedPluginMessage,
   EmbedPluginMessageSchema,
   getHumanAnnotationTheme,
+  getNodePreset,
+  HITL_NODE_CATALOG,
+  HitlNodeCatalogEntry,
+  NodeMetadata,
   HUMAN_ANNOTATION_KIND,
   HUMAN_ANNOTATION_PLACEHOLDER,
   HUMAN_ANNOTATION_REPLY_MAX_CHARS,
@@ -179,6 +184,24 @@ export interface DrawioUiLike {
   setFileData?: (xml: string) => void;
   /** Shows layers as stored in the file for an export; returns a restore function. */
   showGraphAsStored?: (graph: MxGraphLike) => () => void;
+  sidebar?: {
+    addPaletteFunctions?: (
+      id: string,
+      title: string,
+      expanded: boolean,
+      fns: Array<() => unknown>,
+    ) => void;
+    createVertexTemplateEntry?: (
+      style: string,
+      width: number,
+      height: number,
+      value: unknown,
+      title: string,
+      showLabel?: boolean,
+      showTitle?: boolean,
+      tags?: string,
+    ) => unknown;
+  };
 }
 
 export interface DrawioHostWindowLike {
@@ -201,6 +224,10 @@ export interface DrawioPluginOptions {
   enableDirectWs?: boolean;
   /** Parent postMessage targetOrigin (default '*'). */
   parentOrigin?: string;
+  /** Optional inbound host origin allowlist; an empty or omitted list preserves legacy behavior. */
+  allowedHostOrigins?: string[];
+  /** Theme used by native HITL palette entries and inserted HITL nodes. */
+  diagramTheme?: DiagramThemeId;
   /** Optional bearer token for Bridge handshake; never logged. */
   token?: string;
   /** Injectable window object for testing. */
@@ -537,6 +564,43 @@ function createWrapperValue(
   };
 }
 
+function getHitlNodeMetadata(
+  entry: HitlNodeCatalogEntry,
+): Required<Pick<NodeMetadata, 'actor_role' | 'hitl_policy'>> {
+  const actorRole =
+    entry.defaultActorRole === 'team'
+      ? 'hybrid'
+      : entry.defaultActorRole === 'tool'
+        ? 'system'
+        : entry.defaultActorRole;
+  const hitlPolicy =
+    entry.defaultHitlPolicy === 'required'
+      ? 'approve_required'
+      : entry.defaultHitlPolicy === 'optional'
+        ? 'confirm'
+        : 'auto';
+  return { actor_role: actorRole, hitl_policy: hitlPolicy };
+}
+
+function createHitlWrapperValue(
+  entry: HitlNodeCatalogEntry,
+  label: string,
+  mxUtilsRef?: { createXmlDocument?: () => Document },
+  doc?: Document | null,
+  id?: string,
+): unknown {
+  return createWrapperValue(
+    {
+      ...(id ? { id } : {}),
+      label,
+      qbotdraw_kind: entry.kind,
+      ...getHitlNodeMetadata(entry),
+    },
+    mxUtilsRef,
+    doc,
+  );
+}
+
 function collectModelCells(model: MxGraphModelLike): MxCellLike[] {
   const result: MxCellLike[] = [];
   const seen = new Set<MxCellLike>();
@@ -589,6 +653,8 @@ export function installQbotDrawPlugin(
         : null;
 
   const parentOrigin = options.parentOrigin ?? '*';
+  const allowedHostOrigins = new Set(options.allowedHostOrigins ?? []);
+  const themeId = options.diagramTheme ?? 'product-flow';
   const mxEventRef = options.mxEventRef ?? getGlobalValue<{ CHANGE: string }>('mxEvent') ?? { CHANGE: 'change' };
   const mxCellOverlayCtor =
     options.mxCellOverlayCtor ??
@@ -806,6 +872,164 @@ export function installQbotDrawPlugin(
       graphX: Math.round(containerX / scale - tr.x),
       graphY: Math.round(containerY / scale - tr.y),
     };
+  }
+
+  function registerHitlPalette(): void {
+    const sidebar = ui.sidebar;
+    const addPaletteFunctions = sidebar?.addPaletteFunctions;
+    if (!sidebar || typeof addPaletteFunctions !== 'function') return;
+
+    const entries = HITL_NODE_CATALOG.map((entry) => () => {
+      const preset = getNodePreset(entry.kind, themeId);
+      const title = `${entry.name} / ${entry.nameZh}`;
+      const tags = `qbotdraw hitl ${entry.category} ${entry.kind}`;
+      const doc = graph.container?.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
+      const value = createHitlWrapperValue(entry, entry.name, mxUtilsRef, doc);
+      if (typeof sidebar.createVertexTemplateEntry === 'function') {
+        return sidebar.createVertexTemplateEntry(
+          preset.style,
+          preset.width,
+          preset.height,
+          value,
+          title,
+          true,
+          true,
+          tags,
+        );
+      }
+      return {
+        value,
+        style: preset.style,
+        width: preset.width,
+        height: preset.height,
+        title,
+        tags,
+      };
+    });
+
+    addPaletteFunctions.call(
+      sidebar,
+      'qbotdraw-hitl',
+      '人机交互逻辑 (qbotdraw)',
+      true,
+      entries,
+    );
+  }
+
+  function getViewportCenter(): { graphX: number; graphY: number } | null {
+    const container = graph.container;
+    if (!container) return null;
+    const rect = container.getBoundingClientRect?.();
+    const width = container.clientWidth || rect?.width || 0;
+    const height = container.clientHeight || rect?.height || 0;
+    if (width <= 0 || height <= 0) return null;
+    return clientToGraphCoords(
+      (rect?.left ?? 0) + width / 2,
+      (rect?.top ?? 0) + height / 2,
+    );
+  }
+
+  function selectAndEditInsertedCell(cell: MxCellLike, editDelayMs: number): void {
+    if (typeof graph.setSelectionCell === 'function') {
+      graph.setSelectionCell(cell);
+    } else {
+      graph.setSelectionCells?.([cell]);
+    }
+    if (editDelayMs <= 0) {
+      graph.startEditingAtCell?.(cell);
+      return;
+    }
+    setTimeout(() => {
+      if (!disposed) graph.startEditingAtCell?.(cell);
+    }, editDelayMs);
+  }
+
+  function insertHitlNode(
+    entry: HitlNodeCatalogEntry,
+    label: string | undefined,
+    position: { x: number; y: number },
+    centered: boolean,
+    editDelayMs: number,
+  ): MxCellLike | null {
+    if (typeof graph.insertVertex !== 'function') return null;
+    const preset = getNodePreset(entry.kind, themeId);
+    const id = `hitl-${entry.kind}-${Math.random().toString(36).slice(2, 10)}`;
+    const doc = graph.container?.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
+    const value = createHitlWrapperValue(entry, label?.trim() || entry.name, mxUtilsRef, doc, id);
+    const x = Math.round(position.x - (centered ? preset.width / 2 : 0));
+    const y = Math.round(position.y - (centered ? preset.height / 2 : 0));
+    const parent = graph.getDefaultParent?.() ?? graph.model.getCell('1');
+
+    let created: MxCellLike | null = null;
+    graph.model.beginUpdate?.();
+    try {
+      created = graph.insertVertex(
+        parent,
+        id,
+        value,
+        x,
+        y,
+        preset.width,
+        preset.height,
+        preset.style,
+      );
+    } finally {
+      graph.model.endUpdate?.();
+    }
+    if (created) selectAndEditInsertedCell(created, editDelayMs);
+    return created;
+  }
+
+  function insertHitlNodeNear(
+    kind: string,
+    label?: string,
+    nearNodeId?: string,
+  ): MxCellLike | null {
+    const entry = HITL_NODE_CATALOG.find((candidate) => candidate.kind === kind);
+    if (!entry) return null;
+    const nearCell = nearNodeId ? graph.model.getCell(nearNodeId) : null;
+    const nearGeometry = nearCell
+      ? (graph.model.getGeometry?.(nearCell) ?? nearCell.geometry)
+      : null;
+    if (nearGeometry) {
+      return insertHitlNode(
+        entry,
+        label,
+        { x: nearGeometry.x + nearGeometry.width + 48, y: nearGeometry.y },
+        false,
+        0,
+      );
+    }
+    const viewportCenter = getViewportCenter();
+    return insertHitlNode(
+      entry,
+      label,
+      viewportCenter
+        ? { x: viewportCenter.graphX, y: viewportCenter.graphY }
+        : { x: 160, y: 140 },
+      Boolean(viewportCenter),
+      0,
+    );
+  }
+
+  function handleHitlDragMove(x: number, y: number): void {
+    const coords = clientToGraphCoords(x, y);
+    const hit = graph.getCellAt?.(coords.containerX, coords.containerY, null, true, false);
+    setDragHoverCell(hit && hit.id !== '0' && hit.id !== '1' ? hit : null);
+  }
+
+  function handleHitlDragDrop(kind: string, x: number, y: number): MxCellLike | null {
+    setDragHoverCell(null);
+    const entry = HITL_NODE_CATALOG.find((candidate) => candidate.kind === kind);
+    if (!entry) return null;
+    const coords = clientToGraphCoords(x, y);
+    return insertHitlNode(
+      entry,
+      undefined,
+      { x: coords.graphX, y: coords.graphY },
+      true,
+      20,
+    );
   }
 
   function findAnnotatableCellAt(
@@ -1640,6 +1864,21 @@ export function installQbotDrawPlugin(
       case 'qbotdraw:set_layer_visibility':
         setLayerVisibility(parsed.layerId, parsed.visible);
         break;
+      case 'qbotdraw:insert_hitl_node':
+        insertHitlNodeNear(parsed.kind, parsed.label, parsed.nearNodeId);
+        break;
+      case 'qbotdraw:hitl_drag_move':
+        handleHitlDragMove(parsed.x, parsed.y);
+        break;
+      case 'qbotdraw:hitl_drag_drop':
+        handleHitlDragDrop(parsed.kind, parsed.x, parsed.y);
+        break;
+      case 'qbotdraw:hitl_drag_cancel':
+        setDragHoverCell(null);
+        break;
+      case 'qbotdraw:refresh_libraries':
+        registerHitlPalette();
+        break;
       case 'qbotdraw:annotate_drag_move':
         handleAnnotateDragMove(parsed.x, parsed.y);
         break;
@@ -1732,7 +1971,13 @@ export function installQbotDrawPlugin(
   graph.container?.addEventListener?.('scroll', onContainerScroll);
 
   // 4. Inbound non-string JS object postMessage listener from Workbench host
-  const onWindowMessage = (ev: { data: unknown }) => {
+  const onWindowMessage = (ev: { data: unknown; origin?: string }) => {
+    if (
+      allowedHostOrigins.size > 0 &&
+      (!ev.origin || !allowedHostOrigins.has(ev.origin))
+    ) {
+      return;
+    }
     if (typeof ev.data !== 'object' || ev.data === null) return;
     const parsed = EmbedPluginMessageSchema.safeParse(ev.data);
     if (parsed.success) {
@@ -1748,6 +1993,7 @@ export function installQbotDrawPlugin(
     }
   }
   syncHumanOverlaysNow();
+  registerHitlPalette();
 
   // Announce plugin readiness to parent Embed Workbench
   postToParent({

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createEmptyMxFileXml } from '@qbotdraw/protocol';
 import {
   EmbedBridgeController,
@@ -251,6 +251,104 @@ describe('EmbedBridgeController', () => {
     await expect(p2).resolves.toBe(edited2);
     expect(bridge.getCurrentXml()).toBe(edited2);
 
+    bridge.detach();
+  });
+});
+
+
+describe('EmbedBridgeController custom libraries and origin security', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('injects customLibraryUrls into configure and supports updating them', () => {
+    const bus = createMockBus();
+    const sentMessages: unknown[] = [];
+    const bridge = new EmbedBridgeController({
+      loadTimeoutMs: 0,
+      windowBus: bus,
+      customLibraryUrls: ['/api/libraries/hitl.xml'],
+      getIframeWindow: () => ({
+        postMessage(message) {
+          sentMessages.push(message);
+        },
+      }),
+    });
+    bridge.attach();
+
+    bus.emit(JSON.stringify({ event: 'configure' }));
+    expect(JSON.parse(sentMessages[0] as string)).toEqual({
+      action: 'configure',
+      config: {
+        compressXml: false,
+        defaultEdgeLength: 60,
+        defaultCustomLibraries: ['/api/libraries/hitl.xml'],
+        customLibraries: ['/api/libraries/hitl.xml'],
+      },
+    });
+
+    bridge.setCustomLibraryUrls(['/libraries/one.xml', '/libraries/two.xml']);
+    bus.emit(JSON.stringify({ event: 'configure' }));
+    expect(JSON.parse(sentMessages[1] as string)).toMatchObject({
+      action: 'configure',
+      config: {
+        defaultCustomLibraries: ['/libraries/one.xml', '/libraries/two.xml'],
+        customLibraries: ['/libraries/one.xml', '/libraries/two.xml'],
+      },
+    });
+
+    bridge.setCustomLibraryUrls([]);
+    bus.emit(JSON.stringify({ event: 'configure' }));
+    const clearedConfig = JSON.parse(sentMessages[2] as string).config as Record<string, unknown>;
+    expect(clearedConfig).not.toHaveProperty('defaultCustomLibraries');
+    expect(clearedConfig).not.toHaveProperty('customLibraries');
+    bridge.detach();
+  });
+
+  it('rejects untrusted and missing origins by default while accepting browser and Draw.io origins', () => {
+    vi.stubGlobal('window', { location: { origin: 'http://127.0.0.1:5173' } });
+    const bus = createMockBus();
+    const sentMessages: unknown[] = [];
+    const bridge = new EmbedBridgeController({
+      loadTimeoutMs: 0,
+      windowBus: bus,
+      targetOrigin: 'http://127.0.0.1:17734',
+      getIframeWindow: () => ({
+        postMessage(message) {
+          sentMessages.push(message);
+        },
+      }),
+    });
+    bridge.attach();
+
+    bus.emit(JSON.stringify({ event: 'configure' }), 'https://evil.example');
+    bus.emit(JSON.stringify({ event: 'configure' }), '');
+    expect(sentMessages).toHaveLength(0);
+    expect(bridge.getPhase()).toBe('booting');
+
+    bus.emit(JSON.stringify({ event: 'configure' }), 'https://embed.diagrams.net');
+    expect(sentMessages).toHaveLength(1);
+    bus.emit(JSON.stringify({ event: 'configure' }), 'http://127.0.0.1:5173');
+    expect(sentMessages).toHaveLength(2);
+    bus.emit(JSON.stringify({ event: 'configure' }), 'http://127.0.0.1:17734');
+    expect(sentMessages).toHaveLength(3);
+    expect(bridge.getPhase()).toBe('configured');
+    bridge.detach();
+  });
+
+  it('preserves the explicit empty-origin-list testing escape hatch', () => {
+    const bus = createMockBus();
+    const onPluginMessage = vi.fn();
+    const bridge = new EmbedBridgeController({
+      loadTimeoutMs: 0,
+      windowBus: bus,
+      allowedOrigins: [],
+      getIframeWindow: () => null,
+      callbacks: { onPluginMessage },
+    });
+    bridge.attach();
+    bus.emit({ type: 'qbotdraw:plugin_ready', pageId: 'page-1' }, 'https://untrusted.example');
+    expect(onPluginMessage).toHaveBeenCalledWith({ type: 'qbotdraw:plugin_ready', pageId: 'page-1' });
     bridge.detach();
   });
 });
