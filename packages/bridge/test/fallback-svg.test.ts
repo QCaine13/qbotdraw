@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { findChildElements, parseXml, XmlElementNode } from '@qbotdraw/protocol';
+import {
+  findChildElements,
+  getNodePreset,
+  HITL_NODE_CATALOG,
+  parseXml,
+  XmlElementNode,
+} from '@qbotdraw/protocol';
 import { CanvasStore } from '../src/canvas-store.js';
 
 const esc = (s: string) =>
@@ -109,6 +115,64 @@ describe('CanvasStore.renderFallbackSvg', () => {
 
   it('is deterministic', () => {
     expect(render([ZONE, APP, DB, EDGE].join('\n'))).toBe(render([ZONE, APP, DB, EDGE].join('\n')));
+  });
+});
+
+describe('HITL fallback SVG rendering', () => {
+  const cells = HITL_NODE_CATALOG.map((entry, index) => {
+    const preset = getNodePreset(entry.kind);
+    const x = (index % 3) * 240;
+    const y = Math.floor(index / 3) * 100;
+    return `<mxCell id="${entry.kind}" value="${esc(entry.nameZh)}" style="${esc(preset.style)}" vertex="1" parent="1"><mxGeometry x="${x}" y="${y}" width="${preset.width}" height="${preset.height}" as="geometry"/></mxCell>`;
+  });
+  const svg = render(cells.join('\n'));
+
+  it('renders every HITL kind as a rounded card with a semantic group and inline vector badge', () => {
+    const doc = parseXml(svg);
+    const groups = collect(doc.root, 'g').filter((group) => group.attrs['data-kind']);
+    expect(groups.map((group) => group.attrs['data-kind'])).toEqual(
+      HITL_NODE_CATALOG.map((entry) => entry.kind),
+    );
+    expect(svg).not.toContain('data:image/svg+xml');
+    for (const entry of HITL_NODE_CATALOG) {
+      const group = groups.find((candidate) => candidate.attrs['data-kind'] === entry.kind)!;
+      expect(group.attrs['data-id']).toBe(entry.kind);
+      const card = collect(group, 'rect')[0]!;
+      expect(card.attrs.rx).toBe('8');
+      expect(card.attrs.fill).toBe(entry.fillColor);
+      expect(card.attrs.stroke).toBe(entry.accentColor);
+      expect(card.attrs['stroke-width']).toBe('1.5');
+      const icon = collect(group, 'svg').find(
+        (candidate) => candidate.attrs['data-icon-kind'] === entry.kind,
+      );
+      expect(icon).toBeDefined();
+      expect(icon!.attrs.viewBox).toBe('0 0 24 24');
+      expect(collect(icon!, 'path').length + collect(icon!, 'circle').length).toBeGreaterThan(0);
+      expect(collect(group, 'g').some((badge) => badge.attrs.class === 'hitl-badge')).toBe(true);
+    }
+  });
+
+  it('keeps every label to the right of its icon', () => {
+    const doc = parseXml(svg);
+    const groups = collect(doc.root, 'g').filter((group) => group.attrs['data-kind']);
+    for (const group of groups) {
+      const icon = collect(group, 'svg').find((candidate) => candidate.attrs['data-icon-kind'])!;
+      const text = collect(group, 'text')[0]!;
+      const iconRight = Number(icon.attrs.x) + Number(icon.attrs.width);
+      expect(Number(text.attrs.x)).toBeGreaterThanOrEqual(iconRight + 6);
+    }
+  });
+
+  it('enforces icon clearance even when a custom HITL style omits spacingLeft', () => {
+    const style = getNodePreset('approval_gate').style.replace('spacingLeft=34;', '');
+    const custom = render(
+      `<mxCell id="gate" value="审批" style="${esc(style)}" vertex="1" parent="1"><mxGeometry x="0" y="0" width="200" height="64" as="geometry"/></mxCell>`,
+    );
+    const doc = parseXml(custom);
+    const group = collect(doc.root, 'g').find((candidate) => candidate.attrs['data-kind'] === 'approval_gate')!;
+    const icon = collect(group, 'svg').find((candidate) => candidate.attrs['data-icon-kind'])!;
+    const text = collect(group, 'text')[0]!;
+    expect(Number(text.attrs.x)).toBeGreaterThanOrEqual(Number(icon.attrs.x) + Number(icon.attrs.width) + 6);
   });
 });
 

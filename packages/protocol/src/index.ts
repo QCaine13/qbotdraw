@@ -7,3 +7,5 @@ export * from './selection.js';
 export * from './rpc.js';
 export * from './mcp.js';
 export * from './json-schema.js';
+export * from './hitl-icons.js';
+export * from './hitl-library.js';

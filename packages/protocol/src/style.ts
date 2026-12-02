@@ -4,6 +4,16 @@
  */
 
 import type { HumanAnnotationState } from './ir.js';
+import {
+  HITL_ICON_SVGS,
+  HITL_NODE_KINDS,
+  HITL_NODE_PALETTES,
+  isHitlNodeKind,
+  svgToDrawioDataUri,
+  type HitlNodeKind,
+} from './hitl-icons.js';
+
+export type DiagramThemeId = 'product-flow' | 'blueprint' | 'high-contrast';
 
 export interface StyleEntry {
   key: string;
@@ -151,12 +161,168 @@ const NODE_KIND_PRESETS: Record<string, NodeStylePreset> = {
   },
 };
 
+const BLUEPRINT_NODE_COLORS: Record<string, { fillColor: string; strokeColor: string }> = {
+  service: { fillColor: '#e0f2fe', strokeColor: '#0284c7' },
+  database: { fillColor: '#e2e8f0', strokeColor: '#475569' },
+  queue: { fillColor: '#e0f2fe', strokeColor: '#0369a1' },
+  actor: { fillColor: '#e2e8f0', strokeColor: '#475569' },
+  decision: { fillColor: '#e0f2fe', strokeColor: '#0369a1' },
+  note: { fillColor: '#f1f5f9', strokeColor: '#475569' },
+  group: { fillColor: '#f1f5f9', strokeColor: '#475569' },
+  process: { fillColor: '#e2e8f0', strokeColor: '#475569' },
+  container: { fillColor: '#f1f5f9', strokeColor: '#475569' },
+  generic: { fillColor: '#ffffff', strokeColor: '#334155' },
+};
+
+function normalizeTheme(themeId?: DiagramThemeId): DiagramThemeId {
+  return themeId === 'blueprint' || themeId === 'high-contrast' ? themeId : 'product-flow';
+}
+
+function buildHitlNodePreset(kind: HitlNodeKind, themeId: DiagramThemeId): NodeStylePreset {
+  const palette = HITL_NODE_PALETTES[kind];
+  const blueprint = themeId === 'blueprint';
+  const highContrast = themeId === 'high-contrast';
+  return {
+    style: serializeStyle({
+      shape: 'label',
+      image: svgToDrawioDataUri(HITL_ICON_SVGS[kind]),
+      imageAlign: 'left',
+      imageVerticalAlign: 'middle',
+      imageWidth: '22',
+      imageHeight: '22',
+      spacingLeft: '34',
+      spacingRight: '10',
+      align: 'left',
+      verticalAlign: 'middle',
+      whiteSpace: 'wrap',
+      html: '1',
+      rounded: '1',
+      absoluteArcSize: '1',
+      arcSize: blueprint ? '8' : '16',
+      fillColor: highContrast ? '#ffffff' : blueprint ? '#e2e8f0' : palette.fillColor,
+      strokeColor: highContrast ? '#000000' : blueprint ? '#475569' : palette.accentColor,
+      fontColor: highContrast ? '#000000' : blueprint ? '#0f172a' : '#334155',
+      strokeWidth: highContrast ? '2' : '1.5',
+      qbotdrawKind: kind,
+    }),
+    width: 200,
+    height: 64,
+  };
+}
+
+function buildLegacyNodePreset(
+  kind: string,
+  preset: NodeStylePreset,
+  themeId: DiagramThemeId,
+): NodeStylePreset {
+  if (themeId === 'product-flow') return preset;
+  const props = parseStyle(preset.style);
+  const colors = BLUEPRINT_NODE_COLORS[kind] ?? BLUEPRINT_NODE_COLORS.generic!;
+  props.fillColor = themeId === 'high-contrast' ? '#ffffff' : colors.fillColor;
+  props.strokeColor = themeId === 'high-contrast' ? '#000000' : colors.strokeColor;
+  props.fontColor = themeId === 'high-contrast' ? '#000000' : '#0f172a';
+  props.strokeWidth = themeId === 'high-contrast' ? '2' : '1.5';
+  if (props.rounded === '1') {
+    props.absoluteArcSize = '1';
+    props.arcSize = themeId === 'blueprint' ? '8' : '16';
+  }
+  props.qbotdrawKind = kind;
+  return { ...preset, style: serializeStyle(props) };
+}
+
 export const DEFAULT_EDGE_STYLE =
   'edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=classic;strokeColor=#475569;labelPerimeter=1;labelBackgroundColor=default;defaultLabelBackgroundColor=page;labelPlacement=auto;';
 
-export function getNodePreset(kind?: string): NodeStylePreset {
-  if (!kind) return NODE_KIND_PRESETS.generic!;
-  return NODE_KIND_PRESETS[kind.toLowerCase()] ?? NODE_KIND_PRESETS.generic!;
+export interface EdgeStylePreset {
+  style: string;
+}
+
+export const SEMANTIC_EDGE_KINDS = [
+  'sync_call',
+  'async_event',
+  'human_command',
+  'ai_stream',
+  'approval_pass',
+  'approval_reject',
+  'fallback_escalation',
+  'context_read',
+] as const;
+
+export type SemanticEdgeKind = (typeof SEMANTIC_EDGE_KINDS)[number];
+
+interface EdgeVisual {
+  accentColor: string;
+  dashed: boolean;
+  endArrow: string;
+}
+
+const EDGE_VISUALS: Record<SemanticEdgeKind, EdgeVisual> = {
+  sync_call: { accentColor: '#2563eb', dashed: false, endArrow: 'classic' },
+  async_event: { accentColor: '#7c3aed', dashed: true, endArrow: 'open' },
+  human_command: { accentColor: '#d97706', dashed: false, endArrow: 'block' },
+  ai_stream: { accentColor: '#6366f1', dashed: true, endArrow: 'open' },
+  approval_pass: { accentColor: '#16a34a', dashed: false, endArrow: 'block' },
+  approval_reject: { accentColor: '#e11d48', dashed: true, endArrow: 'open' },
+  fallback_escalation: { accentColor: '#ea580c', dashed: true, endArrow: 'block' },
+  context_read: { accentColor: '#0284c7', dashed: true, endArrow: 'open' },
+};
+
+function buildEdgePreset(edgeKind: SemanticEdgeKind, themeId: DiagramThemeId): EdgeStylePreset {
+  const visual = EDGE_VISUALS[edgeKind];
+  const props: Record<string, string> = {
+    edgeStyle: 'orthogonalEdgeStyle',
+    rounded: '1',
+    orthogonalLoop: '1',
+    jettySize: 'auto',
+    html: '1',
+    endArrow: visual.endArrow,
+    endFill: visual.endArrow === 'open' ? '0' : '1',
+    strokeColor:
+      themeId === 'high-contrast'
+        ? '#000000'
+        : themeId === 'blueprint'
+          ? '#475569'
+          : visual.accentColor,
+    fontColor: themeId === 'high-contrast' ? '#000000' : '#334155',
+    strokeWidth: themeId === 'high-contrast' ? '2' : '1.5',
+    labelPerimeter: '1',
+    labelBackgroundColor: 'default',
+    defaultLabelBackgroundColor: 'page',
+    labelPlacement: 'auto',
+    qbotdrawEdgeKind: edgeKind,
+  };
+  if (visual.dashed) {
+    props.dashed = '1';
+    props.dashPattern = edgeKind === 'ai_stream' ? '3 3' : '6 4';
+  }
+  return { style: serializeStyle(props) };
+}
+
+export const EDGE_KIND_PRESETS: Record<SemanticEdgeKind, EdgeStylePreset> = {
+  sync_call: buildEdgePreset('sync_call', 'product-flow'),
+  async_event: buildEdgePreset('async_event', 'product-flow'),
+  human_command: buildEdgePreset('human_command', 'product-flow'),
+  ai_stream: buildEdgePreset('ai_stream', 'product-flow'),
+  approval_pass: buildEdgePreset('approval_pass', 'product-flow'),
+  approval_reject: buildEdgePreset('approval_reject', 'product-flow'),
+  fallback_escalation: buildEdgePreset('fallback_escalation', 'product-flow'),
+  context_read: buildEdgePreset('context_read', 'product-flow'),
+};
+
+export function getNodePreset(kind?: string, themeId?: DiagramThemeId): NodeStylePreset {
+  const normalizedKind = kind?.toLowerCase();
+  const theme = normalizeTheme(themeId);
+  if (isHitlNodeKind(normalizedKind)) return buildHitlNodePreset(normalizedKind, theme);
+  const legacyKind = normalizedKind && NODE_KIND_PRESETS[normalizedKind] ? normalizedKind : 'generic';
+  return buildLegacyNodePreset(legacyKind, NODE_KIND_PRESETS[legacyKind]!, theme);
+}
+
+export function getEdgePreset(edgeKind?: string, themeId?: DiagramThemeId): EdgeStylePreset {
+  const normalizedKind = edgeKind?.toLowerCase();
+  if ((SEMANTIC_EDGE_KINDS as readonly string[]).includes(normalizedKind ?? '')) {
+    return buildEdgePreset(normalizedKind as SemanticEdgeKind, normalizeTheme(themeId));
+  }
+  return { style: DEFAULT_EDGE_STYLE };
 }
 
 export function applyDraftStyle(baseStyle: string, isEdge: boolean, isGroup = false): string {
@@ -343,12 +509,27 @@ export function buildHumanConnectorStyle(state: HumanAnnotationState = 'draft'):
 export function inferNodeKindFromStyle(style?: string): string {
   if (!style) return 'generic';
   const props = parseStyle(style);
+  if (props.qbotdrawKind) return props.qbotdrawKind.toLowerCase();
+
+  for (const [kind, preset] of Object.entries(NODE_KIND_PRESETS)) {
+    if (style === preset.style) return kind;
+  }
+
   const shape = (props.shape ?? '').toLowerCase();
   if (shape.includes('cylinder')) return 'database';
   if (shape === 'umlactor' || shape.includes('actor')) return 'actor';
   if (shape === 'note') return 'note';
   if (shape === 'process') return 'queue';
   if ('rhombus' in props || shape === 'rhombus') return 'decision';
-  if ('swimlane' in props || props.container === '1') return 'group';
+  if ('swimlane' in props || shape === 'swimlane') return 'container';
+  if (props.container === '1') return 'group';
+  if (props.fillColor === '#dae8fc' && props.strokeColor === '#6c8ebf') return 'service';
+  if (props.fillColor === '#e1d5e7' && props.strokeColor === '#9673a6') return 'process';
   return 'generic';
+}
+
+export function inferEdgeKindFromStyle(style?: string): string | undefined {
+  if (!style) return undefined;
+  const edgeKind = parseStyle(style).qbotdrawEdgeKind;
+  return edgeKind ? edgeKind.toLowerCase() : undefined;
 }

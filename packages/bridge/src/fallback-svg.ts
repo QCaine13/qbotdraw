@@ -1,4 +1,13 @@
-import { CanvasSnapshot, GraphEdge, GraphNode, GraphPage, parseStyle } from '@qbotdraw/protocol';
+import {
+  CanvasSnapshot,
+  GraphEdge,
+  GraphNode,
+  GraphPage,
+  HITL_ICON_SVGS,
+  inferNodeKindFromStyle,
+  isHitlNodeKind,
+  parseStyle,
+} from '@qbotdraw/protocol';
 
 /**
  * Headless, dependency-free SVG preview of one CanvasSnapshot page.
@@ -556,7 +565,9 @@ function renderNodeLabel(p: PreparedNode): string {
     h -= dy * 3;
   }
   if (shape === 'swimlane') h = Math.min(h, num(style.startSize, 23));
-  const left = spacing + num(style.spacingLeft, 0) + 2;
+  const kind = inferNodeKindFromStyle(node.style);
+  const iconClearance = isHitlNodeKind(kind) ? 10 + num(style.imageWidth, 22) + 6 : 0;
+  const left = Math.max(spacing + num(style.spacingLeft, 0) + 2, iconClearance);
   const right = spacing + num(style.spacingRight, 0) + 2;
   const top = spacing + num(style.spacingTop, 0);
   const bottom = spacing + num(style.spacingBottom, 0);
@@ -564,6 +575,45 @@ function renderNodeLabel(p: PreparedNode): string {
   const vAlign = shape === 'swimlane' ? 'middle' : style.verticalAlign ?? 'middle';
   const layout = layoutText(lines, inner, style.align ?? 'center', vAlign, true);
   return renderText(layout, { size, color: font });
+}
+
+function renderHitlBadge(p: PreparedNode, kind: keyof typeof HITL_ICON_SVGS): string {
+  const { box, style } = p;
+  const iconWidth = Math.max(1, num(style.imageWidth, 22));
+  const iconHeight = Math.max(1, num(style.imageHeight, 22));
+  const badgeWidth = iconWidth + 6;
+  const badgeHeight = iconHeight + 6;
+  const badgeX = box.x + 7;
+  const badgeY = box.y + (box.h - badgeHeight) / 2;
+  const iconX = badgeX + 3;
+  const iconY = badgeY + 3;
+  const stroke = color(style.strokeColor) ?? '#475569';
+  const fill = color(style.fillColor) ?? '#ffffff';
+  const icon = HITL_ICON_SVGS[kind]
+    .replace(
+      '<svg ',
+      `<svg data-icon-kind="${kind}" x="${n(iconX)}" y="${n(iconY)}" width="${n(iconWidth)}" height="${n(iconHeight)}" `,
+    )
+    .replace(' width="24" height="24"', '');
+  return (
+    `<g class="hitl-badge">` +
+    `<rect x="${n(badgeX)}" y="${n(badgeY)}" width="${n(badgeWidth)}" height="${n(badgeHeight)}" rx="7" fill="${escapeXml(fill)}" stroke="${escapeXml(stroke)}" stroke-width="1"/>` +
+    `<path d="M${n(badgeX + 1.5)} ${n(badgeY + 7)}V${n(badgeY + badgeHeight - 7)}" stroke="${escapeXml(stroke)}" stroke-width="3" stroke-linecap="round"/>` +
+    icon +
+    '</g>'
+  );
+}
+
+function renderNode(p: PreparedNode): string {
+  const kind = inferNodeKindFromStyle(p.node.style);
+  if (!isHitlNodeKind(kind)) return renderNodeShape(p) + renderNodeLabel(p);
+  return (
+    `<g data-kind="${kind}" data-id="${escapeXml(p.node.id)}" class="hitl-node">` +
+    renderNodeShape(p) +
+    renderHitlBadge(p, kind) +
+    renderNodeLabel(p) +
+    '</g>'
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -966,7 +1016,9 @@ export function renderFallbackSvg(snapshot: CanvasSnapshot, pageId?: string): st
   if (nodes.length === 0) return EMPTY_SVG;
 
   for (const a of nodes) {
-    a.isContainer = nodes.some((b) => b !== a && contains(a.box, b.box));
+    a.isContainer =
+      !isHitlNodeKind(inferNodeKindFromStyle(a.node.style)) &&
+      nodes.some((b) => b !== a && contains(a.box, b.box));
   }
   const byId = new Map(nodes.map((p) => [p.node.id, p]));
 
@@ -1031,7 +1083,7 @@ export function renderFallbackSvg(snapshot: CanvasSnapshot, pageId?: string): st
   out.push(
     '<g class="nodes">',
     ...containers.map(renderNodeLabel),
-    ...others.map((p) => renderNodeShape(p) + renderNodeLabel(p)),
+    ...others.map(renderNode),
     '</g>',
   );
   if (edgeLabels.length > 0) {
