@@ -53,6 +53,10 @@ describe('workbench /api/config → Draw.io library wiring', () => {
     expect(resolveLibraryUrl('javascript:alert(1)', BRIDGE)).toBeNull();
     expect(resolveLibraryUrl('file:///etc/passwd', BRIDGE)).toBeNull();
     expect(resolveLibraryUrl('   ', BRIDGE)).toBeNull();
+    // Local filesystem entries are never forwarded to the Draw.io iframe.
+    for (const local of ['~/libs/team.xml', '/Users/me/libs/team.xml', './team.xml', 'C:\\libs\\team.xml', '//evil.example/x.xml']) {
+      expect(resolveLibraryUrl(local, BRIDGE)).toBeNull();
+    }
   });
 
   it('puts the HITL library first, then enabled custom libraries, de-duplicated', () => {
@@ -60,9 +64,14 @@ describe('workbench /api/config → Draw.io library wiring', () => {
       resolveDrawioLibraryUrls({
         bridgeHttpUrl: BRIDGE,
         hitlLibraryUrl: '/api/libraries/hitl.xml',
-        customLibraryPaths: ['/libraries/team.xml', `${BRIDGE}/api/libraries/hitl.xml`, 'javascript:void 0'],
+        customLibraryPaths: [
+          'https://cdn.example.com/team.xml',
+          `${BRIDGE}/api/libraries/hitl.xml`,
+          '~/private/lib.xml',
+          'javascript:void 0',
+        ],
       }),
-    ).toEqual([`${BRIDGE}/api/libraries/hitl.xml`, `${BRIDGE}/libraries/team.xml`]);
+    ).toEqual([`${BRIDGE}/api/libraries/hitl.xml`, 'https://cdn.example.com/team.xml']);
     expect(resolveDrawioLibraryUrls({ bridgeHttpUrl: BRIDGE })).toEqual([`${BRIDGE}${DEFAULT_HITL_LIBRARY_PATH}`]);
     expect(resolveDrawioLibraryUrls({ bridgeHttpUrl: BRIDGE, hitlLibraryUrl: null })).toEqual([]);
   });

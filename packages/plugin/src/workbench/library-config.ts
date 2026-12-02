@@ -43,16 +43,25 @@ export function enabledLibraryPaths(entries: readonly CustomLibraryEntry[]): str
   return entries.filter((entry) => entry.enabled && entry.urlOrPath.trim()).map((entry) => entry.urlOrPath);
 }
 
+/** Bridge-relative path prefixes the Bridge actually serves (HTTP API + self-hosted Draw.io). */
+const BRIDGE_SERVED_PREFIXES = ['/api/', '/drawio/'];
+
 /**
  * Resolves a library URL or Bridge-relative path to an absolute http(s) URL.
  * Absolute URLs are required because the Draw.io iframe (e.g.
  * `embed.diagrams.net`) would otherwise resolve `/api/...` against its own origin.
- * Returns `null` for anything that is not http(s) (e.g. `file:`, `javascript:`).
+ *
+ * Only absolute http(s) URLs and Bridge-served paths (`/api/...`, `/drawio/...`)
+ * are accepted. Local filesystem entries (`~/lib.xml`, `/Users/...`, `file:`)
+ * return `null`: no Bridge route serves them, and forwarding them would leak
+ * private paths into a possibly third-party Draw.io iframe.
  */
 export function resolveLibraryUrl(urlOrPath: string, bridgeHttpUrl: string): string | null {
   const trimmed = urlOrPath.trim();
   if (!trimmed) return null;
   try {
+    if (/^https?:\/\//i.test(trimmed)) return new URL(trimmed).toString();
+    if (!BRIDGE_SERVED_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) return null;
     const url = new URL(trimmed, `${bridgeHttpUrl.replace(/\/+$/, '')}/`);
     return url.protocol === 'http:' || url.protocol === 'https:' ? url.toString() : null;
   } catch {
