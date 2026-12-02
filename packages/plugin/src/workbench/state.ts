@@ -24,14 +24,21 @@ import {
   ChatThreadSummarySchema,
   ContextMode,
   createEmptyMxFileXml,
+  DEFAULT_QBOTDRAW_SETTINGS,
   DetectedAction,
+  DiagramTemplate,
+  DiagramTemplateSchema,
   DryRunStep,
   extractSelectionContext,
+  getNodePreset,
   GraphPatch,
+  GraphPatchOp,
+  HITL_NODE_CATALOG,
   HUMAN_ANNOTATION_OPEN_STATES,
   HumanAnnotationInfo,
   HumanAnnotationState,
   listHumanAnnotationInfos,
+  NodeMetadata,
   parseMxGraphXml,
   ProposalDecisionParamsSchema,
   ProviderInfo,
@@ -40,10 +47,14 @@ import {
   QbotApprovalDecisionParamsSchema,
   QbotApprovalRequestEvent,
   QbotApprovalRequestEventSchema,
+  QbotdrawSettings,
+  QbotdrawSettingsSchema,
   ReviewProgressEvent,
   ReviewProgressEventSchema,
   RPC_METHODS,
   SelectionContext,
+  serializeStyle,
+  SettingsUpdatedEventSchema,
   WelcomeResult,
 } from '@qbotdraw/protocol';
 import { BridgeWsClient, ConnectionStatus } from '../shared/ws-client.js';
@@ -97,6 +108,8 @@ export interface WorkbenchState {
   selectedIds: string[];
   selectionContext: SelectionContext | null;
   providers: ProviderInfo[];
+  settings: QbotdrawSettings;
+  templates: DiagramTemplate[];
   selectedAgentId: string;
   selectedModel: string;
   multiReviewAgentIds: string[];
@@ -139,6 +152,8 @@ export interface CanvasSyncBridge {
     options?: { background?: string },
   ) => Promise<PageExportObservation>;
   requestXml?: () => Promise<string | null>;
+  insertHitlNode?: (kind: string, label?: string, nearNodeId?: string) => void;
+  refreshLibraries?: (libraryUrls?: string[]) => void;
   /**
    * Tells the native Draw.io plugin (when present) that a card changed state so
    * it can track in-flight `sending` cards; the XML is pushed separately.
@@ -158,13 +173,26 @@ interface AnnotationThreadMemo {
   replyAgent?: string;
 }
 
+export type NodeSemanticsUpdate = NodeMetadata & {
+  label?: string;
+  kind?: string;
+  metadata?: NodeMetadata;
+};
+
+export type EdgeSemanticsUpdate = NodeMetadata & {
+  label?: string;
+  edgeKind?: string;
+  metadata?: NodeMetadata;
+};
+
 export interface WorkbenchControllerOptions {
   bridgeHttpUrl?: string;
+  bridgeToken?: string;
   initialXml?: string;
   docTitle?: string;
   wsClient?: BridgeWsClient | null;
   canvasBridge?: CanvasSyncBridge | null;
-  fetchFn?: typeof fetch;
+  fetchFn?: typeof fetch | null;
   maxUndoHistory?: number;
 }
 
@@ -217,6 +245,7 @@ export class WorkbenchStateController {
   private readonly wsClient: BridgeWsClient | null;
   private readonly canvasBridge: CanvasSyncBridge | null;
   private readonly fetchFn: typeof fetch | null;
+  private readonly bridgeToken?: string;
   private readonly maxUndoHistory: number;
   private readonly undoStack: string[] = [];
   private readonly cleanups: Array<() => void> = [];
@@ -236,7 +265,10 @@ export class WorkbenchStateController {
 
     this.wsClient = options.wsClient ?? null;
     this.canvasBridge = options.canvasBridge ?? null;
-    this.fetchFn = options.fetchFn ?? (typeof fetch !== 'undefined' ? fetch.bind(globalThis) : null);
+    this.fetchFn = options.fetchFn !== undefined
+      ? options.fetchFn
+      : (typeof fetch !== 'undefined' ? fetch.bind(globalThis) : null);
+    this.bridgeToken = options.bridgeToken;
     this.maxUndoHistory = options.maxUndoHistory ?? 30;
 
     let initialSnapshot: CanvasSnapshot | null = null;
@@ -261,6 +293,8 @@ export class WorkbenchStateController {
       selectedIds: [],
       selectionContext: initialSnapshot ? extractSelectionContext(initialSnapshot, []) : null,
       providers: DEFAULT_FALLBACK_PROVIDERS,
+      settings: QbotdrawSettingsSchema.parse(DEFAULT_QBOTDRAW_SETTINGS),
+      templates: [],
       selectedAgentId: 'cli:claude',
       selectedModel: '',
       multiReviewAgentIds: ['cli:claude', 'cli:agy', 'cli:kimi'],
@@ -307,6 +341,19 @@ export class WorkbenchStateController {
   subscribe(listener: StateListener): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  private apiHeaders(contentType = false): Record<string, string> {
+    return {
+      Accept: 'application/json',
+      ...(contentType ? { 'Content-Type': 'application/json' } : {}),
+      ...(this.bridgeToken ? { Authorization: `Bearer ${this.bridgeToken}` } : {}),
+    };
+  }
+
+  private async readApiError(res: Response, fallback: string): Promise<Error> {
+    const body = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
+    return new Error(body.error ?? body.message ?? fallback);
   }
 
   // -------------------------------------------------------------------------
@@ -387,7 +434,7 @@ export class WorkbenchStateController {
       };
     }
     const res = await this.fetchFn(`${this.state.bridgeHttpUrl}/api/file`, {
-      headers: { Accept: 'application/json' },
+      headers: this.apiHeaders(),
     });
     if (!res.ok) {
       return {
@@ -431,7 +478,7 @@ export class WorkbenchStateController {
     }
     const res = await this.fetchFn(`${this.state.bridgeHttpUrl}/api/file/save-as`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: this.apiHeaders(true),
       body: JSON.stringify({
         path: params.targetPath,
         switchTarget: params.switchTarget ?? true,
@@ -631,6 +678,388 @@ export class WorkbenchStateController {
   }
 
   // -------------------------------------------------------------------------
+  // Settings, Templates & Semantic Editing
+  // -------------------------------------------------------------------------
+
+  async fetchSettings(): Promise<QbotdrawSettings> {
+    if (!this.fetchFn) return this.state.settings;
+    const res = await this.fetchFn(`${this.state.bridgeHttpUrl}/api/settings`, {
+      headers: this.apiHeaders(),
+    });
+    if (!res.ok) throw await this.readApiError(res, '读取定制设置失败');
+    const body = (await res.json()) as { settings?: unknown } | unknown;
+    const raw =
+      typeof body === 'object' && body !== null && 'settings' in body
+        ? (body as { settings: unknown }).settings
+        : body;
+    const settings = QbotdrawSettingsSchema.parse(raw);
+    this.patchState({ settings });
+    return settings;
+  }
+
+  async saveSettings(next: QbotdrawSettings): Promise<QbotdrawSettings> {
+    const settings = QbotdrawSettingsSchema.parse(next);
+    let saved = settings;
+    if (this.fetchFn) {
+      const res = await this.fetchFn(`${this.state.bridgeHttpUrl}/api/settings`, {
+        method: 'PUT',
+        headers: this.apiHeaders(true),
+        body: JSON.stringify({ settings }),
+      });
+      if (!res.ok) throw await this.readApiError(res, '保存定制设置失败');
+      const body = (await res.json().catch(() => ({}))) as { settings?: unknown };
+      if (body.settings !== undefined) saved = QbotdrawSettingsSchema.parse(body.settings);
+    }
+    this.patchState({ settings: saved, bannerNotice: '定制设置已保存' });
+    if (this.state.nativePluginActive) {
+      this.canvasBridge?.refreshLibraries?.(
+        saved.customLibraries.filter((library) => library.enabled).map((library) => library.urlOrPath),
+      );
+    }
+    return saved;
+  }
+
+  async fetchTemplates(): Promise<DiagramTemplate[]> {
+    if (!this.fetchFn) return this.state.templates;
+    const res = await this.fetchFn(`${this.state.bridgeHttpUrl}/api/templates`, {
+      headers: this.apiHeaders(),
+    });
+    if (!res.ok) throw await this.readApiError(res, '读取模板库失败');
+    const body = (await res.json()) as { templates?: unknown } | unknown;
+    const raw = Array.isArray(body)
+      ? body
+      : typeof body === 'object' && body !== null && 'templates' in body
+        ? (body as { templates: unknown }).templates
+        : [];
+    if (!Array.isArray(raw)) throw new Error('模板库响应格式无效');
+    const templates = raw.map((item) => DiagramTemplateSchema.parse(item));
+    this.patchState({ templates });
+    return templates;
+  }
+
+  private instantiateTemplateOps(template: DiagramTemplate, pageId: string): GraphPatchOp[] {
+    const page = getActivePage(this.state.snapshot, pageId);
+    const existingIds = new Set([
+      ...(page?.nodes.map((node) => node.id) ?? []),
+      ...(page?.edges.map((edge) => edge.id) ?? []),
+    ]);
+    const idMap = new Map<string, string>();
+    for (const op of template.ops) {
+      if (op.op === 'add_node' && op.id && existingIds.has(op.id)) {
+        const nextId = makeId('node');
+        idMap.set(op.id, nextId);
+        existingIds.add(nextId);
+      }
+    }
+    return template.ops.flatMap((op): GraphPatchOp[] => {
+      if (op.op === 'add_page') return [];
+      if (op.op === 'add_node') {
+        const id = op.id ? (idMap.get(op.id) ?? op.id) : undefined;
+        if (op.nearNodeId) idMap.set(op.nearNodeId, idMap.get(op.nearNodeId) ?? op.nearNodeId);
+        return [{
+          ...op,
+          pageId,
+          ...(id ? { id } : {}),
+          ...(op.nearNodeId ? { nearNodeId: idMap.get(op.nearNodeId) ?? op.nearNodeId } : {}),
+        } as GraphPatchOp];
+      }
+      if (op.op === 'add_edge') {
+        const id = op.id && existingIds.has(op.id) ? makeId('edge') : op.id;
+        if (id) existingIds.add(id);
+        return [{
+          ...op,
+          pageId,
+          ...(id ? { id } : {}),
+          source: idMap.get(op.source) ?? op.source,
+          target: idMap.get(op.target) ?? op.target,
+        } as GraphPatchOp];
+      }
+      return [{ ...op, pageId } as GraphPatchOp];
+    });
+  }
+
+  async applyTemplate(
+    template: DiagramTemplate,
+    mode: 'current-page' | 'new-page',
+  ): Promise<string> {
+    const validated = DiagramTemplateSchema.parse(template);
+    const targetPageId = mode === 'new-page' ? makeId('page') : this.state.activePageId;
+    const ops: GraphPatchOp[] = mode === 'new-page'
+      ? [
+          { op: 'add_page', id: targetPageId, name: validated.name },
+          ...this.instantiateTemplateOps(validated, targetPageId),
+        ]
+      : this.instantiateTemplateOps(validated, targetPageId);
+    const result = applyGraphPatchToXml(
+      this.state.xml,
+      {
+        schemaVersion: '1.0',
+        patchId: makeId('template'),
+        author: 'user',
+        mode: 'direct',
+        themeId: validated.themeId ?? this.state.settings.diagramTheme,
+        ops,
+      },
+      { activePageId: this.state.activePageId },
+    );
+    this.updateCanvasXml(result.xml, {
+      pushUndo: true,
+      syncToBridge: true,
+      pushToCanvas: true,
+      ...(mode === 'new-page' ? { activePageId: targetPageId } : {}),
+    });
+    if (mode === 'new-page') this.setActivePage(targetPageId);
+    this.setBannerNotice(
+      mode === 'new-page' ? `已新建页面并导入「${validated.name}」` : `已将「${validated.name}」套用到当前页`,
+    );
+    return targetPageId;
+  }
+
+  async saveCurrentPageAsTemplate(meta: {
+    name: string;
+    category: string;
+    description?: string;
+  }): Promise<DiagramTemplate> {
+    const page = getActivePage(this.state.snapshot, this.state.activePageId);
+    if (!page || (page.nodes.length === 0 && page.edges.length === 0)) {
+      throw new Error('当前页没有可保存为模板的图元');
+    }
+    const ops: GraphPatchOp[] = [
+      ...page.nodes.map((node): GraphPatchOp => ({
+        op: 'add_node',
+        id: node.id,
+        label: node.label,
+        kind: node.kind,
+        layerId: '1',
+        parentId: '1',
+        ...(node.geometry ? { position: { x: node.geometry.x, y: node.geometry.y }, size: { width: node.geometry.width, height: node.geometry.height } } : {}),
+        ...(node.style ? { style: node.style } : {}),
+        metadata: { ...node.metadata, status: 'confirmed' },
+      })),
+      ...page.edges.map((edge): GraphPatchOp => ({
+        op: 'add_edge',
+        id: edge.id,
+        source: edge.source,
+        target: edge.target,
+        ...(edge.label !== undefined ? { label: edge.label } : {}),
+        ...(edge.edgeKind ? { edgeKind: edge.edgeKind } : {}),
+        layerId: '1',
+        parentId: '1',
+        ...(edge.waypoints ? { waypoints: edge.waypoints } : {}),
+        ...(edge.style ? { style: edge.style } : {}),
+        metadata: { ...edge.metadata, status: 'confirmed' },
+      })),
+    ];
+    let template = DiagramTemplateSchema.parse({
+      id: makeId('template'),
+      name: meta.name.trim(),
+      category: meta.category.trim() || '自定义',
+      description: meta.description?.trim() ?? '',
+      builtIn: false,
+      themeId: this.state.settings.diagramTheme,
+      ops,
+    });
+    if (this.fetchFn) {
+      const res = await this.fetchFn(`${this.state.bridgeHttpUrl}/api/templates`, {
+        method: 'POST',
+        headers: this.apiHeaders(true),
+        body: JSON.stringify({
+          id: template.id,
+          name: template.name,
+          category: template.category,
+          description: template.description,
+          builtIn: false,
+          themeId: template.themeId,
+          ops: template.ops,
+        }),
+      });
+      if (!res.ok) throw await this.readApiError(res, '保存模板失败');
+      const body = (await res.json().catch(() => ({}))) as { template?: unknown };
+      if (body.template !== undefined) template = DiagramTemplateSchema.parse(body.template);
+    }
+    this.patchState({
+      templates: [...this.state.templates.filter((item) => item.id !== template.id), template],
+      bannerNotice: `当前页已存为模板「${template.name}」`,
+    });
+    return template;
+  }
+
+  async deleteTemplate(id: string): Promise<void> {
+    const existing = this.state.templates.find((template) => template.id === id);
+    if (existing?.builtIn) throw new Error('内置模板不可删除');
+    if (this.fetchFn) {
+      const res = await this.fetchFn(
+        `${this.state.bridgeHttpUrl}/api/templates/${encodeURIComponent(id)}`,
+        { method: 'DELETE', headers: this.apiHeaders() },
+      );
+      if (!res.ok) throw await this.readApiError(res, '删除模板失败');
+    }
+    this.patchState({
+      templates: this.state.templates.filter((template) => template.id !== id),
+      bannerNotice: '模板已删除',
+    });
+  }
+
+  insertHitlNode(kind: string, label?: string, nearNodeId?: string): string | null {
+    const entry = HITL_NODE_CATALOG.find((candidate) => candidate.kind === kind);
+    const custom = this.state.settings.customNodePresets.find((preset) => preset.kind === kind);
+    if (!entry && !custom) throw new Error(`未知图元类型：${kind}`);
+    const resolvedNearNodeId = nearNodeId ?? this.state.selectedIds.find((id) =>
+      getActivePage(this.state.snapshot, this.state.activePageId)?.nodes.some((node) => node.id === id),
+    );
+    if (entry && this.state.nativePluginActive && this.canvasBridge?.insertHitlNode) {
+      this.canvasBridge.insertHitlNode(kind, label, resolvedNearNodeId);
+      return null;
+    }
+
+    const id = makeId('hitl');
+    const preset = custom
+      ? {
+          style: serializeStyle({
+            shape: custom.shape,
+            rounded: '1',
+            whiteSpace: 'wrap',
+            html: '1',
+            fillColor: custom.fillColor,
+            strokeColor: custom.strokeColor,
+            fontColor: custom.fontColor,
+            strokeWidth: '1.5',
+            qbotdrawKind: custom.kind,
+          }),
+          width: custom.width,
+          height: custom.height,
+        }
+      : getNodePreset(kind, this.state.settings.diagramTheme);
+    const actorRole = custom?.defaultActorRole ??
+      (entry?.defaultActorRole === 'human' || entry?.defaultActorRole === 'ai'
+        ? entry.defaultActorRole
+        : entry?.defaultActorRole === 'team'
+          ? 'hybrid'
+          : 'system');
+    const hitlPolicy = custom?.defaultHitlPolicy ??
+      (entry?.defaultHitlPolicy === 'required'
+        ? 'approve_required'
+        : entry?.defaultHitlPolicy === 'optional'
+          ? 'confirm'
+          : 'auto');
+    const result = applyGraphPatchToXml(
+      this.state.xml,
+      {
+        schemaVersion: '1.0',
+        patchId: makeId('hitl-insert'),
+        author: 'user',
+        mode: 'direct',
+        themeId: this.state.settings.diagramTheme,
+        ops: [{
+          op: 'add_node',
+          id,
+          label: label?.trim() || custom?.label || entry?.nameZh || kind,
+          kind,
+          ...(resolvedNearNodeId ? { nearNodeId: resolvedNearNodeId } : {}),
+          style: preset.style,
+          size: { width: preset.width, height: preset.height },
+          metadata: { status: 'confirmed', actor_role: actorRole, hitl_policy: hitlPolicy },
+        }],
+      },
+      { activePageId: this.state.activePageId },
+    );
+    const createdId = result.createdIds[0] ?? id;
+    this.updateCanvasXml(result.xml, {
+      pushUndo: true,
+      syncToBridge: true,
+      pushToCanvas: true,
+      selectedIds: [createdId],
+    });
+    this.setBannerNotice(`已插入${custom?.label ?? entry?.nameZh ?? '自定义'}图元`);
+    return createdId;
+  }
+
+  updateNodeSemantics(nodeId: string, changes: NodeSemanticsUpdate): void {
+    const { label, kind, metadata: baseMetadata, ...fields } = changes;
+    const metadata: NodeMetadata = { ...baseMetadata };
+    for (const [key, value] of Object.entries(fields)) {
+      if (value !== undefined) (metadata as Record<string, unknown>)[key] = value;
+    }
+    const custom = kind
+      ? this.state.settings.customNodePresets.find((preset) => preset.kind === kind)
+      : undefined;
+    const style = custom
+      ? serializeStyle({
+          shape: custom.shape,
+          rounded: '1',
+          whiteSpace: 'wrap',
+          html: '1',
+          fillColor: custom.fillColor,
+          strokeColor: custom.strokeColor,
+          fontColor: custom.fontColor,
+          qbotdrawKind: custom.kind,
+        })
+      : kind
+        ? getNodePreset(kind, this.state.settings.diagramTheme).style
+        : undefined;
+    const result = applyGraphPatchToXml(
+      this.state.xml,
+      {
+        schemaVersion: '1.0',
+        patchId: makeId('semantic-node'),
+        author: 'user',
+        mode: 'direct',
+        ops: [{
+          op: 'update_node',
+          pageId: this.state.activePageId,
+          id: nodeId,
+          ...(label !== undefined ? { label } : {}),
+          ...(kind !== undefined ? { kind } : {}),
+          ...(style ? { style } : {}),
+          metadata,
+        }],
+      },
+      { activePageId: this.state.activePageId },
+    );
+    this.updateCanvasXml(result.xml, {
+      pushUndo: true,
+      syncToBridge: true,
+      pushToCanvas: true,
+      selectedIds: [nodeId],
+    });
+    this.setBannerNotice('节点语义属性已保存');
+  }
+
+  updateEdgeSemantics(edgeId: string, changes: EdgeSemanticsUpdate): void {
+    const { label, edgeKind, metadata: baseMetadata, ...fields } = changes;
+    const metadata: NodeMetadata = { ...baseMetadata };
+    for (const [key, value] of Object.entries(fields)) {
+      if (value !== undefined) (metadata as Record<string, unknown>)[key] = value;
+    }
+    const result = applyGraphPatchToXml(
+      this.state.xml,
+      {
+        schemaVersion: '1.0',
+        patchId: makeId('semantic-edge'),
+        author: 'user',
+        mode: 'direct',
+        themeId: this.state.settings.diagramTheme,
+        ops: [{
+          op: 'update_edge',
+          pageId: this.state.activePageId,
+          id: edgeId,
+          ...(label !== undefined ? { label } : {}),
+          ...(edgeKind !== undefined ? { edgeKind } : {}),
+          metadata,
+        }],
+      },
+      { activePageId: this.state.activePageId },
+    );
+    this.updateCanvasXml(result.xml, {
+      pushUndo: true,
+      syncToBridge: true,
+      pushToCanvas: true,
+      selectedIds: [edgeId],
+    });
+    this.setBannerNotice('连线语义属性已保存');
+  }
+
+  // -------------------------------------------------------------------------
   // Agent Discovery & Selection
   // -------------------------------------------------------------------------
 
@@ -638,7 +1067,7 @@ export class WorkbenchStateController {
     if (!this.fetchFn) return this.state.providers;
     try {
       const res = await this.fetchFn(`${this.state.bridgeHttpUrl}/api/agents`, {
-        headers: { Accept: 'application/json' },
+        headers: this.apiHeaders(),
       });
       if (!res.ok) return this.state.providers;
       const body: unknown = await res.json();
@@ -1428,7 +1857,7 @@ export class WorkbenchStateController {
     if (!this.fetchFn) return this.state.threads;
     try {
       const res = await this.fetchFn(`${this.state.bridgeHttpUrl}/api/threads`, {
-        headers: { Accept: 'application/json' },
+        headers: this.apiHeaders(),
       });
       if (!res.ok) return this.state.threads;
       const body = (await res.json()) as { threads?: unknown };
@@ -1451,7 +1880,7 @@ export class WorkbenchStateController {
     try {
       const res = await this.fetchFn(
         `${this.state.bridgeHttpUrl}/api/threads/${encodeURIComponent(threadId)}`,
-        { headers: { Accept: 'application/json' } },
+        { headers: this.apiHeaders() },
       );
       if (!res.ok) return;
       const body = (await res.json()) as { thread?: unknown };
@@ -1484,7 +1913,7 @@ export class WorkbenchStateController {
     try {
       const res = await this.fetchFn(`${this.state.bridgeHttpUrl}/api/threads`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        headers: this.apiHeaders(true),
         body: JSON.stringify({}),
       });
       if (!res.ok) return;
@@ -1519,7 +1948,7 @@ export class WorkbenchStateController {
     try {
       const res = await this.fetchFn(
         `${this.state.bridgeHttpUrl}/api/threads/${encodeURIComponent(id)}`,
-        { method: 'DELETE', headers: { Accept: 'application/json' } },
+        { method: 'DELETE', headers: this.apiHeaders() },
       );
       if (!res.ok) return;
       const body = (await res.json()) as { threads?: unknown; activeThread?: unknown };
@@ -2112,6 +2541,13 @@ export class WorkbenchStateController {
         if (parsed.data.providers.length > 0) {
           this.applyProviders(parsed.data.providers);
         }
+        break;
+      }
+
+      case RPC_METHODS.SETTINGS_UPDATED: {
+        const parsed = SettingsUpdatedEventSchema.safeParse(params);
+        if (!parsed.success) return;
+        this.patchState({ settings: parsed.data.settings });
         break;
       }
 

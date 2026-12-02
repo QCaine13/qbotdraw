@@ -1501,3 +1501,366 @@ html[data-theme='light'] .human-ann-row[data-human-state='resolved'] .human-ann-
   opacity: 0.55;
   cursor: not-allowed;
 }
+
+
+/* Wave 2: semantic inspector, workflow controls, customization and templates */
+.host-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  row-gap: 3px;
+}
+
+.workflow-bar {
+  display: flex;
+  overflow-x: auto;
+  padding-bottom: 1px;
+}
+
+.workflow-bar .mode-tabs {
+  width: 100%;
+  justify-content: space-between;
+}
+
+.workflow-bar .mode-tab {
+  flex: 1 0 auto;
+  text-align: center;
+}
+
+.prompt-preset-chips {
+  display: flex;
+  gap: 5px;
+  overflow-x: auto;
+  padding: 1px 0 3px;
+}
+
+.prompt-preset-chip {
+  flex: 0 0 auto;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.prompt-preset-chip:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.workflow-panel {
+  max-height: 230px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-alt);
+}
+
+.workflow-inline-row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 6px;
+}
+
+.semantic-inspector {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-alt);
+  overflow: hidden;
+}
+
+.semantic-inspector > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  cursor: pointer;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text);
+  user-select: none;
+}
+
+.semantic-inspector-body {
+  max-height: 330px;
+  overflow-y: auto;
+  padding: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.inspector-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.inspector-field {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.inspector-field-wide {
+  grid-column: 1 / -1;
+}
+
+.inspector-field .input-text,
+.inspector-field .textarea,
+.inspector-field .select-compact {
+  min-width: 0;
+  font-size: 11.5px;
+  padding: 4px 6px;
+}
+
+.inspector-save {
+  width: 100%;
+  margin-top: 8px;
+}
+
+.modal-dialog-wide {
+  max-width: 760px;
+  max-height: calc(100vh - 40px);
+}
+
+.settings-modal-body {
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.settings-tabs {
+  display: flex;
+  gap: 5px;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 7px;
+}
+
+.settings-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.code-editor {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  line-height: 1.45;
+  tab-size: 2;
+}
+
+.templates-list {
+  min-height: 80px;
+  max-height: 45vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.template-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface-alt);
+}
+
+.template-card-main {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.template-card-main p {
+  flex-basis: 100%;
+  margin: 2px 0;
+}
+
+.template-card-actions {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.template-save-card {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+
+.template-save-card > summary {
+  cursor: pointer;
+  font-weight: 650;
+}
+
+.template-save-form {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  padding-top: 10px;
+}
+
+.template-save-form .field-row:nth-child(3),
+.template-save-form .btn {
+  grid-column: 1 / -1;
+}
+
+.dock-divider {
+  width: 1px;
+  height: 22px;
+  background: var(--border);
+}
+
+.hitl-quick-label {
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.hitl-quick-buttons {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.hitl-quick-btn {
+  padding: 3px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text);
+  font-size: 10.5px;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.hitl-quick-btn:hover,
+.hitl-quick-btn.btn-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.hitl-palette-popover {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 0;
+  width: min(560px, calc(100vw - 32px));
+  max-height: 430px;
+  overflow-y: auto;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  border-radius: 12px;
+}
+
+.hitl-palette-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.hitl-palette-item {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface-alt);
+  color: var(--text);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.hitl-palette-item:hover,
+.hitl-palette-item.btn-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.hitl-palette-item small {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-muted);
+  font-size: 9.5px;
+}
+
+.hitl-palette-icon,
+.hitl-palette-icon svg {
+  display: block;
+  width: 24px;
+  height: 24px;
+}
+
+.hitl-custom-title {
+  margin-bottom: 6px;
+}
+
+.offline-hitl-node > g > svg {
+  overflow: visible;
+}
+
+@media (max-width: 1100px) {
+  .human-tools-label,
+  .hitl-quick-label {
+    display: none;
+  }
+
+  .hitl-quick-buttons .hitl-quick-btn:nth-child(n + 5) {
+    display: none;
+  }
+
+  .hitl-palette-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 720px) {
+  .inspector-grid,
+  .template-save-form {
+    grid-template-columns: 1fr;
+  }
+
+  .inspector-field-wide,
+  .template-save-form .field-row:nth-child(3),
+  .template-save-form .btn {
+    grid-column: auto;
+  }
+
+  .template-card {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .template-card-actions {
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+}

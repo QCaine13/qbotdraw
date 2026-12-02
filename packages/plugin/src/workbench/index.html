@@ -64,9 +64,32 @@
             aria-expanded="false"
             title="查看或管理当前页用户标注意见"
           >
-            <span>📋</span>
+            <span>📋 标注列表</span>
             <span id="human-annotation-count" class="pill-count hidden">0</span>
           </button>
+          <span class="dock-divider"></span>
+          <span class="hitl-quick-label">✦ 人机图元</span>
+          <div id="hitl-quick-buttons" class="hitl-quick-buttons">
+            <button type="button" class="hitl-quick-btn" data-hitl-kind="human_actor">人类</button>
+            <button type="button" class="hitl-quick-btn" data-hitl-kind="ai_agent">AI</button>
+            <button type="button" class="hitl-quick-btn" data-hitl-kind="approval_gate">审批门</button>
+            <button type="button" class="hitl-quick-btn" data-hitl-kind="handoff">交接</button>
+            <button type="button" class="hitl-quick-btn" data-hitl-kind="guardrail">护栏</button>
+            <button type="button" class="hitl-quick-btn" data-hitl-kind="mcp_tool">MCP</button>
+          </div>
+          <button type="button" id="btn-toggle-hitl-palette" class="human-tool-list-btn" aria-expanded="false">+ 全部(12)</button>
+
+          <div id="hitl-palette-popover" class="hitl-palette-popover hidden" role="dialog" aria-label="人机图元库">
+            <div class="section-header">
+              <div><strong>人机交互图元</strong><span class="muted-text"> 点击插入，或拖到画布定位</span></div>
+              <button type="button" class="icon-btn icon-btn-sm" id="btn-close-hitl-palette" aria-label="关闭">✕</button>
+            </div>
+            <div id="hitl-palette-grid" class="hitl-palette-grid"></div>
+            <div id="hitl-custom-palette-wrap" class="hidden">
+              <div class="field-label hitl-custom-title">自定义图元</div>
+              <div id="hitl-custom-palette" class="hitl-palette-grid"></div>
+            </div>
+          </div>
 
           <div id="human-annotate-popover" class="human-annotate-popover hidden" role="dialog" aria-label="标注意见工具">
             <div class="section-header">
@@ -124,6 +147,8 @@
           <div class="toolbar-row">
             <span id="doc-title" class="doc-title" title="当前 Draw.io 文档">未命名.drawio</span>
             <div class="host-actions">
+              <button type="button" class="btn btn-xs" id="btn-open-settings" title="定制视觉、Prompt、语义属性与图标库">⚙ 定制</button>
+              <button type="button" class="btn btn-xs" id="btn-open-templates" title="浏览和应用架构模板">📐 模板</button>
               <button type="button" class="btn btn-xs" id="btn-save-as" title="另存为新的 .drawio 文件">
                 另存为
               </button>
@@ -220,6 +245,45 @@
 
         <!-- 底部固定统一输入栏：自动根据对话意图调起讨论、草稿、评审、对比、推演 -->
         <footer class="composer-dock">
+          <div class="workflow-bar" aria-label="工作流">
+            <div class="mode-tabs" role="tablist">
+              <button type="button" class="mode-tab active" data-mode="chat_patch" role="tab">💬 对话</button>
+              <button type="button" class="mode-tab" data-mode="parallel_review" role="tab">🛡 多Agent评审</button>
+              <button type="button" class="mode-tab" data-mode="roundtable" role="tab">⇄ 方案对比</button>
+              <button type="button" class="mode-tab" data-mode="dry_run" role="tab">▶ 流程推演</button>
+            </div>
+          </div>
+          <div id="prompt-preset-chips" class="prompt-preset-chips" aria-label="自定义 Prompt"></div>
+
+          <div id="workflow-review-panel" class="workflow-panel hidden">
+            <div class="workflow-inline-row">
+              <select id="review-rubric-select" class="select-compact" aria-label="评审标准"></select>
+              <button type="button" class="btn btn-sm btn-primary" id="btn-run-review">开始评审</button>
+            </div>
+            <div id="multi-agent-grid" class="agent-check-grid"></div>
+            <textarea id="review-focus-input" class="textarea" rows="2" placeholder="补充本次评审关注点（可选）…"></textarea>
+            <div id="review-progress-list" class="stack-xs"></div>
+          </div>
+
+          <div id="workflow-compare-panel" class="workflow-panel hidden">
+            <div class="clone-row">
+              <input id="clone-page-name" class="input-text" type="text" placeholder="克隆当前页为新方案名称…" />
+              <button type="button" class="btn btn-sm" id="btn-clone-page">克隆页面</button>
+            </div>
+            <div class="compare-grid">
+              <select id="compare-page-a" class="select-compact" aria-label="方案 A"></select>
+              <select id="compare-page-b" class="select-compact" aria-label="方案 B"></select>
+            </div>
+            <textarea id="compare-criteria-input" class="textarea" rows="2" placeholder="对比维度：性能、复杂度、故障隔离…"></textarea>
+            <button type="button" class="btn btn-sm btn-primary" id="btn-compare-pages">对比两个方案</button>
+          </div>
+
+          <div id="workflow-dryrun-panel" class="workflow-panel hidden">
+            <select id="dryrun-entry-select" class="select-compact select-full" aria-label="推演入口节点"></select>
+            <textarea id="dryrun-scenario-input" class="textarea" rows="2" placeholder="描述要推演的正常或异常场景…"></textarea>
+            <button type="button" class="btn btn-sm btn-primary" id="btn-start-dryrun">开始流程推演</button>
+          </div>
+
           <!-- 紧凑上下文栏：默认仅占 1 行，点 + 选节点 展开抽屉 -->
           <div class="context-bar">
             <div class="context-bar-left">
@@ -248,6 +312,11 @@
             <div id="selection-meta-detail" class="meta-detail hidden"></div>
             <div id="node-picker-list" class="picker-list"></div>
           </div>
+
+          <details id="semantic-inspector" class="semantic-inspector hidden">
+            <summary><span>语义检查器</span><span id="semantic-inspector-target" class="muted-text"></span></summary>
+            <div id="semantic-inspector-body" class="semantic-inspector-body"></div>
+          </details>
 
           <!-- 统一对话框 -->
           <textarea
@@ -320,6 +389,83 @@
           </div>
           <pre id="mcp-toml-pre" class="code-pre"></pre>
         </div>
+      </div>
+    </div>
+
+    <!-- 定制设置弹窗 -->
+    <div id="settings-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
+      <div class="modal-dialog modal-dialog-wide">
+        <div class="section-header">
+          <h2 id="settings-modal-title">⚙ 工作台定制</h2>
+          <button type="button" class="icon-btn" id="btn-close-settings" aria-label="关闭">✕</button>
+        </div>
+        <div class="settings-tabs" role="tablist">
+          <button type="button" class="mode-tab active" data-settings-tab="visual">视觉与图元</button>
+          <button type="button" class="mode-tab" data-settings-tab="prompts">Prompt 与评审</button>
+          <button type="button" class="mode-tab" data-settings-tab="libraries">属性与图标库</button>
+        </div>
+        <div class="settings-modal-body">
+          <section data-settings-panel="visual" class="settings-panel">
+            <label class="field-row"><span class="field-label">默认图表主题</span>
+              <select id="settings-diagram-theme" class="select-compact select-full">
+                <option value="product-flow">产品交互流风</option>
+                <option value="blueprint">工程蓝图风</option>
+                <option value="high-contrast">高对比度</option>
+              </select>
+            </label>
+            <label class="field-row"><span class="field-label">自定义节点预设（JSON 数组）</span>
+              <textarea id="settings-custom-nodes" class="textarea code-editor" rows="12" spellcheck="false"></textarea>
+            </label>
+            <p class="muted-text">字段：kind、label、category、fillColor、strokeColor、fontColor、shape、width、height，可选 defaultActorRole / defaultHitlPolicy。</p>
+          </section>
+          <section data-settings-panel="prompts" class="settings-panel hidden">
+            <label class="field-row"><span class="field-label">系统 Prompt 追加内容</span>
+              <textarea id="settings-system-prompt" class="textarea" rows="4" placeholder="团队约定、架构原则、输出约束…"></textarea>
+            </label>
+            <label class="field-row"><span class="field-label">Prompt 快捷预设（JSON 数组）</span>
+              <textarea id="settings-prompt-presets" class="textarea code-editor" rows="8" spellcheck="false"></textarea>
+            </label>
+            <label class="field-row"><span class="field-label">评审标准（JSON 数组）</span>
+              <textarea id="settings-review-rubrics" class="textarea code-editor" rows="7" spellcheck="false"></textarea>
+            </label>
+          </section>
+          <section data-settings-panel="libraries" class="settings-panel hidden">
+            <label class="field-row"><span class="field-label">语义检查器自定义字段（JSON 数组）</span>
+              <textarea id="settings-inspector-fields" class="textarea code-editor" rows="8" spellcheck="false"></textarea>
+            </label>
+            <p class="muted-text">每项包含 key、label，可选 placeholder 和 options（字符串数组）。字段值写入节点 metadata.extra。</p>
+            <label class="field-row"><span class="field-label">自定义 Draw.io 图标库（JSON 数组）</span>
+              <textarea id="settings-custom-libraries" class="textarea code-editor" rows="8" spellcheck="false"></textarea>
+            </label>
+            <p class="muted-text">每项包含 id、name、urlOrPath、enabled。保存后会通知原生 Draw.io 插件刷新图标库。</p>
+          </section>
+        </div>
+        <div id="settings-feedback" class="save-as-feedback hidden"></div>
+        <div class="save-as-actions">
+          <button type="button" class="btn btn-sm" id="btn-reset-settings-form">还原未保存修改</button>
+          <button type="button" class="btn btn-sm btn-primary" id="btn-save-settings">保存定制</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 模板库弹窗 -->
+    <div id="templates-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="templates-modal-title">
+      <div class="modal-dialog modal-dialog-wide">
+        <div class="section-header">
+          <h2 id="templates-modal-title">📐 架构模板库</h2>
+          <button type="button" class="icon-btn" id="btn-close-templates" aria-label="关闭">✕</button>
+        </div>
+        <div id="templates-list" class="templates-list"></div>
+        <details class="template-save-card">
+          <summary>将当前页存为模板</summary>
+          <div class="template-save-form">
+            <label class="field-row"><span class="field-label">模板名称</span><input id="template-name-input" class="input-text" type="text" placeholder="例如：支付审批流" /></label>
+            <label class="field-row"><span class="field-label">分类</span><input id="template-category-input" class="input-text" type="text" value="自定义" /></label>
+            <label class="field-row"><span class="field-label">说明</span><textarea id="template-description-input" class="textarea" rows="2"></textarea></label>
+            <button type="button" class="btn btn-sm btn-primary" id="btn-save-current-template">保存当前页为模板</button>
+          </div>
+        </details>
+        <div id="templates-feedback" class="save-as-feedback hidden"></div>
       </div>
     </div>
 
