@@ -608,6 +608,30 @@ describe('Draw.io native HITL palette and drag-drop', () => {
     plugin.dispose();
   });
 
+  it('re-registers the HITL palette on refresh_libraries without duplicating it', () => {
+    const mock = createMockDrawioUi();
+    const addPaletteFunctions = vi.fn();
+    const removePalette = vi.fn(() => true);
+    mock.ui.sidebar = { addPaletteFunctions, removePalette };
+    const plugin = installQbotDrawPlugin(mock.ui, { hostWindow: null, enableDirectWs: false });
+    expect(addPaletteFunctions).toHaveBeenCalledTimes(1);
+    expect(removePalette).not.toHaveBeenCalled();
+
+    plugin.handleHostPluginMessage({ type: 'qbotdraw:refresh_libraries', libraryUrls: ['http://127.0.0.1:17734/api/libraries/hitl.xml'] });
+    expect(removePalette).toHaveBeenCalledWith('qbotdraw-hitl');
+    expect(addPaletteFunctions).toHaveBeenCalledTimes(2);
+    plugin.dispose();
+
+    // Sidebars that cannot remove a palette keep the original instead of duplicating it.
+    const legacy = createMockDrawioUi();
+    const legacyAdd = vi.fn();
+    legacy.ui.sidebar = { addPaletteFunctions: legacyAdd };
+    const legacyPlugin = installQbotDrawPlugin(legacy.ui, { hostWindow: null, enableDirectWs: false });
+    legacyPlugin.handleHostPluginMessage({ type: 'qbotdraw:refresh_libraries' });
+    expect(legacyAdd).toHaveBeenCalledTimes(1);
+    legacyPlugin.dispose();
+  });
+
   it('inserts a HITL node near its neighbor with preset style, metadata, selection, and inline editing', () => {
     const mock = createMockDrawioUi();
     const graph = enableHitlInsertion(mock);

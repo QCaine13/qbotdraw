@@ -58,6 +58,7 @@ import {
   WelcomeResult,
 } from '@qbotdraw/protocol';
 import { BridgeWsClient, ConnectionStatus } from '../shared/ws-client.js';
+import { enabledLibraryPaths } from './library-config.js';
 import {
   buildCanvasExportResult,
   findPageBackground,
@@ -153,7 +154,8 @@ export interface CanvasSyncBridge {
   ) => Promise<PageExportObservation>;
   requestXml?: () => Promise<string | null>;
   insertHitlNode?: (kind: string, label?: string, nearNodeId?: string) => void;
-  refreshLibraries?: (libraryUrls?: string[]) => void;
+  /** Called with the enabled custom library `urlOrPath`s whenever settings change. */
+  refreshLibraries?: (customLibraryPaths?: string[]) => void;
   /**
    * Tells the native Draw.io plugin (when present) that a card changed state so
    * it can track in-flight `sending` cards; the XML is pushed separately.
@@ -711,12 +713,14 @@ export class WorkbenchStateController {
       if (body.settings !== undefined) saved = QbotdrawSettingsSchema.parse(body.settings);
     }
     this.patchState({ settings: saved, bannerNotice: '定制设置已保存' });
-    if (this.state.nativePluginActive) {
-      this.canvasBridge?.refreshLibraries?.(
-        saved.customLibraries.filter((library) => library.enabled).map((library) => library.urlOrPath),
-      );
-    }
+    // Always refresh: the host updates the Draw.io `configure` library list in
+    // both embed and native modes, and only messages the plugin when native.
+    this.refreshCanvasLibraries(saved);
     return saved;
+  }
+
+  private refreshCanvasLibraries(settings: QbotdrawSettings): void {
+    this.canvasBridge?.refreshLibraries?.(enabledLibraryPaths(settings.customLibraries));
   }
 
   async fetchTemplates(): Promise<DiagramTemplate[]> {
@@ -2547,7 +2551,11 @@ export class WorkbenchStateController {
       case RPC_METHODS.SETTINGS_UPDATED: {
         const parsed = SettingsUpdatedEventSchema.safeParse(params);
         if (!parsed.success) return;
+        const librariesChanged =
+          JSON.stringify(enabledLibraryPaths(parsed.data.settings.customLibraries)) !==
+          JSON.stringify(enabledLibraryPaths(this.state.settings.customLibraries));
         this.patchState({ settings: parsed.data.settings });
+        if (librariesChanged) this.refreshCanvasLibraries(parsed.data.settings);
         break;
       }
 

@@ -201,6 +201,8 @@ export interface DrawioUiLike {
       showTitle?: boolean,
       tags?: string,
     ) => unknown;
+    /** Draw.io `Sidebar.prototype.removePalette(id)`; used to re-register without duplicates. */
+    removePalette?: (id: string) => boolean;
   };
 }
 
@@ -678,6 +680,8 @@ export function installQbotDrawPlugin(
   let highlightColor = '#f59e0b';
   let highlightTooltip: string | undefined;
   const activeOverlays = new Map<string, { cell: MxCellLike; overlay: unknown }>();
+  const HITL_PALETTE_ID = 'qbotdraw-hitl';
+  let hitlPaletteRegistered = false;
   const lastKnownLabels = new Map<string, string>();
   /**
    * In-memory note id → time this plugin instance saw the card go `sending`
@@ -878,6 +882,12 @@ export function installQbotDrawPlugin(
     const sidebar = ui.sidebar;
     const addPaletteFunctions = sidebar?.addPaletteFunctions;
     if (!sidebar || typeof addPaletteFunctions !== 'function') return;
+    // `refresh_libraries` re-registers the palette; drop the previous copy first
+    // so the Draw.io sidebar never shows duplicate qbotdraw sections.
+    if (hitlPaletteRegistered) {
+      if (typeof sidebar.removePalette !== 'function') return;
+      sidebar.removePalette.call(sidebar, HITL_PALETTE_ID);
+    }
 
     const entries = HITL_NODE_CATALOG.map((entry) => () => {
       const preset = getNodePreset(entry.kind, themeId);
@@ -909,11 +919,12 @@ export function installQbotDrawPlugin(
 
     addPaletteFunctions.call(
       sidebar,
-      'qbotdraw-hitl',
+      HITL_PALETTE_ID,
       '人机交互逻辑 (qbotdraw)',
       true,
       entries,
     );
+    hitlPaletteRegistered = true;
   }
 
   function getViewportCenter(): { graphX: number; graphY: number } | null {

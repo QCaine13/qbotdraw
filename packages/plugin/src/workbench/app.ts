@@ -2,6 +2,12 @@ import { createEmptyMxFileXml } from '@qbotdraw/protocol';
 import { BridgeWsClient } from '../shared/ws-client.js';
 import { stripTransientSpotlightFromXml } from '../shared/xml-helpers.js';
 import { DEFAULT_DRAWIO_EMBED_URL, EmbedBridgeController } from './embed-bridge.js';
+import {
+  DEFAULT_HITL_LIBRARY_PATH,
+  enabledLibraryPaths,
+  parseWorkbenchBridgeConfig,
+  resolveDrawioLibraryUrls,
+} from './library-config.js';
 import { mountWorkbenchSidebar } from './sidebar.js';
 import { WorkbenchStateController } from './state.js';
 
@@ -32,33 +38,52 @@ function resolveBridgeUrls(): { httpUrl: string; wsUrl: string; drawioUrl: strin
   };
 }
 
-async function resolveDrawioIframeUrl(httpUrl: string, token?: string): Promise<string> {
-  const params = new URLSearchParams(window.location.search);
-  const explicitDrawio = params.get('drawio');
-  if (explicitDrawio) return explicitDrawio;
+interface ResolvedWorkbenchConfig {
+  drawioIframeUrl: string;
+  hitlLibraryUrl: string;
+  customLibraryPaths: string[];
+}
 
+/**
+ * Loads Bridge `/api/config` (Bearer auth; the token never goes in the URL) and
+ * resolves the Draw.io iframe URL plus the library list. An explicit `?drawio=`
+ * overrides only the iframe URL — libraries are still wired from the config.
+ */
+async function resolveWorkbenchConfig(httpUrl: string, token?: string): Promise<ResolvedWorkbenchConfig> {
+  const explicitDrawio = new URLSearchParams(window.location.search).get('drawio');
+  let config = parseWorkbenchBridgeConfig({});
   try {
-    const configUrl = `${httpUrl}/api/config${token ? `?token=${encodeURIComponent(token)}` : ''}`;
-    const res = await fetch(configUrl, {
+    const res = await fetch(`${httpUrl}/api/config`, {
       headers: {
         Accept: 'application/json',
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
     });
-    if (res.ok) {
-      const cfg = (await res.json()) as { drawioEmbedUrl?: string };
-      if (cfg.drawioEmbedUrl) return cfg.drawioEmbedUrl;
-    }
+    if (res.ok) config = parseWorkbenchBridgeConfig(await res.json());
   } catch {
-    // Fall back to default URL
+    // Bridge unreachable: fall back to the stock embed URL + default HITL library.
   }
-  return DEFAULT_DRAWIO_EMBED_URL;
+  let drawioIframeUrl = explicitDrawio || DEFAULT_DRAWIO_EMBED_URL;
+  if (!explicitDrawio && config.drawioEmbedUrl) {
+    // `/drawio/...` is Bridge-relative; resolve it against the Bridge, not the page.
+    try {
+      drawioIframeUrl = new URL(config.drawioEmbedUrl, `${httpUrl}/`).toString();
+    } catch {
+      // Keep the default embed URL.
+    }
+  }
+  return {
+    drawioIframeUrl,
+    hitlLibraryUrl: config.hitlLibraryUrl,
+    customLibraryPaths: enabledLibraryPaths(config.customLibraries),
+  };
 }
 
 async function bootstrapWorkbench(): Promise<void> {
   const { httpUrl, wsUrl, drawioUrl, token } = resolveBridgeUrls();
   const iframe = document.getElementById('drawio-frame') as HTMLIFrameElement | null;
   let activeDrawioUrl = drawioUrl;
+  let hitlLibraryUrl = DEFAULT_HITL_LIBRARY_PATH;
   let onDragHoverUpdate: ((targetId: string | null, targetLabel?: string) => void) | null = null;
 
   const wsClient = new BridgeWsClient({
@@ -71,9 +96,29 @@ async function bootstrapWorkbench(): Promise<void> {
 
   let controller!: WorkbenchStateController;
 
+  // Accept messages from this page, the stock Draw.io origins, and the Bridge
+  // origin (which serves self-hosted `/drawio/` when `?bridge=` points elsewhere).
+  let bridgeOrigin: string | null = null;
+  try {
+    bridgeOrigin = new URL(httpUrl).origin;
+  } catch {
+    bridgeOrigin = null;
+  }
+  const allowedOrigins = Array.from(
+    new Set(
+      [
+        window.location.origin,
+        'https://embed.diagrams.net',
+        'https://app.diagrams.net',
+        bridgeOrigin,
+      ].filter((origin): origin is string => Boolean(origin) && origin !== 'null'),
+    ),
+  );
+
   const embedBridge = new EmbedBridgeController({
     initialXml: createEmptyMxFileXml('Page-1', 'page-1'),
     loadTimeoutMs: 12000,
+    allowedOrigins,
     getIframeWindow: () => iframe?.contentWindow ?? null,
     callbacks: {
       onReady() {
@@ -167,12 +212,17 @@ async function bootstrapWorkbench(): Promise<void> {
           });
         }
       },
-      refreshLibraries: (libraryUrls) => {
+      refreshLibraries: (customLibraryPaths) => {
+        // Rebuild the full list (HITL + enabled custom) so the next Draw.io
+        // `configure` (embed or self-hosted reload) picks up the new settings.
+        const libraryUrls = resolveDrawioLibraryUrls({
+          bridgeHttpUrl: httpUrl,
+          hitlLibraryUrl,
+          customLibraryPaths: customLibraryPaths ?? [],
+        });
+        embedBridge.setCustomLibraryUrls(libraryUrls);
         if (embedBridge.hasNativePlugin()) {
-          embedBridge.sendPluginMessage({
-            type: 'qbotdraw:refresh_libraries',
-            ...(libraryUrls ? { libraryUrls } : {}),
-          });
+          embedBridge.sendPluginMessage({ type: 'qbotdraw:refresh_libraries', libraryUrls });
         }
       },
       updateAnnotationState: ({ noteId, state, agentReply, agentName }) => {
@@ -204,7 +254,18 @@ async function bootstrapWorkbench(): Promise<void> {
   wsClient.connect();
   void controller.refreshAgents();
   void Promise.allSettled([controller.fetchSettings(), controller.fetchTemplates()]);
-  activeDrawioUrl = await resolveDrawioIframeUrl(httpUrl, token);
+  const resolved = await resolveWorkbenchConfig(httpUrl, token);
+  activeDrawioUrl = resolved.drawioIframeUrl;
+  hitlLibraryUrl = resolved.hitlLibraryUrl;
+  // Libraries must be set BEFORE the iframe loads so Draw.io's `configure`
+  // handshake already carries the HITL + enabled custom libraries.
+  embedBridge.setCustomLibraryUrls(
+    resolveDrawioLibraryUrls({
+      bridgeHttpUrl: httpUrl,
+      hitlLibraryUrl,
+      customLibraryPaths: resolved.customLibraryPaths,
+    }),
+  );
   loadIframe();
 }
 

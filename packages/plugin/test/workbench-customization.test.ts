@@ -113,6 +113,33 @@ describe('workbench customization state', () => {
     });
     expect(controller.getState().settings.diagramTheme).toBe('blueprint');
     expect(controller.getState().settings.systemPromptAppendix).toBe('Use ADRs.');
+    // Library list unchanged by that broadcast: no extra refresh.
+    expect(refreshLibraries).toHaveBeenCalledTimes(1);
+
+    controller.handleInboundNotification(RPC_METHODS.SETTINGS_UPDATED, {
+      settings: {
+        ...next,
+        customLibraries: [{ id: 'off', name: 'Disabled', urlOrPath: '/libraries/off.xml', enabled: true }],
+      },
+    });
+    expect(refreshLibraries).toHaveBeenLastCalledWith(['/libraries/off.xml']);
+    controller.destroy();
+  });
+
+  it('refreshes canvas libraries after saving even without the native plugin (embed mode)', async () => {
+    const fetchFn = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { settings: unknown };
+      return Response.json({ settings: body.settings });
+    }) as unknown as typeof fetch;
+    const refreshLibraries = vi.fn();
+    const controller = new WorkbenchStateController({ fetchFn, canvasBridge: { loadXml: vi.fn(), refreshLibraries } });
+    await controller.saveSettings(
+      QbotdrawSettingsSchema.parse({
+        ...DEFAULT_QBOTDRAW_SETTINGS,
+        customLibraries: [{ id: 'team', name: 'Team', urlOrPath: 'https://cdn.example.com/team.xml', enabled: true }],
+      }),
+    );
+    expect(refreshLibraries).toHaveBeenCalledWith(['https://cdn.example.com/team.xml']);
     controller.destroy();
   });
 
