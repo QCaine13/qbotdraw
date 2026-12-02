@@ -48,8 +48,10 @@ import {
   buildReviewNoteStyle,
   DEFAULT_EDGE_STYLE,
   getAgentReviewTheme,
+  getEdgePreset,
   getNodePreset,
   HUMAN_ANNOTATION_THEME,
+  inferEdgeKindFromStyle,
   inferNodeKindFromStyle,
   mergeStyle,
   parseStyle,
@@ -432,7 +434,7 @@ function parseGraphPage(
     if (isEdge) {
       const source = h.cell.attrs.source ?? '';
       const target = h.cell.attrs.target ?? '';
-      const edgeKind = h.wrapper?.attrs.qbotdraw_edge_kind;
+      const edgeKind = h.wrapper?.attrs.qbotdraw_edge_kind ?? inferEdgeKindFromStyle(style);
       const waypoints = readEdgeWaypoints(h.cell);
       const isHumanConnector =
         h.wrapper?.attrs.qbotdraw_human === '1' ||
@@ -799,11 +801,12 @@ export function serializeCanvasSnapshot(snapshot: CanvasSnapshot): string {
     };
 
     for (const edge of page.edges) {
+      const baseEdgeStyle = getEdgePreset(edge.edgeKind).style;
       const style =
         edge.style ??
         (edge.isProposal
-          ? applyDraftStyle(DEFAULT_EDGE_STYLE, true)
-          : DEFAULT_EDGE_STYLE);
+          ? applyDraftStyle(baseEdgeStyle, true)
+          : baseEdgeStyle);
 
       const cellEl: XmlElementNode = {
         type: 'element',
@@ -1200,9 +1203,8 @@ function writeEdgeWaypoints(cell: XmlElementNode, waypoints: NonNullable<GraphEd
   if (!existing) geo.children.push(array);
 }
 
-function resolveEdgeBaseStyle(_edgeKind?: string, _themeId?: DiagramThemeId): string {
-  // TODO(wave1-merge): wire getEdgePreset
-  return DEFAULT_EDGE_STYLE;
+function resolveEdgeBaseStyle(edgeKind?: string, themeId?: DiagramThemeId): string {
+  return getEdgePreset(edgeKind, themeId).style;
 }
 
 function findTerminalPoint(
@@ -1799,7 +1801,7 @@ export function applyGraphPatchToXml(
             : makeUniqueId(nodeOp.id ?? 'node', existingIds);
         existingIds.add(id);
 
-        const preset = getNodePreset(nodeOp.kind);
+        const preset = getNodePreset(nodeOp.kind, patch.themeId);
         const width = nodeOp.size?.width ?? preset.width;
         const height = nodeOp.size?.height ?? preset.height;
         const pos =
@@ -2481,12 +2483,13 @@ export function applyGraphPatchToXml(
           if (wrapper.attrs.proposal_id) acceptedProposalIds.add(wrapper.attrs.proposal_id);
           const isEdge = h.cell.attrs.edge === '1';
           const kind = wrapper.attrs.qbotdraw_kind;
+          const edgeKind = wrapper.attrs.qbotdraw_edge_kind ?? inferEdgeKindFromStyle(h.cell.attrs.style);
           wrapper.attrs.status = 'confirmed';
           delete wrapper.attrs.qbotdraw_proposal;
           delete wrapper.attrs.proposal_summary;
           h.cell.attrs.style = promoteDraftStyleToConfirmed(
             h.cell.attrs.style,
-            kind,
+            isEdge ? edgeKind : kind,
             isEdge,
           );
           if (acceptOp.targetLayerId) {
