@@ -1,4 +1,12 @@
-import { getAgentReviewTheme, GraphNode, HUMAN_ANNOTATION_THEME } from '@qbotdraw/protocol';
+import {
+  CustomNodePreset,
+  EDGE_KIND_CATALOG,
+  getAgentReviewTheme,
+  GraphNode,
+  HITL_NODE_CATALOG,
+  HUMAN_ANNOTATION_THEME,
+  QbotdrawSettings,
+} from '@qbotdraw/protocol';
 import {
   buildMcpConfigSnippets,
   countOpenHumanAnnotations,
@@ -244,7 +252,7 @@ export function renderOfflineCanvasSvg(
       const cleanEdgeLabel = e.label ? stripHtmlForDisplay(e.label, 32) : '';
       return `
         <g data-cell-id="${escapeHtml(e.id)}" style="cursor:pointer">
-          <line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${stroke}" stroke-width="${strokeWidth}" ${dash} />
+          <line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${escapeHtml(stroke)}" stroke-width="${strokeWidth}" ${dash} />
           ${cleanEdgeLabel ? `<text x="${midX}" y="${midY - 6}" text-anchor="middle" font-size="11" fill="currentColor">${escapeHtml(cleanEdgeLabel)}</text>` : ''}
         </g>`;
     })
@@ -282,11 +290,27 @@ export function renderOfflineCanvasSvg(
       const strokeWidth = isHighlighted || isSelected ? 3 : 1.6;
       const textFill = reviewTheme ? reviewTheme.font : '#0f172a';
       const label = stripHtmlForDisplay(n.label, 36);
+      const hitl = HITL_NODE_CATALOG.find((entry) => entry.kind === n.kind);
+      if (hitl && !reviewTheme) {
+        const hitlFill = isDraft ? '#f5f3ff' : hitl.fillColor;
+        const hitlStroke = isHighlighted || isSelected ? stroke : isDraft ? '#7c3aed' : hitl.accentColor;
+        const badge = hitl.category === 'gate' ? '人工关口' : hitl.category === 'loop' ? '反馈回路' : '交互图元';
+        return `
+        <g data-cell-id="${escapeHtml(n.id)}" data-kind="${escapeHtml(hitl.kind)}" class="offline-hitl-node" style="cursor:pointer">
+          <rect x="${pos.x}" y="${pos.y}" width="${pos.w}" height="${pos.h}" rx="14" ry="14"
+            fill="${escapeHtml(hitlFill)}" stroke="${escapeHtml(hitlStroke)}" stroke-width="${strokeWidth}" ${dash} />
+          <rect x="${pos.x}" y="${pos.y + 12}" width="3" height="${Math.max(20, pos.h - 24)}" rx="1.5" fill="${escapeHtml(hitl.accentColor)}" />
+          <g transform="translate(${pos.x + 10} ${pos.y + Math.max(8, pos.h / 2 - 12)})">${hitl.iconSvg}</g>
+          <text x="${pos.x + 43}" y="${pos.y + pos.h / 2 - 1}" font-size="12" font-weight="650" fill="#334155">${escapeHtml(label)}</text>
+          <text x="${pos.x + 43}" y="${pos.y + pos.h / 2 + 15}" font-size="9.5" font-weight="600" fill="${escapeHtml(hitl.accentColor)}">${escapeHtml(badge)} · ${escapeHtml(hitl.name)}</text>
+          ${n.metadata.code_ref ? `<text x="${pos.x + pos.w - 8}" y="${pos.y + pos.h - 7}" text-anchor="end" font-size="9" fill="#64748b">${escapeHtml(n.metadata.code_ref)}</text>` : ''}
+        </g>`;
+      }
 
       return `
         <g data-cell-id="${escapeHtml(n.id)}" style="cursor:pointer">
           <rect x="${pos.x}" y="${pos.y}" width="${pos.w}" height="${pos.h}" rx="8" ry="8"
-            fill="${fill}" stroke="${stroke}" stroke-width="${strokeWidth}" ${dash} />
+            fill="${fill}" stroke="${escapeHtml(stroke)}" stroke-width="${strokeWidth}" ${dash} />
           <text x="${pos.x + pos.w / 2}" y="${pos.y + pos.h / 2 + 4}" text-anchor="middle"
             font-size="12" font-weight="600" fill="${textFill}">${escapeHtml(label)}</text>
           ${n.metadata.code_ref ? `<text x="${pos.x + pos.w / 2}" y="${pos.y + pos.h - 6}" text-anchor="middle" font-size="9.5" fill="#64748b">${escapeHtml(n.metadata.code_ref)}</text>` : ''}
@@ -302,6 +326,90 @@ export function renderOfflineCanvasSvg(
       if (id) onToggleSelect(id);
     });
   });
+}
+
+function renderCustomPresetIcon(preset: CustomNodePreset): string {
+  const initial = escapeHtml(preset.label.trim().slice(0, 1).toUpperCase() || '◆');
+  return `<svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><rect x="1" y="1" width="22" height="22" rx="6" fill="${escapeHtml(preset.fillColor)}" stroke="${escapeHtml(preset.strokeColor)}"/><text x="12" y="16" text-anchor="middle" font-size="11" font-weight="700" fill="${escapeHtml(preset.fontColor)}">${initial}</text></svg>`;
+}
+
+export interface SemanticInspectorView {
+  target: string;
+  html: string;
+  nodeId?: string;
+  edgeId?: string;
+}
+
+export function buildSemanticInspectorView(state: Readonly<WorkbenchState>): SemanticInspectorView | null {
+  if (state.selectedIds.length !== 1) return null;
+  const page = getActivePage(state.snapshot, state.activePageId);
+  const selectedId = state.selectedIds[0]!;
+  const node = page?.nodes.find((candidate) => candidate.id === selectedId);
+  const edge = page?.edges.find((candidate) => candidate.id === selectedId);
+  const input = (key: string, label: string, value = '', placeholder = '') =>
+    `<label class="inspector-field"><span>${escapeHtml(label)}</span><input class="input-text" data-semantic-field="${escapeHtml(key)}" value="${escapeHtml(value)}" placeholder="${escapeHtml(placeholder)}" /></label>`;
+  const textarea = (key: string, label: string, value = '', placeholder = '') =>
+    `<label class="inspector-field inspector-field-wide"><span>${escapeHtml(label)}</span><textarea class="textarea" rows="2" data-semantic-field="${escapeHtml(key)}" placeholder="${escapeHtml(placeholder)}">${escapeHtml(value)}</textarea></label>`;
+  const select = (key: string, label: string, value: string, options: Array<{ value: string; label: string }>) =>
+    `<label class="inspector-field"><span>${escapeHtml(label)}</span><select class="select-compact select-full" data-semantic-field="${escapeHtml(key)}">${options.map((option) => `<option value="${escapeHtml(option.value)}" ${option.value === value ? 'selected' : ''}>${escapeHtml(option.label)}</option>`).join('')}</select></label>`;
+
+  if (node) {
+    const genericKinds = ['service', 'database', 'queue', 'actor', 'decision', 'note', 'group', 'process', 'container', 'generic'];
+    const customKinds = state.settings.customNodePresets;
+    const kindOptions = [
+      `<optgroup label="人机交互逻辑 (12)">${HITL_NODE_CATALOG.map((entry) => `<option value="${escapeHtml(entry.kind)}" ${entry.kind === node.kind ? 'selected' : ''}>${escapeHtml(entry.nameZh)} / ${escapeHtml(entry.name)}</option>`).join('')}</optgroup>`,
+      `<optgroup label="通用架构 (10)">${genericKinds.map((kind) => `<option value="${kind}" ${kind === node.kind ? 'selected' : ''}>${kind}</option>`).join('')}</optgroup>`,
+      ...(customKinds.length > 0 ? [`<optgroup label="自定义图元 (${customKinds.length})">${customKinds.map((preset) => `<option value="${escapeHtml(preset.kind)}" ${preset.kind === node.kind ? 'selected' : ''}>${escapeHtml(preset.label)}</option>`).join('')}</optgroup>`] : []),
+      ...(!HITL_NODE_CATALOG.some((entry) => entry.kind === node.kind) && !genericKinds.includes(node.kind) && !customKinds.some((preset) => preset.kind === node.kind) ? [`<option value="${escapeHtml(node.kind)}" selected>${escapeHtml(node.kind)}</option>`] : []),
+    ].join('');
+    const customFields = state.settings.inspectorCustomFields.map((field) => {
+      const value = node.metadata.extra?.[field.key] ?? '';
+      return field.options
+        ? select(`extra:${field.key}`, field.label, value, [{ value: '', label: '（未设置）' }, ...field.options.map((option) => ({ value: option, label: option }))])
+        : input(`extra:${field.key}`, field.label, value, field.placeholder ?? '');
+    }).join('');
+    return {
+      target: stripHtmlForDisplay(node.label || node.id, 32),
+      nodeId: node.id,
+      html: `<div class="inspector-grid">
+        ${input('label', '名称', node.label)}
+        <label class="inspector-field"><span>类型 kind</span><select class="select-compact select-full" data-semantic-field="kind">${kindOptions}</select></label>
+        ${select('status', '状态', node.metadata.status ?? 'confirmed', ['confirmed', 'draft', 'review', 'deprecated'].map((value) => ({ value, label: value })))}
+        ${select('actor_role', '执行角色', node.metadata.actor_role ?? '', [{ value: '', label: '（未设置）' }, ...['human', 'ai', 'hybrid', 'system'].map((value) => ({ value, label: value }))])}
+        ${select('hitl_policy', '人机策略', node.metadata.hitl_policy ?? '', [{ value: '', label: '（未设置）' }, ...['auto', 'confirm', 'approve_required', 'escalate'].map((value) => ({ value, label: value }))])}
+        ${input('trigger_type', '触发类型', node.metadata.trigger_type ?? '', 'manual / event / schedule')}
+        ${input('sla', 'SLA', node.metadata.sla ?? '', '例如 15m / 24h')}
+        ${input('owner', '负责人', node.metadata.owner ?? '')}
+        ${input('code_ref', '代码引用', node.metadata.code_ref ?? '', 'src/file.ts:42')}
+        ${input('tags', '标签（逗号分隔）', node.metadata.tags?.join(', ') ?? '')}
+        ${textarea('fallback_action', '失败兜底', node.metadata.fallback_action ?? '')}
+        ${textarea('spec', '语义规约', node.metadata.spec ?? '')}
+        ${customFields}
+      </div><button type="button" class="btn btn-sm btn-primary inspector-save" data-save-node="${escapeHtml(node.id)}">保存节点语义</button>`,
+    };
+  }
+
+  if (edge) {
+    const customEdges = state.settings.customEdgePresets;
+    const currentEdgeKind = edge.edgeKind ?? '';
+    const edgeOptions = [
+      { value: '', label: '（未设置）' },
+      ...EDGE_KIND_CATALOG.map((entry) => ({ value: entry.edgeKind, label: `${entry.nameZh} / ${entry.name}` })),
+      ...customEdges.map((preset) => ({ value: preset.edgeKind, label: `${preset.label}（自定义）` })),
+      ...(currentEdgeKind && !EDGE_KIND_CATALOG.some((entry) => entry.edgeKind === currentEdgeKind) && !customEdges.some((preset) => preset.edgeKind === currentEdgeKind) ? [{ value: currentEdgeKind, label: currentEdgeKind }] : []),
+    ];
+    return {
+      target: stripHtmlForDisplay(edge.label || `${edge.source} → ${edge.target}`, 32),
+      edgeId: edge.id,
+      html: `<div class="inspector-grid">
+        ${input('label', '连线名称', edge.label ?? '')}
+        ${select('edgeKind', '连线类型', currentEdgeKind, edgeOptions)}
+        ${input('tags', '标签（逗号分隔）', edge.metadata.tags?.join(', ') ?? '')}
+        ${textarea('spec', '语义规约', edge.metadata.spec ?? '')}
+      </div><button type="button" class="btn btn-sm btn-primary inspector-save" data-save-edge="${escapeHtml(edge.id)}">保存连线语义</button>`,
+    };
+  }
+  return null;
 }
 
 /**
@@ -332,6 +440,16 @@ export function mountWorkbenchSidebar(
   const exportPngBtn = byId<HTMLButtonElement>(doc, 'btn-export-png');
   const toggleOfflineBtn = byId<HTMLButtonElement>(doc, 'btn-toggle-offline');
   const bannerNotice = byId<HTMLElement>(doc, 'banner-notice');
+  const openSettingsBtn = byId<HTMLButtonElement>(doc, 'btn-open-settings');
+  const openTemplatesBtn = byId<HTMLButtonElement>(doc, 'btn-open-templates');
+  const promptPresetChips = byId<HTMLElement>(doc, 'prompt-preset-chips');
+  const workflowReviewPanel = byId<HTMLElement>(doc, 'workflow-review-panel');
+  const workflowComparePanel = byId<HTMLElement>(doc, 'workflow-compare-panel');
+  const workflowDryRunPanel = byId<HTMLElement>(doc, 'workflow-dryrun-panel');
+  const reviewRubricSelect = byId<HTMLSelectElement>(doc, 'review-rubric-select');
+  const semanticInspector = byId<HTMLDetailsElement>(doc, 'semantic-inspector');
+  const semanticInspectorTarget = byId<HTMLElement>(doc, 'semantic-inspector-target');
+  const semanticInspectorBody = byId<HTMLElement>(doc, 'semantic-inspector-body');
 
   const offlineCanvas = byId<HTMLElement>(doc, 'offline-canvas');
   const offlineReason = byId<HTMLElement>(doc, 'offline-reason');
@@ -437,12 +555,59 @@ export function mountWorkbenchSidebar(
   const humanAnnotationListWrap = byId<HTMLElement>(doc, 'human-annotation-list-wrap');
   const humanAnnotationList = byId<HTMLElement>(doc, 'human-annotation-list');
   const sendAnnotationsToAgentBtn = byId<HTMLButtonElement>(doc, 'btn-send-annotations-to-agent');
+  const humanToolsDock = byId<HTMLElement>(doc, 'human-tools-dock');
+  const hitlQuickButtons = byId<HTMLElement>(doc, 'hitl-quick-buttons');
+  const toggleHitlPaletteBtn = byId<HTMLButtonElement>(doc, 'btn-toggle-hitl-palette');
+  const closeHitlPaletteBtn = byId<HTMLButtonElement>(doc, 'btn-close-hitl-palette');
+  const hitlPalettePopover = byId<HTMLElement>(doc, 'hitl-palette-popover');
+  const hitlPaletteGrid = byId<HTMLElement>(doc, 'hitl-palette-grid');
+  const hitlCustomPaletteWrap = byId<HTMLElement>(doc, 'hitl-custom-palette-wrap');
+  const hitlCustomPalette = byId<HTMLElement>(doc, 'hitl-custom-palette');
+
+  const settingsModal = byId<HTMLElement>(doc, 'settings-modal');
+  const closeSettingsBtn = byId<HTMLButtonElement>(doc, 'btn-close-settings');
+  const saveSettingsBtn = byId<HTMLButtonElement>(doc, 'btn-save-settings');
+  const resetSettingsFormBtn = byId<HTMLButtonElement>(doc, 'btn-reset-settings-form');
+  const settingsFeedback = byId<HTMLElement>(doc, 'settings-feedback');
+  const settingsDiagramTheme = byId<HTMLSelectElement>(doc, 'settings-diagram-theme');
+  const settingsCustomNodes = byId<HTMLTextAreaElement>(doc, 'settings-custom-nodes');
+  const settingsSystemPrompt = byId<HTMLTextAreaElement>(doc, 'settings-system-prompt');
+  const settingsPromptPresets = byId<HTMLTextAreaElement>(doc, 'settings-prompt-presets');
+  const settingsReviewRubrics = byId<HTMLTextAreaElement>(doc, 'settings-review-rubrics');
+  const settingsInspectorFields = byId<HTMLTextAreaElement>(doc, 'settings-inspector-fields');
+  const settingsCustomLibraries = byId<HTMLTextAreaElement>(doc, 'settings-custom-libraries');
+
+  const templatesModal = byId<HTMLElement>(doc, 'templates-modal');
+  const closeTemplatesBtn = byId<HTMLButtonElement>(doc, 'btn-close-templates');
+  const templatesList = byId<HTMLElement>(doc, 'templates-list');
+  const templatesFeedback = byId<HTMLElement>(doc, 'templates-feedback');
+  const templateNameInput = byId<HTMLInputElement>(doc, 'template-name-input');
+  const templateCategoryInput = byId<HTMLInputElement>(doc, 'template-category-input');
+  const templateDescriptionInput = byId<HTMLTextAreaElement>(doc, 'template-description-input');
+  const saveCurrentTemplateBtn = byId<HTMLButtonElement>(doc, 'btn-save-current-template');
 
   let pickerOpen = false;
   let annotatePopoverOpen = false;
   let overwriteConfirmPending = false;
   let lastBannerNotice: string | null = null;
   let bannerTimer: ReturnType<typeof setTimeout> | null = null;
+  let hitlPaletteOpen = false;
+  let selectedPromptMode: import('@qbotdraw/protocol').ChatActionMode | null = null;
+  let inspectorRenderKey = '';
+
+  const setHitlPaletteOpen = (open: boolean) => {
+    hitlPaletteOpen = open;
+    hitlPalettePopover?.classList.toggle('hidden', !open);
+    toggleHitlPaletteBtn?.setAttribute('aria-expanded', open ? 'true' : 'false');
+    toggleHitlPaletteBtn?.classList.toggle('btn-active', open);
+    if (open) setAnnotatePopoverOpen(false);
+  };
+
+  const showModalFeedback = (element: HTMLElement | null, message: string, isError = false) => {
+    if (!element) return;
+    element.textContent = message;
+    element.className = `save-as-feedback ${isError ? 'error' : 'warn'}`;
+  };
 
   const updatePickerDrawerUi = () => {
     pickerDrawer?.classList.toggle('hidden', !pickerOpen);
@@ -463,6 +628,161 @@ export function mountWorkbenchSidebar(
   collapseBtn?.addEventListener('click', () => controller.toggleSidebar(true));
   expandBtn?.addEventListener('click', () => controller.toggleSidebar(false));
   themeBtn?.addEventListener('click', () => controller.toggleTheme());
+
+  const fillSettingsForm = (settings: QbotdrawSettings) => {
+    if (settingsDiagramTheme) settingsDiagramTheme.value = settings.diagramTheme;
+    if (settingsCustomNodes) settingsCustomNodes.value = JSON.stringify(settings.customNodePresets, null, 2);
+    if (settingsSystemPrompt) settingsSystemPrompt.value = settings.systemPromptAppendix;
+    if (settingsPromptPresets) settingsPromptPresets.value = JSON.stringify(settings.promptPresets, null, 2);
+    if (settingsReviewRubrics) settingsReviewRubrics.value = JSON.stringify(settings.reviewRubrics, null, 2);
+    if (settingsInspectorFields) settingsInspectorFields.value = JSON.stringify(settings.inspectorCustomFields, null, 2);
+    if (settingsCustomLibraries) settingsCustomLibraries.value = JSON.stringify(settings.customLibraries, null, 2);
+    settingsFeedback?.classList.add('hidden');
+  };
+
+  openSettingsBtn?.addEventListener('click', async () => {
+    fillSettingsForm(controller.getState().settings);
+    settingsModal?.classList.remove('hidden');
+    try {
+      fillSettingsForm(await controller.fetchSettings());
+    } catch (error) {
+      showModalFeedback(settingsFeedback, error instanceof Error ? error.message : '读取设置失败', true);
+    }
+  });
+  closeSettingsBtn?.addEventListener('click', () => settingsModal?.classList.add('hidden'));
+  settingsModal?.addEventListener('click', (event) => {
+    if (event.target === settingsModal) settingsModal.classList.add('hidden');
+  });
+  resetSettingsFormBtn?.addEventListener('click', () => fillSettingsForm(controller.getState().settings));
+  doc.querySelectorAll<HTMLButtonElement>('[data-settings-tab]').forEach((button) => {
+    button.addEventListener('click', () => {
+      const tab = button.dataset.settingsTab;
+      doc.querySelectorAll<HTMLButtonElement>('[data-settings-tab]').forEach((item) => item.classList.toggle('active', item === button));
+      doc.querySelectorAll<HTMLElement>('[data-settings-panel]').forEach((panel) => panel.classList.toggle('hidden', panel.dataset.settingsPanel !== tab));
+    });
+  });
+  saveSettingsBtn?.addEventListener('click', async () => {
+    try {
+      const current = controller.getState().settings;
+      await controller.saveSettings({
+        ...current,
+        diagramTheme: (settingsDiagramTheme?.value ?? current.diagramTheme) as QbotdrawSettings['diagramTheme'],
+        systemPromptAppendix: settingsSystemPrompt?.value ?? current.systemPromptAppendix,
+        customNodePresets: JSON.parse(settingsCustomNodes?.value ?? '[]'),
+        promptPresets: JSON.parse(settingsPromptPresets?.value ?? '[]'),
+        reviewRubrics: JSON.parse(settingsReviewRubrics?.value ?? '[]'),
+        inspectorCustomFields: JSON.parse(settingsInspectorFields?.value ?? '[]'),
+        customLibraries: JSON.parse(settingsCustomLibraries?.value ?? '[]'),
+      });
+      showModalFeedback(settingsFeedback, '已保存。新插入图元与后续协作将使用这些设置。');
+    } catch (error) {
+      showModalFeedback(settingsFeedback, error instanceof Error ? error.message : '设置格式无效', true);
+    }
+  });
+
+  const renderTemplates = () => {
+    if (!templatesList) return;
+    const templates = controller.getState().templates;
+    templatesList.innerHTML = templates.length === 0
+      ? '<div class="muted-text">暂无模板。可将当前页保存为第一个自定义模板。</div>'
+      : templates.map((template) => `<article class="template-card">
+          <div class="template-card-main"><strong>${escapeHtml(template.name)}</strong><span class="meta-tag">${escapeHtml(template.category)}</span>${template.builtIn ? '<span class="meta-tag">内置</span>' : ''}<p class="muted-text">${escapeHtml(template.description)}</p><span class="muted-text">${template.ops.length} 个操作</span></div>
+          <div class="template-card-actions"><button type="button" class="btn btn-sm btn-primary" data-apply-template="${escapeHtml(template.id)}" data-template-mode="current-page">套用到当前页</button><button type="button" class="btn btn-sm" data-apply-template="${escapeHtml(template.id)}" data-template-mode="new-page">新建页面导入</button>${template.builtIn ? '' : `<button type="button" class="btn btn-sm btn-danger-ghost" data-delete-template="${escapeHtml(template.id)}">删除</button>`}</div>
+        </article>`).join('');
+    templatesList.querySelectorAll<HTMLButtonElement>('[data-apply-template]').forEach((button) => {
+      button.addEventListener('click', async () => {
+        const template = controller.getState().templates.find((item) => item.id === button.dataset.applyTemplate);
+        if (!template) return;
+        try {
+          await controller.applyTemplate(template, button.dataset.templateMode === 'new-page' ? 'new-page' : 'current-page');
+          templatesModal?.classList.add('hidden');
+        } catch (error) {
+          showModalFeedback(templatesFeedback, error instanceof Error ? error.message : '应用模板失败', true);
+        }
+      });
+    });
+    templatesList.querySelectorAll<HTMLButtonElement>('[data-delete-template]').forEach((button) => {
+      button.addEventListener('click', async () => {
+        const id = button.dataset.deleteTemplate;
+        if (!id) return;
+        try {
+          await controller.deleteTemplate(id);
+          renderTemplates();
+        } catch (error) {
+          showModalFeedback(templatesFeedback, error instanceof Error ? error.message : '删除模板失败', true);
+        }
+      });
+    });
+  };
+
+  openTemplatesBtn?.addEventListener('click', async () => {
+    templatesFeedback?.classList.add('hidden');
+    templatesModal?.classList.remove('hidden');
+    renderTemplates();
+    try {
+      await controller.fetchTemplates();
+      renderTemplates();
+    } catch (error) {
+      showModalFeedback(templatesFeedback, error instanceof Error ? error.message : '读取模板失败', true);
+    }
+  });
+  closeTemplatesBtn?.addEventListener('click', () => templatesModal?.classList.add('hidden'));
+  templatesModal?.addEventListener('click', (event) => {
+    if (event.target === templatesModal) templatesModal.classList.add('hidden');
+  });
+  saveCurrentTemplateBtn?.addEventListener('click', async () => {
+    try {
+      await controller.saveCurrentPageAsTemplate({
+        name: templateNameInput?.value ?? '',
+        category: templateCategoryInput?.value ?? '自定义',
+        description: templateDescriptionInput?.value ?? '',
+      });
+      if (templateNameInput) templateNameInput.value = '';
+      if (templateDescriptionInput) templateDescriptionInput.value = '';
+      renderTemplates();
+      showModalFeedback(templatesFeedback, '当前页已保存为模板。');
+    } catch (error) {
+      showModalFeedback(templatesFeedback, error instanceof Error ? error.message : '保存模板失败', true);
+    }
+  });
+
+  semanticInspectorBody?.addEventListener('click', (event) => {
+    const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-save-node],button[data-save-edge]');
+    if (!button) return;
+    const values = new Map<string, string>();
+    semanticInspectorBody.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>('[data-semantic-field]').forEach((field) => {
+      values.set(field.dataset.semanticField!, field.value);
+    });
+    const extra: Record<string, string> = {};
+    for (const [key, value] of values) {
+      if (key.startsWith('extra:')) extra[key.slice(6)] = value;
+    }
+    const tags = (values.get('tags') ?? '').split(',').map((tag) => tag.trim()).filter(Boolean);
+    if (button.dataset.saveNode) {
+      controller.updateNodeSemantics(button.dataset.saveNode, {
+        label: values.get('label'),
+        kind: values.get('kind'),
+        status: values.get('status') as 'confirmed' | 'draft' | 'review' | 'deprecated',
+        actor_role: (values.get('actor_role') || undefined) as 'human' | 'ai' | 'hybrid' | 'system' | undefined,
+        hitl_policy: (values.get('hitl_policy') || undefined) as 'auto' | 'confirm' | 'approve_required' | 'escalate' | undefined,
+        trigger_type: values.get('trigger_type'),
+        fallback_action: values.get('fallback_action'),
+        sla: values.get('sla'),
+        code_ref: values.get('code_ref'),
+        owner: values.get('owner'),
+        spec: values.get('spec'),
+        tags,
+        extra,
+      });
+    } else if (button.dataset.saveEdge) {
+      controller.updateEdgeSemantics(button.dataset.saveEdge, {
+        label: values.get('label'),
+        edgeKind: values.get('edgeKind'),
+        spec: values.get('spec'),
+        tags,
+      });
+    }
+  });
 
   pageSelect?.addEventListener('change', () => {
     if (pageSelect.value) controller.setActivePage(pageSelect.value);
@@ -664,6 +984,119 @@ export function mountWorkbenchSidebar(
   });
   closeAnnotatePopoverBtn?.addEventListener('click', () => {
     setAnnotatePopoverOpen(false);
+  });
+
+  function bindHitlButton(button: HTMLButtonElement): void {
+    if (button.dataset.hitlBound === '1') return;
+    button.dataset.hitlBound = '1';
+    let dragging = false;
+    let dragActive = false;
+    let pointerId: number | null = null;
+    let startX = 0;
+    let startY = 0;
+
+    const cleanup = () => {
+      doc.removeEventListener('pointermove', onMove);
+      doc.removeEventListener('pointerup', onUp);
+      doc.removeEventListener('pointercancel', onCancel);
+      doc.removeEventListener('keydown', onEscape);
+    };
+    const framePoint = (clientX: number, clientY: number) => {
+      const rect = drawioFrame?.getBoundingClientRect();
+      const inFrame = Boolean(rect && clientX >= rect.left && clientX <= rect.right && clientY >= rect.top && clientY <= rect.bottom);
+      return { inFrame, x: rect ? clientX - rect.left : 0, y: rect ? clientY - rect.top : 0 };
+    };
+    const finish = () => {
+      dragging = false;
+      dragActive = false;
+      pointerId = null;
+      canvasDropOverlay?.classList.add('hidden');
+      button.classList.remove('btn-active');
+      cleanup();
+    };
+    const onMove = (event: PointerEvent) => {
+      if (!dragging || event.pointerId !== pointerId) return;
+      if (!dragActive && Math.hypot(event.clientX - startX, event.clientY - startY) > 6) {
+        dragActive = true;
+        canvasDropOverlay?.classList.remove('hidden');
+        button.classList.add('btn-active');
+        setHitlPaletteOpen(false);
+      }
+      if (!dragActive) return;
+      const kind = button.dataset.hitlKind!;
+      const point = framePoint(event.clientX, event.clientY);
+      if (dragAnnotateGhost) {
+        const paneRect = canvasPane?.getBoundingClientRect();
+        if (paneRect) {
+          dragAnnotateGhost.style.left = `${event.clientX - paneRect.left + 14}px`;
+          dragAnnotateGhost.style.top = `${event.clientY - paneRect.top - 16}px`;
+        }
+        dragAnnotateGhost.textContent = `✦ 放置${button.textContent?.trim() || kind}图元`;
+      }
+      if (point.inFrame && embedBridge.hasNativePlugin()) {
+        embedBridge.sendPluginMessage({ type: 'qbotdraw:hitl_drag_move', kind, x: point.x, y: point.y });
+      }
+    };
+    const onCancel = () => {
+      if (dragActive && embedBridge.hasNativePlugin()) embedBridge.sendPluginMessage({ type: 'qbotdraw:hitl_drag_cancel' });
+      finish();
+    };
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onCancel();
+    };
+    const onUp = (event: PointerEvent) => {
+      if (!dragging || event.pointerId !== pointerId) return;
+      const kind = button.dataset.hitlKind!;
+      const wasDrag = dragActive;
+      const point = framePoint(event.clientX, event.clientY);
+      finish();
+      if (wasDrag && !point.inFrame) {
+        if (embedBridge.hasNativePlugin()) embedBridge.sendPluginMessage({ type: 'qbotdraw:hitl_drag_cancel' });
+        return;
+      }
+      try {
+        if (wasDrag && embedBridge.hasNativePlugin() && HITL_NODE_CATALOG.some((entry) => entry.kind === kind)) {
+          embedBridge.sendPluginMessage({ type: 'qbotdraw:hitl_drag_drop', kind, x: point.x, y: point.y });
+        } else {
+          controller.insertHitlNode(kind);
+        }
+      } catch (error) {
+        controller.setBannerNotice(error instanceof Error ? error.message : '插入图元失败');
+      }
+    };
+    button.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      dragging = true;
+      dragActive = false;
+      pointerId = event.pointerId;
+      startX = event.clientX;
+      startY = event.clientY;
+      doc.addEventListener('pointermove', onMove);
+      doc.addEventListener('pointerup', onUp);
+      doc.addEventListener('pointercancel', onCancel);
+      doc.addEventListener('keydown', onEscape);
+    });
+  }
+
+  function renderHitlPalette(): void {
+    if (hitlPaletteGrid) {
+      hitlPaletteGrid.innerHTML = HITL_NODE_CATALOG.map((entry) => `<button type="button" class="hitl-palette-item" data-hitl-kind="${escapeHtml(entry.kind)}" title="${escapeHtml(entry.description)}"><span class="hitl-palette-icon">${entry.iconSvg}</span><span>${escapeHtml(entry.nameZh)}</span><small>${escapeHtml(entry.name)}</small></button>`).join('');
+      hitlPaletteGrid.querySelectorAll<HTMLButtonElement>('[data-hitl-kind]').forEach(bindHitlButton);
+    }
+    const custom = controller.getState().settings.customNodePresets;
+    hitlCustomPaletteWrap?.classList.toggle('hidden', custom.length === 0);
+    if (hitlCustomPalette) {
+      hitlCustomPalette.innerHTML = custom.map((preset) => `<button type="button" class="hitl-palette-item" data-hitl-kind="${escapeHtml(preset.kind)}" title="${escapeHtml(preset.category)}"><span class="hitl-palette-icon">${renderCustomPresetIcon(preset)}</span><span>${escapeHtml(preset.label)}</span><small>${escapeHtml(preset.kind)}</small></button>`).join('');
+      hitlCustomPalette.querySelectorAll<HTMLButtonElement>('[data-hitl-kind]').forEach(bindHitlButton);
+    }
+  }
+
+  hitlQuickButtons?.querySelectorAll<HTMLButtonElement>('[data-hitl-kind]').forEach(bindHitlButton);
+  toggleHitlPaletteBtn?.addEventListener('click', () => setHitlPaletteOpen(!hitlPaletteOpen));
+  closeHitlPaletteBtn?.addEventListener('click', () => setHitlPaletteOpen(false));
+  humanToolsDock?.addEventListener('click', (event) => {
+    if (event.target === humanToolsDock) setHitlPaletteOpen(false);
   });
 
   // Drag-from-floating-button onto any Draw.io node
@@ -886,7 +1319,8 @@ export function mountWorkbenchSidebar(
     if (!text.trim()) return;
     if (chatPromptInput) chatPromptInput.value = '';
     try {
-      await controller.sendChatPrompt(text);
+      await controller.sendChatPrompt(text, selectedPromptMode ?? undefined);
+      selectedPromptMode = null;
     } catch (err) {
       controller.setBannerNotice(err instanceof Error ? err.message : '发送失败');
     }
@@ -901,7 +1335,9 @@ export function mountWorkbenchSidebar(
 
   runReviewBtn?.addEventListener('click', async () => {
     try {
-      await controller.runParallelReview(reviewFocusInput?.value);
+      const rubric = controller.getState().settings.reviewRubrics.find((item) => item.id === reviewRubricSelect?.value);
+      const focus = [rubric?.prompt, reviewFocusInput?.value.trim()].filter(Boolean).join('\n\n');
+      await controller.runParallelReview(focus);
     } catch (err) {
       controller.setBannerNotice(err instanceof Error ? err.message : '并行评审启动失败');
     }
@@ -963,6 +1399,50 @@ export function mountWorkbenchSidebar(
     doc.documentElement.setAttribute('data-theme', state.theme);
     sidebarEl?.classList.toggle('collapsed', state.sidebarCollapsed);
     expandBtn?.classList.toggle('hidden', !state.sidebarCollapsed);
+
+    doc.querySelectorAll<HTMLButtonElement>('.mode-tab[data-mode]').forEach((button) => {
+      const active = button.dataset.mode === state.workflowMode;
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    workflowReviewPanel?.classList.toggle('hidden', state.workflowMode !== 'parallel_review');
+    workflowComparePanel?.classList.toggle('hidden', state.workflowMode !== 'roundtable');
+    workflowDryRunPanel?.classList.toggle('hidden', state.workflowMode !== 'dry_run');
+
+    if (promptPresetChips) {
+      promptPresetChips.classList.toggle('hidden', state.settings.promptPresets.length === 0 || state.workflowMode !== 'chat_patch');
+      promptPresetChips.innerHTML = state.settings.promptPresets.map((preset) => `<button type="button" class="prompt-preset-chip" data-prompt-preset="${escapeHtml(preset.id)}" title="${escapeHtml(preset.description || preset.prompt)}">${escapeHtml(preset.label)}</button>`).join('');
+      promptPresetChips.querySelectorAll<HTMLButtonElement>('[data-prompt-preset]').forEach((button) => {
+        button.addEventListener('click', () => {
+          const preset = state.settings.promptPresets.find((item) => item.id === button.dataset.promptPreset);
+          if (!preset || !chatPromptInput) return;
+          chatPromptInput.value = preset.prompt;
+          selectedPromptMode = preset.mode;
+          chatPromptInput.focus();
+        });
+      });
+    }
+    if (reviewRubricSelect) {
+      const previous = reviewRubricSelect.value;
+      reviewRubricSelect.innerHTML = [
+        '<option value="">默认综合评审</option>',
+        ...state.settings.reviewRubrics.map((rubric) => `<option value="${escapeHtml(rubric.id)}" title="${escapeHtml(rubric.prompt)}">${escapeHtml(rubric.name)}</option>`),
+      ].join('');
+      if (state.settings.reviewRubrics.some((rubric) => rubric.id === previous)) reviewRubricSelect.value = previous;
+    }
+
+    const inspectorView = buildSemanticInspectorView(state);
+    semanticInspector?.classList.toggle('hidden', inspectorView === null);
+    if (semanticInspectorTarget) semanticInspectorTarget.textContent = inspectorView?.target ?? '';
+    const nextInspectorKey = inspectorView
+      ? `${inspectorView.nodeId ?? inspectorView.edgeId}:${state.revision}:${JSON.stringify([state.settings.inspectorCustomFields, state.settings.customNodePresets, state.settings.customEdgePresets])}`
+      : '';
+    if (semanticInspectorBody && nextInspectorKey !== inspectorRenderKey) {
+      semanticInspectorBody.innerHTML = inspectorView?.html ?? '';
+      inspectorRenderKey = nextInspectorKey;
+    }
+    renderHitlPalette();
+    if (templatesModal && !templatesModal.classList.contains('hidden')) renderTemplates();
 
     // Offline fallback toggle
     offlineCanvas?.classList.toggle('hidden', !state.offlineFallback);

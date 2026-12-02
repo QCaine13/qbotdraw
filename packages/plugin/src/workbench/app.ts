@@ -32,13 +32,19 @@ function resolveBridgeUrls(): { httpUrl: string; wsUrl: string; drawioUrl: strin
   };
 }
 
-async function resolveDrawioIframeUrl(httpUrl: string): Promise<string> {
+async function resolveDrawioIframeUrl(httpUrl: string, token?: string): Promise<string> {
   const params = new URLSearchParams(window.location.search);
   const explicitDrawio = params.get('drawio');
   if (explicitDrawio) return explicitDrawio;
 
   try {
-    const res = await fetch(`${httpUrl}/api/config`, { headers: { Accept: 'application/json' } });
+    const configUrl = `${httpUrl}/api/config${token ? `?token=${encodeURIComponent(token)}` : ''}`;
+    const res = await fetch(configUrl, {
+      headers: {
+        Accept: 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+    });
     if (res.ok) {
       const cfg = (await res.json()) as { drawioEmbedUrl?: string };
       if (cfg.drawioEmbedUrl) return cfg.drawioEmbedUrl;
@@ -107,6 +113,7 @@ async function bootstrapWorkbench(): Promise<void> {
 
   controller = new WorkbenchStateController({
     bridgeHttpUrl: httpUrl,
+    bridgeToken: token,
     wsClient,
     canvasBridge: {
       loadXml: (xml) => {
@@ -150,6 +157,24 @@ async function bootstrapWorkbench(): Promise<void> {
       requestPageExport: (format, pageId, options) =>
         embedBridge.requestPageExport(format, pageId, options),
       requestXml: () => embedBridge.requestCurrentXml(),
+      insertHitlNode: (kind, label, nearNodeId) => {
+        if (embedBridge.hasNativePlugin()) {
+          embedBridge.sendPluginMessage({
+            type: 'qbotdraw:insert_hitl_node',
+            kind,
+            ...(label ? { label } : {}),
+            ...(nearNodeId ? { nearNodeId } : {}),
+          });
+        }
+      },
+      refreshLibraries: (libraryUrls) => {
+        if (embedBridge.hasNativePlugin()) {
+          embedBridge.sendPluginMessage({
+            type: 'qbotdraw:refresh_libraries',
+            ...(libraryUrls ? { libraryUrls } : {}),
+          });
+        }
+      },
       updateAnnotationState: ({ noteId, state, agentReply, agentName }) => {
         if (embedBridge.hasNativePlugin()) {
           embedBridge.sendPluginMessage({
@@ -178,7 +203,8 @@ async function bootstrapWorkbench(): Promise<void> {
   embedBridge.attach();
   wsClient.connect();
   void controller.refreshAgents();
-  activeDrawioUrl = await resolveDrawioIframeUrl(httpUrl);
+  void Promise.allSettled([controller.fetchSettings(), controller.fetchTemplates()]);
+  activeDrawioUrl = await resolveDrawioIframeUrl(httpUrl, token);
   loadIframe();
 }
 
