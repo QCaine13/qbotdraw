@@ -6,16 +6,18 @@ import {
   ContextMode,
   DetectedAction,
   DryRunStep,
+  EDGE_KIND_CATALOG,
   extractSelectionContext,
   formatHumanOpinionLines,
   formatSnapshotForLlm,
   GraphPatch,
   GraphPatchSchema,
+  HITL_NODE_CATALOG,
   HUMAN_OPINIONS_LEGEND,
   ReviewSeveritySchema,
   SelectionContext,
 } from '@qbotdraw/protocol';
-import { extractJsonFromText } from './llm-router.js';
+import type { QbotdrawSettings } from '@qbotdraw/protocol';
 
 const COMPARE_INTENT_REGEX = /(对比|比较|差异|优劣|权衡|方案\s*[abAB2]|基础版|另一个页面|哪个好|compare|diff|vs)/i;
 
@@ -63,6 +65,58 @@ const UnifiedDryRunActionSchema = z.object({
     )
     .min(1),
 });
+
+/**
+ * User-supplied diagram conventions appended to every AI turn
+ * (`settings.systemPromptAppendix`). Empty when unset.
+ */
+export function buildSettingsPromptAppendix(settings?: QbotdrawSettings): string {
+  const appendix = settings?.systemPromptAppendix?.trim();
+  if (!appendix) return '';
+  return `## User Diagram Conventions\nApply these conventions within the request and its output rules.\n${appendix}`;
+}
+
+/**
+ * Concise HITL Logic Node & Edge Guide: the 12 HITL `nodeKind`s, the 8 semantic
+ * `edgeKind`s, plus the user's custom node/edge presets and the active theme.
+ * Injected into every AI turn so proposals use real semantic kinds.
+ */
+export function buildHitlLogicGuide(settings?: QbotdrawSettings): string {
+  const nodeLines = HITL_NODE_CATALOG.map(
+    (entry) => `- \`${entry.kind}\` — ${entry.name} / ${entry.nameZh}: ${entry.description}`,
+  ).join('\n');
+  const edgeLines = EDGE_KIND_CATALOG.map(
+    (entry) => `- \`${entry.edgeKind}\` — ${entry.name} / ${entry.nameZh}: ${entry.description}`,
+  ).join('\n');
+
+  const sections = [
+    '## HITL Logic Node & Edge Guide\n' +
+      'Use these exact `kind` values on `add_node` / `update_node` and `edgeKind` values on `add_edge` / `update_edge`. ' +
+      'Prefer them over generic kinds whenever a node or edge has a human/AI/agent/tool meaning.\n' +
+      `### nodeKind (12)\n${nodeLines}\n` +
+      `### edgeKind (8)\n${edgeLines}`,
+  ];
+
+  if (settings?.diagramTheme) {
+    sections.push(`### Active Diagram Theme\n\`${settings.diagramTheme}\` (omit themeId to inherit it).`);
+  }
+
+  if (settings?.customNodePresets && settings.customNodePresets.length > 0) {
+    const lines = settings.customNodePresets
+      .map(({ kind, label, category }) => `- ${JSON.stringify({ kind, label, category })}`)
+      .join('\n');
+    sections.push(`### Custom Node Presets (reference data)\n${lines}`);
+  }
+
+  if (settings?.customEdgePresets && settings.customEdgePresets.length > 0) {
+    const lines = settings.customEdgePresets
+      .map(({ edgeKind, label }) => `- ${JSON.stringify({ edgeKind, label })}`)
+      .join('\n');
+    sections.push(`### Custom Edge Presets (reference data)\n${lines}`);
+  }
+
+  return sections.join('\n\n');
+}
 
 export interface UnifiedTurnPromptResult {
   promptText: string;
@@ -150,6 +204,8 @@ export function buildUnifiedTurnPrompt(options: {
   prompt: string;
   history?: ChatHistoryItem[];
   agentLabel?: string;
+  /** Active user settings (theme, custom presets, prompt appendix). */
+  settings?: QbotdrawSettings;
 }): UnifiedTurnPromptResult {
   const activePageId = options.pageId ?? options.snapshot.activePageId;
   const selectionContext =
@@ -169,7 +225,15 @@ export function buildUnifiedTurnPrompt(options: {
           allPages: options.contextMode === 'full',
         });
 
-  const sections: string[] = [UNIFIED_AUTO_INSTRUCTIONS, `## Active Page Context (${activePageId})\n${activeDiagramSummary}`];
+  const sections: string[] = [UNIFIED_AUTO_INSTRUCTIONS];
+
+  if (options.settings) {
+    sections.push(buildHitlLogicGuide(options.settings));
+    const appendix = buildSettingsPromptAppendix(options.settings);
+    if (appendix) sections.push(appendix);
+  }
+
+  sections.push(`## Active Page Context (${activePageId})\n${activeDiagramSummary}`);
 
   if (options.contextMode === 'selection' && selectionContext && selectionContext.primaryNodes.length > 0) {
     const activePage =
@@ -221,6 +285,51 @@ export function buildUnifiedTurnPrompt(options: {
   };
 }
 
+export function extractJsonFromText(raw: string): unknown | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    // Fall through to fenced / balanced block extraction
+  }
+
+  const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
+  let match: RegExpExecArray | null;
+  while ((match = fenceRegex.exec(trimmed)) !== null) {
+    const candidate = match[1]?.trim();
+    if (!candidate) continue;
+    try {
+      return JSON.parse(candidate);
+    } catch {
+      // keep trying
+    }
+  }
+
+  const firstBrace = trimmed.indexOf('{');
+  const lastBrace = trimmed.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    try {
+      return JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
+    } catch {
+      // ignore
+    }
+  }
+
+  const firstBracket = trimmed.indexOf('[');
+  const lastBracket = trimmed.lastIndexOf(']');
+  if (firstBracket !== -1 && lastBracket > firstBracket) {
+    try {
+      return JSON.parse(trimmed.slice(firstBracket, lastBracket + 1));
+    } catch {
+      // ignore
+    }
+  }
+
+  return undefined;
+}
+
 function extractActionPayload(rawText: string): { prose: string; payload?: unknown } {
   const actionFenceRe = /```(?:qbotdraw-action|json)\s*([\s\S]*?)```/i;
   const match = actionFenceRe.exec(rawText);
@@ -257,6 +366,7 @@ export function parseUnifiedActionResponse(
   agentLabel: string,
   activePageId: string,
   fallbackTargetId?: string,
+  settings?: QbotdrawSettings,
 ): UnifiedParsedOutcome {
   const { prose, payload } = extractActionPayload(rawText);
   if (!payload || typeof payload !== 'object') {
@@ -273,6 +383,10 @@ export function parseUnifiedActionResponse(
     const proposalId = propose.data.patch.patchId || `prop-${crypto.randomUUID().slice(0, 6)}`;
     const patch: GraphPatch = {
       ...propose.data.patch,
+      // Proposals inherit the user's selected diagram theme when the model omitted one.
+      ...(propose.data.patch.themeId === undefined && settings?.diagramTheme
+        ? { themeId: settings.diagramTheme }
+        : {}),
       author: propose.data.patch.author ?? agentLabel,
       summary: summary ?? propose.data.patch.summary,
       mode: 'draft',

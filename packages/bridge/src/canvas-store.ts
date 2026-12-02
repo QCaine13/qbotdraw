@@ -45,6 +45,24 @@ export interface ApplyPatchOptions {
   highlightCreated?: boolean;
 }
 
+/**
+ * Thrown by `applyPatch` when a patch was authored against an older canvas
+ * revision (`patch.baseRevision < store.revision`). Nothing has been mutated.
+ */
+export class RevisionConflictError extends Error {
+  readonly serverRevision: number;
+  readonly baseRevision: number;
+
+  constructor(serverRevision: number, baseRevision: number) {
+    super(
+      `Revision conflict: patch baseRevision ${baseRevision} is behind the server revision ${serverRevision}`,
+    );
+    this.name = 'RevisionConflictError';
+    this.serverRevision = serverRevision;
+    this.baseRevision = baseRevision;
+  }
+}
+
 export interface ApplyPatchOutcome {
   patch: GraphPatch;
   result: PatchApplyResult;
@@ -475,6 +493,12 @@ export class CanvasStore extends EventEmitter {
 
   applyPatch(rawPatch: GraphPatch, options: ApplyPatchOptions = {}): ApplyPatchOutcome {
     const parsed = GraphPatchSchema.parse(rawPatch);
+    // Revision guard: reject a patch authored against an older canvas BEFORE any
+    // XML mutation (and before undo history / file writes) so the caller can
+    // rebase instead of silently overwriting newer work.
+    if (parsed.baseRevision !== undefined && parsed.baseRevision < this.revision) {
+      throw new RevisionConflictError(this.revision, parsed.baseRevision);
+    }
     const effectivePatch: GraphPatch = options.enforceDraft
       ? {
           ...parsed,

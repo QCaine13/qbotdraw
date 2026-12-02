@@ -16,7 +16,11 @@ import {
   ReviewSeveritySchema,
   SelectionContext,
 } from '@qbotdraw/protocol';
+import type { QbotdrawSettings } from '@qbotdraw/protocol';
 import { sanitizeErrorMessage } from '../config.js';
+import { buildHitlLogicGuide, buildSettingsPromptAppendix, extractJsonFromText } from './unified-action.js';
+
+export { extractJsonFromText } from './unified-action.js';
 
 export type LlmApiKind = 'openai' | 'anthropic';
 
@@ -46,6 +50,8 @@ export interface LlmChatRequest {
   pageId?: string;
   selectedIds?: string[];
   onDelta?: (delta: string) => void;
+  /** Active user settings (theme, custom presets, prompt appendix). */
+  settings?: QbotdrawSettings;
 }
 
 export interface LlmChatResult {
@@ -188,49 +194,39 @@ const DRY_RUN_INSTRUCTIONS = `Simulate an execution walkthrough on the Draw.io d
 }
 Only reference real nodeIds and edgeIds from the diagram context.`;
 
-export function extractJsonFromText(raw: string): unknown | undefined {
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
+function joinPromptSections(sections: Array<string | undefined | null>): string {
+  return sections.filter((section): section is string => Boolean(section && section.trim())).join('\n\n');
+}
 
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    // Fall through to fenced / balanced block extraction
-  }
+/**
+ * System prompt for explicit `propose` turns: patch DSL instructions + the HITL
+ * node/edge guide + the user's custom presets and prompt appendix.
+ */
+export function buildPatchPrompt(settings?: QbotdrawSettings): string {
+  return joinPromptSections([
+    GRAPH_PATCH_INSTRUCTIONS,
+    buildHitlLogicGuide(settings),
+    buildSettingsPromptAppendix(settings),
+  ]);
+}
 
-  const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
-  let match: RegExpExecArray | null;
-  while ((match = fenceRegex.exec(trimmed)) !== null) {
-    const candidate = match[1]?.trim();
-    if (!candidate) continue;
-    try {
-      return JSON.parse(candidate);
-    } catch {
-      // keep trying
-    }
-  }
+/** System prompt for explicit `review` turns (same HITL/settings injection). */
+export function buildReviewPrompt(settings?: QbotdrawSettings): string {
+  return joinPromptSections([
+    REVIEW_INSTRUCTIONS,
+    buildHitlLogicGuide(settings),
+    buildSettingsPromptAppendix(settings),
+  ]);
+}
 
-  const firstBrace = trimmed.indexOf('{');
-  const lastBrace = trimmed.lastIndexOf('}');
-  if (firstBrace !== -1 && lastBrace > firstBrace) {
-    try {
-      return JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
-    } catch {
-      // ignore
-    }
-  }
+/** System prompt for explicit `dry_run` turns. */
+export function buildDryRunPrompt(settings?: QbotdrawSettings): string {
+  return joinPromptSections([DRY_RUN_INSTRUCTIONS, buildSettingsPromptAppendix(settings)]);
+}
 
-  const firstBracket = trimmed.indexOf('[');
-  const lastBracket = trimmed.lastIndexOf(']');
-  if (firstBracket !== -1 && lastBracket > firstBracket) {
-    try {
-      return JSON.parse(trimmed.slice(firstBracket, lastBracket + 1));
-    } catch {
-      // ignore
-    }
-  }
-
-  return undefined;
+/** Extra context appended to prompts for adapters that take no system prompt. */
+export function buildSettingsPromptAddendum(settings?: QbotdrawSettings): string {
+  return joinPromptSections([buildHitlLogicGuide(settings), buildSettingsPromptAppendix(settings)]);
 }
 
 export function parsePatchOrFallback(
@@ -238,15 +234,18 @@ export function parsePatchOrFallback(
   agentLabel: string,
   pageId: string,
   fallbackTargetId?: string,
+  settings?: QbotdrawSettings,
 ): { text: string; patch: GraphPatch; fallbackUsed: boolean } {
   const parsedJson = extractJsonFromText(rawText);
   const patchId = `patch-${crypto.randomUUID().slice(0, 8)}`;
+  const themeFallback = settings ? { themeId: settings.diagramTheme } : {};
 
   if (parsedJson !== undefined) {
     const wrapped = ProposeResponseSchema.safeParse(parsedJson);
     if (wrapped.success) {
       const patch: GraphPatch = {
         ...wrapped.data.patch,
+        ...(wrapped.data.patch.themeId === undefined ? themeFallback : {}),
         author: wrapped.data.patch.author ?? agentLabel,
         mode: 'draft',
       };
@@ -261,6 +260,7 @@ export function parsePatchOrFallback(
     if (direct.success) {
       const patch: GraphPatch = {
         ...direct.data,
+        ...(direct.data.themeId === undefined ? themeFallback : {}),
         author: direct.data.author ?? agentLabel,
         mode: 'draft',
       };
@@ -741,11 +741,13 @@ export class LlmRouter {
     let systemPrompt =
       'You are a senior software architect collaborating on a live Draw.io diagram via qbotdraw.';
     if (req.mode === 'propose') {
-      systemPrompt = `${systemPrompt}\n\n${GRAPH_PATCH_INSTRUCTIONS}`;
+      systemPrompt = `${systemPrompt}\n\n${buildPatchPrompt(req.settings)}`;
     } else if (req.mode === 'review') {
-      systemPrompt = `${systemPrompt}\n\n${REVIEW_INSTRUCTIONS}`;
+      systemPrompt = `${systemPrompt}\n\n${buildReviewPrompt(req.settings)}`;
     } else if (req.mode === 'dry_run') {
-      systemPrompt = `${systemPrompt}\n\n${DRY_RUN_INSTRUCTIONS}`;
+      systemPrompt = `${systemPrompt}\n\n${buildDryRunPrompt(req.settings)}`;
+    } else {
+      systemPrompt = joinPromptSections([systemPrompt, buildSettingsPromptAddendum(req.settings)]);
     }
 
     const userPrompt = `## Live Diagram Context\n${contextText}\n\n## User Request\n${req.prompt}`;
@@ -756,7 +758,13 @@ export class LlmRouter {
     }
 
     if (req.mode === 'propose') {
-      const parsed = parsePatchOrFallback(rawText, agentLabel, activePageId, fallbackTargetId);
+      const parsed = parsePatchOrFallback(
+        rawText,
+        agentLabel,
+        activePageId,
+        fallbackTargetId,
+        req.settings,
+      );
       return {
         text: parsed.text,
         agent: agentLabel,
@@ -805,6 +813,8 @@ export class LlmRouter {
     focusPrompt?: string;
     pageId?: string;
     selectedIds?: string[];
+    /** Active user settings (theme, custom presets, prompt appendix). */
+    settings?: QbotdrawSettings;
     onProgress?: (event: ReviewProgressEvent) => void;
     runExternalTarget?: (
       target: AgentTarget,
@@ -855,9 +865,19 @@ export class LlmRouter {
             const profile = this.resolveProfile(target.vendor);
             const model = target.model ?? profile.defaultModel;
             const userPrompt = `## Live Diagram Context\n${contextText}\n\n## Review Focus\n${focus}`;
-            rawText = await this.completeText(profile, model, REVIEW_INSTRUCTIONS, userPrompt);
+            rawText = await this.completeText(
+              profile,
+              model,
+              buildReviewPrompt(options.settings),
+              userPrompt,
+            );
           } else if (options.runExternalTarget) {
-            rawText = await options.runExternalTarget(target, focus, contextText);
+            const addendum = buildSettingsPromptAddendum(options.settings);
+            rawText = await options.runExternalTarget(
+              target,
+              addendum ? `${focus}\n\n${addendum}` : focus,
+              contextText,
+            );
           } else {
             throw new Error(`No runner available for provider "${target.provider}"`);
           }

@@ -48,8 +48,10 @@ import {
   WelcomeResult,
   WsMessageSchema,
 } from '@qbotdraw/protocol';
+import type { QbotdrawSettings, SettingsUpdatedEvent } from '@qbotdraw/protocol';
 import { AcpAdapter, AcpAdapterConfig } from './adapters/acp.js';
 import {
+  buildSettingsPromptAddendum,
   LlmRouter,
   LlmRouterOptions,
   parseDryRunSteps,
@@ -66,8 +68,16 @@ import {
   ApplyPatchOutcome,
   CanvasStore,
   CanvasStoreOptions,
+  RevisionConflictError,
   suggestSaveAsPath,
 } from './canvas-store.js';
+import { SettingsStore, SettingsStoreOptions } from './settings-store.js';
+import {
+  BuiltInTemplateError,
+  InvalidTemplateError,
+  TemplateStore,
+  TemplateStoreOptions,
+} from './templates.js';
 import {
   resolveDefaultThreadStorePath,
   ThreadStore,
@@ -98,6 +108,16 @@ export interface BridgeServerOptions {
   qbotOptions?: QbotAdapterConfig;
   acpAdapter?: AcpAdapter;
   acpOptions?: AcpAdapterConfig;
+  settingsStore?: SettingsStore;
+  settingsStoreOptions?: SettingsStoreOptions;
+  templateStore?: TemplateStore;
+  templateStoreOptions?: TemplateStoreOptions;
+}
+
+class HttpRequestError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
 }
 
 interface ClientSession {
@@ -227,6 +247,8 @@ export class BridgeServer {
   readonly qbotAdapter: QbotAdapter;
   readonly acpAdapter: AcpAdapter;
   readonly mcpHandler: McpServerHandler;
+  readonly settingsStore: SettingsStore;
+  readonly templateStore: TemplateStore;
 
   private readonly server: http.Server;
   private readonly wss: WebSocketServer;
@@ -272,6 +294,18 @@ export class BridgeServer {
       options.localCliAdapter ?? new LocalCliAdapter({ env, ...options.localCliOptions });
     this.qbotAdapter = options.qbotAdapter ?? new QbotAdapter(options.qbotOptions, env);
     this.acpAdapter = options.acpAdapter ?? new AcpAdapter(options.acpOptions, env);
+    this.settingsStore =
+      options.settingsStore ??
+      new SettingsStore({
+        configFilePath: this.config.filePath,
+        ...options.settingsStoreOptions,
+      });
+    this.templateStore =
+      options.templateStore ??
+      new TemplateStore({
+        env,
+        ...options.templateStoreOptions,
+      });
 
     this.mcpHandler = new McpServerHandler({
       store: this.store,
@@ -331,7 +365,9 @@ export class BridgeServer {
     this.server = http.createServer((req, res) => {
       this.handleHttpRequest(req, res).catch((err) => {
         if (!res.headersSent) {
-          res.writeHead(500, { 'content-type': 'application/json' });
+          res.writeHead(err instanceof HttpRequestError ? err.status : 500, {
+            'content-type': 'application/json',
+          });
           res.end(
             JSON.stringify({
               error: sanitizeErrorMessage(err, this.getAllSecrets()),
@@ -488,12 +524,14 @@ export class BridgeServer {
         resolve();
       });
     });
+    this.settingsStore.on('updated', this.broadcastSettings);
     this.probeLocalCliModelsInBackground();
     return this.getAddress();
   }
 
   async stop(): Promise<void> {
     this.stopped = true;
+    this.settingsStore.off('updated', this.broadcastSettings);
     this.store.stopWatching();
     this.mcpHandler.close();
     this.rejectPendingClientRequests(() => true, 'the Bridge is shutting down');
@@ -513,35 +551,43 @@ export class BridgeServer {
     });
   }
 
-  private readOptionalJsonBody(
+  private readonly broadcastSettings = (settings: QbotdrawSettings): void => {
+    this.broadcastNotification(RPC_METHODS.SETTINGS_UPDATED, { settings } satisfies SettingsUpdatedEvent);
+  };
+
+  private readJsonBody(
     req: http.IncomingMessage,
     maxBytes = 64 * 1024,
+    required = false,
   ): Promise<Record<string, unknown>> {
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       const chunks: Buffer[] = [];
       let total = 0;
-      let exceeded = false;
+      const invalid = (error: HttpRequestError) => required ? reject(error) : resolve({});
       req.on('data', (chunk: Buffer) => {
         total += chunk.length;
         if (total > maxBytes) {
-          exceeded = true;
           chunks.length = 0;
           return;
         }
         chunks.push(chunk);
       });
       req.on('end', () => {
-        if (exceeded) return resolve({});
+        if (total > maxBytes) {
+          return invalid(new HttpRequestError(413, 'Request body is too large'));
+        }
         try {
           const text = Buffer.concat(chunks).toString('utf8').trim();
-          if (!text) return resolve({});
-          const parsed = JSON.parse(text);
-          resolve(parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {});
+          const parsed: unknown = JSON.parse(text);
+          if (parsed && typeof parsed === 'object' && (!required || !Array.isArray(parsed))) {
+            return resolve(parsed as Record<string, unknown>);
+          }
         } catch {
-          resolve({});
+          // Invalid JSON is handled below.
         }
+        invalid(new HttpRequestError(400, 'Expected a JSON object'));
       });
-      req.on('error', () => resolve({}));
+      req.on('error', () => invalid(new HttpRequestError(400, 'Could not read the request body')));
     });
   }
 
@@ -571,7 +617,7 @@ export class BridgeServer {
     if (origin && isLoopbackOrigin(origin)) {
       res.setHeader('access-control-allow-origin', origin);
       res.setHeader('vary', 'Origin');
-      res.setHeader('access-control-allow-methods', 'GET, POST, DELETE, OPTIONS');
+      res.setHeader('access-control-allow-methods', 'GET, POST, PUT, DELETE, OPTIONS');
       res.setHeader(
         'access-control-allow-headers',
         'Content-Type, Authorization, Mcp-Session-Id',
@@ -587,6 +633,34 @@ export class BridgeServer {
     const method = (req.method ?? 'GET').toUpperCase();
 
     this.applyLoopbackCors(req, res);
+
+    // Read-only public HITL shape library. `embed.diagrams.net` fetches custom
+    // library URLs cross-origin WITHOUT a Bearer token, so this route is served to
+    // any origin. It only contains generic HITL shape definitions and custom preset
+    // styles — never canvas data, file paths, tokens, or any other secret.
+    if (url.pathname === '/api/libraries/hitl.xml') {
+      res.setHeader('access-control-allow-origin', '*');
+      res.setHeader('access-control-allow-methods', 'GET, OPTIONS');
+      res.setHeader('access-control-allow-headers', 'Content-Type, Authorization');
+      res.setHeader('access-control-max-age', '3600');
+      if (method === 'OPTIONS') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      if (method === 'GET') {
+        const xml = this.settingsStore.buildHitlLibraryXml();
+        res.writeHead(200, {
+          'content-type': 'application/xml; charset=utf-8',
+          'cache-control': 'no-store',
+        });
+        res.end(xml);
+        return;
+      }
+      res.writeHead(405, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Method not allowed' }));
+      return;
+    }
 
     if (method === 'OPTIONS') {
       if (req.headers.origin && !isLoopbackOrigin(req.headers.origin)) {
@@ -622,6 +696,7 @@ export class BridgeServer {
     if (url.pathname === '/api/config' && method === 'GET') {
       if (!this.isHttpAuthorized(req, url, res)) return;
       const nativeDrawioAvailable = Boolean(this.config.drawioWebDir);
+      const settings = this.settingsStore.getSettings();
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(
         JSON.stringify({
@@ -629,8 +704,106 @@ export class BridgeServer {
           drawioEmbedUrl: nativeDrawioAvailable
             ? '/drawio/index.html?embed=1&proto=json&spin=1&ui=min&libraries=1&configure=1&lang=zh&stealth=1&splash=0&plugins=1'
             : 'https://embed.diagrams.net/?embed=1&proto=json&spin=1&ui=min&libraries=1&configure=1&lang=zh',
+          activeTheme: settings.diagramTheme,
+          hitlLibraryUrl: '/api/libraries/hitl.xml',
+          customLibraries: settings.customLibraries,
         }),
       );
+      return;
+    }
+
+    if (url.pathname === '/api/settings' && method === 'GET') {
+      if (!this.isHttpAuthorized(req, url, res)) return;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ settings: this.settingsStore.getSettings() }));
+      return;
+    }
+
+    if (url.pathname === '/api/settings' && method === 'PUT') {
+      if (!this.isHttpAuthorized(req, url, res)) return;
+      const body = await this.readJsonBody(req, undefined, true);
+      // Accept both `{ settings: {...} }` and a bare partial/full settings object.
+      const payload = Object.hasOwn(body, 'settings') ? body.settings : body;
+      let settings: QbotdrawSettings;
+      try {
+        settings = this.settingsStore.updateSettings(payload);
+      } catch (err) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: `Invalid settings: ${sanitizeErrorMessage(err, this.getAllSecrets())}`,
+          }),
+        );
+        return;
+      }
+      // `settingsStore` emits `updated`, which broadcasts SETTINGS_UPDATED to
+      // every authenticated WebSocket client.
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ settings }));
+      return;
+    }
+
+    if (url.pathname === '/api/templates' && method === 'GET') {
+      if (!this.isHttpAuthorized(req, url, res)) return;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ templates: this.templateStore.listTemplates() }));
+      return;
+    }
+
+    if (url.pathname === '/api/templates' && method === 'POST') {
+      if (!this.isHttpAuthorized(req, url, res)) return;
+      const body = await this.readJsonBody(req, 1024 * 1024, true);
+      // Accept both `{ template: {...} }` and a bare template object.
+      const payload = Object.hasOwn(body, 'template') ? body.template : body;
+      let template;
+      try {
+        template = this.templateStore.saveTemplate(payload);
+      } catch (err) {
+        if (!(err instanceof BuiltInTemplateError || err instanceof InvalidTemplateError)) {
+          throw new HttpRequestError(500, 'Could not save the template');
+        }
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          error: sanitizeErrorMessage(err, this.getAllSecrets()),
+          code: err.code,
+        }));
+        return;
+      }
+      res.writeHead(201, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ template }));
+      return;
+    }
+
+    if (url.pathname.startsWith('/api/templates/') && method === 'DELETE') {
+      if (!this.isHttpAuthorized(req, url, res)) return;
+      let templateId: string;
+      try {
+        templateId = decodeURIComponent(url.pathname.slice('/api/templates/'.length));
+      } catch {
+        throw new HttpRequestError(400, 'Invalid template id');
+      }
+      if (!templateId) throw new HttpRequestError(400, 'Missing template id');
+      let deleted: boolean;
+      try {
+        deleted = this.templateStore.deleteTemplate(templateId);
+      } catch (err) {
+        if (!(err instanceof BuiltInTemplateError)) {
+          throw new HttpRequestError(500, 'Could not delete the template');
+        }
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          error: sanitizeErrorMessage(err, this.getAllSecrets()),
+          code: err.code,
+        }));
+        return;
+      }
+      if (!deleted) {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Template not found' }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, templates: this.templateStore.listTemplates() }));
       return;
     }
 
@@ -657,7 +830,7 @@ export class BridgeServer {
     }
 
     if (url.pathname === '/api/threads' && method === 'POST') {
-      const body = await this.readOptionalJsonBody(req);
+      const body = await this.readJsonBody(req);
       const title = typeof body.title === 'string' ? body.title : undefined;
       const thread = this.threadStore.createThread(title);
       res.writeHead(201, { 'content-type': 'application/json' });
@@ -709,7 +882,7 @@ export class BridgeServer {
 
     if (url.pathname === '/api/file/save-as' && method === 'POST') {
       if (!this.isHttpAuthorized(req, url, res)) return;
-      const body = await this.readOptionalJsonBody(req, 8 * 1024 * 1024);
+      const body = await this.readJsonBody(req, 8 * 1024 * 1024);
       const targetPath = typeof body.path === 'string' ? body.path : '';
       const switchTarget = body.switchTarget === undefined ? true : Boolean(body.switchTarget);
       const overwrite = Boolean(body.overwrite);
@@ -1065,11 +1238,11 @@ export class BridgeServer {
         this.sendToClient(session, makeRpcResult(reqId, result));
       }
     };
-    const replyError = (code: number, message: string) => {
+    const replyError = (code: number, message: string, data?: unknown) => {
       if (reqId !== undefined) {
         this.sendToClient(
           session,
-          makeRpcError(reqId, code, sanitizeErrorMessage(message, this.getAllSecrets())),
+          makeRpcError(reqId, code, sanitizeErrorMessage(message, this.getAllSecrets()), data),
         );
       }
     };
@@ -1366,6 +1539,7 @@ export class BridgeServer {
             focusPrompt: params.focusPrompt,
             pageId: params.pageId,
             selectedIds: params.selectedIds,
+            settings: this.settingsStore.getSettings(),
             onProgress: (event: ReviewProgressEvent) => {
               this.broadcastNotification(RPC_METHODS.REVIEW_PROGRESS, event);
             },
@@ -1526,6 +1700,15 @@ export class BridgeServer {
           code: 'chat_error',
           message: cleanMsg,
         } satisfies ChatErrorEvent);
+      }
+      // Report the revision pair after running the normal chat failure handling.
+      if (err instanceof RevisionConflictError) {
+        replyError(
+          -32009,
+          'Revision conflict: the shared canvas changed after this patch was authored. Rebase onto the server revision and retry.',
+          { serverRevision: err.serverRevision, baseRevision: err.baseRevision },
+        );
+        return;
       }
       replyError(-32603, cleanMsg);
     }
@@ -1754,6 +1937,7 @@ export class BridgeServer {
       } satisfies ChatDeltaEvent);
     };
 
+    const settings = this.settingsStore.getSettings();
     if (params.mode === 'auto') {
       const snapshot = this.store.getSnapshot();
       const { promptText, activePageId, selectionContext } = buildUnifiedTurnPrompt({
@@ -1764,6 +1948,7 @@ export class BridgeServer {
         prompt: params.prompt,
         history: params.history,
         agentLabel,
+        settings,
       });
 
       let rawText: string;
@@ -1826,6 +2011,7 @@ export class BridgeServer {
         resolvedAgent,
         activePageId,
         fallbackTargetId,
+        settings,
       );
 
       const enforceDraft = parsed.detectedAction === 'propose_patch';
@@ -1894,6 +2080,7 @@ export class BridgeServer {
         snapshot: this.store.getSnapshot(),
         pageId: params.pageId,
         selectedIds: params.selectedIds,
+        settings,
         onDelta,
       });
 
@@ -1961,7 +2148,11 @@ export class BridgeServer {
             pageId: activePageId,
             allPages: params.contextMode === 'full',
           });
-    const fullPrompt = `## Live Diagram Context\n${contextText}\n\n## User Request (${params.mode})\n${params.prompt}`;
+    const fullPrompt = [
+      buildSettingsPromptAddendum(settings),
+      `## Live Diagram Context\n${contextText}`,
+      `## User Request (${params.mode})\n${params.prompt}`,
+    ].join('\n\n');
 
     let text: string;
     let conversationId: string | undefined;
@@ -2014,6 +2205,7 @@ export class BridgeServer {
         agentLabel,
         activePageId,
         selectionContext.selectedNodeIds[0],
+        settings,
       );
       patch = parsed.patch;
       applied = this.applyAgentPatch(patch, { enforceDraft: true, highlightCreated: true });

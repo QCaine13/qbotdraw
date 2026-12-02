@@ -75,6 +75,10 @@ Runs locally on `127.0.0.1:17734` (configurable via `QBOTDRAW_HOST` / `QBOTDRAW_
 
 1. **HTTP & WebSocket Server (`server.ts`)**
    - `GET /healthz`: Public health check (`{ ok: true, version, connectedClients, revision }`).
+   - `GET /api/config` includes the active diagram theme, custom library entries, and the HITL library URL. `GET /api/settings` returns the current customization document. `PUT /api/settings` validates and merges a JSON object (bare or wrapped in `{ settings }`) and broadcasts `settings.updated` with `{ settings }` to authenticated WebSocket clients.
+   - `GET /api/libraries/hitl.xml` serves the themed HITL shapes and custom node presets as a Draw.io `<mxlibrary>` with public CORS so the embedded editor can load it.
+   - `GET /api/templates` lists built-in and user templates. `POST /api/templates` saves a validated `DiagramTemplate` (bare or wrapped in `{ template }`). `DELETE /api/templates/<encoded-id>` removes a user template. Built-in IDs are reserved. User templates are stored as JSON under `$QBOTDRAW_DATA_DIR/templates` or `<cwd>/.qbotdraw/templates`.
+   - The config, settings, and template APIs check the loopback origin and enforce `QBOTDRAW_BRIDGE_TOKEN` when configured.
    - `GET /` & static routes: Serves built Local Embed Workbench (`packages/plugin/dist`) and optional self-hosted Draw.io web bundle (`QBOTDRAW_DRAWIO_WEB_DIR`) with CSP allowing `ws://127.0.0.1:*`.
    - `WS /ws`: JSON-RPC 2.0 hub implementing `RPC_METHODS`. Validates `Origin` (loopback only) and optional `QBOTDRAW_BRIDGE_TOKEN` on handshake (`session.hello`).
    - **Live Canvas Export (`canvas.export`, Bridge → one frontend)**: the only Bridge-initiated JSON-RPC *request* (everything else the Bridge sends is a notification). For `export_canvas_image`, the Bridge picks the authenticated `embed-workbench` / `self-hosted-plugin` client that most recently sent it a message, sends `{ jsonrpc, id, method: 'canvas.export', params: { pageId, format: 'png' | 'svg' } }` (`CanvasExportParamsSchema`), and awaits that client's JSON-RPC response: `result: { pageId, format, mimeType, data }` (`CanvasExportResultSchema`; `data` is plain base64 with no `data:` prefix, `pageId` is the page the frontend confirmed it rendered) or a JSON-RPC `error`. Only the client that was asked can settle the request. The Bridge returns the image only when `pageId` and `format` match the request; on an error reply or a mismatch it tries the next most recently active frontend, and on timeout (`exportTimeoutMs`, env `QBOTDRAW_EXPORT_TIMEOUT_MS`, one shared budget for the whole attempt), disconnect, or no eligible client it reports the reason and the MCP tool falls back to the Bridge preview.
@@ -84,9 +88,10 @@ Runs locally on `127.0.0.1:17734` (configurable via `QBOTDRAW_HOST` / `QBOTDRAW_
 2. **Canvas State & Revision Store (`canvas-store.ts`)**
    - Holds the authoritative latest `xml`, parsed `CanvasSnapshot`, `activePageId`, `selectedIds`, `revision`, and an in-memory undo ring buffer of recent revisions.
    - When an MCP tool or LLM agent invokes `applyGraphPatch`, the store:
-     1. Applies the patch non-destructively via `applyGraphPatch(currentXml, patch)` from `@qbotdraw/protocol`.
-     2. Increments `revision`, updates stored `xml` + `snapshot`.
-     3. Broadcasts `canvas.apply_patch` (carrying both `patch` and pre-computed `resultingXml`) to connected Draw.io frontend(s).
+     1. Rejects a supplied `baseRevision` older than the current revision before changing XML or undo history. WebSocket requests receive error `-32009` with `{ serverRevision, baseRevision }` from the point of rejection.
+     2. Applies the patch non-destructively via `applyGraphPatch(currentXml, patch)` from `@qbotdraw/protocol`.
+     3. Increments `revision`, updates stored `xml` + `snapshot`.
+     4. Broadcasts `canvas.apply_patch` (carrying both `patch` and pre-computed `resultingXml`) to connected Draw.io frontend(s).
    - If no live frontend is connected yet, initializes with `createEmptyMxFileXml()` or an optionally loaded `.drawio` file path (`--file <path>`), allowing headless MCP usage + later browser attach!
 
 3. **MCP Server (`mcp-server.ts`)**
@@ -126,6 +131,7 @@ Runs locally on `127.0.0.1:17734` (configurable via `QBOTDRAW_HOST` / `QBOTDRAW_
      - **Anthropic Messages API**: `claude` (`ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`)
      - **OpenAI-Compatible Chat Completions API**: `openai` (`OPENAI_API_KEY`), `glm` (`GLM_API_KEY`), `deepseek` (`DEEPSEEK_API_KEY`), `kimi` (`KIMI_API_KEY`)
    - Prompt builder injects `SelectionContext.summary` (or `formatSnapshotForLlm`) + the `GraphPatch` JSON schema instructions.
+   - Chat and parallel reviews use the current user diagram conventions. Proposal and review prompts include the HITL catalog and encode custom preset metadata as reference data. Structured proposals inherit the selected theme when the patch omits one.
    - Structured output parser extracts and validates `GraphPatch` JSON (or `DryRunStep[]`) via Zod before applying anything to the canvas; malformed model outputs never touch XML.
    - Supports parallel fan-out for `review.run_multi`, streaming `review.progress` notifications per agent and applying each agent's notes onto its own `layer-review-<agent>`.
 
