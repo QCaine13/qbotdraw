@@ -1,6 +1,8 @@
 import {
+  ActorRoleSchema,
   CanvasSnapshot,
   CanvasSnapshotSchema,
+  DiagramThemeId,
   Geometry,
   GraphEdge,
   GraphLayer,
@@ -14,6 +16,7 @@ import {
   HUMAN_OPINION_TAG,
   HUMAN_PENDING_PROPOSAL_ATTR,
   HUMAN_REPLY_AGENT_ATTR,
+  HitlPolicySchema,
   HumanAnnotationState,
   LayerKind,
   NodeMetadata,
@@ -100,7 +103,13 @@ const KNOWN_OBJECT_ATTRS = new Set([
   'severity',
   'target_id',
   'tags',
+  'actor_role',
+  'hitl_policy',
+  'trigger_type',
+  'fallback_action',
+  'sla',
   'qbotdraw_kind',
+  'qbotdraw_edge_kind',
   'qbotdraw_proposal',
   'qbotdraw_review',
   'qbotdraw_human',
@@ -178,6 +187,17 @@ function extractMetadata(wrapper?: XmlElementNode): NodeMetadata {
     meta.severity = attrs.severity as NodeMetadata['severity'];
   }
   if (attrs.target_id) meta.target_id = attrs.target_id;
+  if (attrs.actor_role !== undefined) {
+    const actorRole = ActorRoleSchema.safeParse(attrs.actor_role);
+    if (actorRole.success) meta.actor_role = actorRole.data;
+  }
+  if (attrs.hitl_policy !== undefined) {
+    const hitlPolicy = HitlPolicySchema.safeParse(attrs.hitl_policy);
+    if (hitlPolicy.success) meta.hitl_policy = hitlPolicy.data;
+  }
+  if (attrs.trigger_type !== undefined) meta.trigger_type = attrs.trigger_type;
+  if (attrs.fallback_action !== undefined) meta.fallback_action = attrs.fallback_action;
+  if (attrs.sla !== undefined) meta.sla = attrs.sla;
   if (attrs.tags) {
     const parsedTags = attrs.tags
       .split(',')
@@ -213,6 +233,11 @@ function writeMetadataToWrapper(wrapper: XmlElementNode, metadata?: NodeMetadata
   }
   if (metadata.severity !== undefined) wrapper.attrs.severity = metadata.severity;
   if (metadata.target_id !== undefined) wrapper.attrs.target_id = metadata.target_id;
+  if (metadata.actor_role !== undefined) wrapper.attrs.actor_role = metadata.actor_role;
+  if (metadata.hitl_policy !== undefined) wrapper.attrs.hitl_policy = metadata.hitl_policy;
+  if (metadata.trigger_type !== undefined) wrapper.attrs.trigger_type = metadata.trigger_type;
+  if (metadata.fallback_action !== undefined) wrapper.attrs.fallback_action = metadata.fallback_action;
+  if (metadata.sla !== undefined) wrapper.attrs.sla = metadata.sla;
   if (metadata.tags !== undefined) {
     if (metadata.tags.length > 0) {
       wrapper.attrs.tags = metadata.tags.join(',');
@@ -243,6 +268,11 @@ function hasAnyMetadata(metadata?: NodeMetadata): boolean {
       metadata.proposal_summary ||
       metadata.severity ||
       metadata.target_id ||
+      metadata.actor_role !== undefined ||
+      metadata.hitl_policy !== undefined ||
+      metadata.trigger_type !== undefined ||
+      metadata.fallback_action !== undefined ||
+      metadata.sla !== undefined ||
       (metadata.tags && metadata.tags.length > 0) ||
       (metadata.extra && Object.keys(metadata.extra).length > 0),
   );
@@ -402,6 +432,8 @@ function parseGraphPage(
     if (isEdge) {
       const source = h.cell.attrs.source ?? '';
       const target = h.cell.attrs.target ?? '';
+      const edgeKind = h.wrapper?.attrs.qbotdraw_edge_kind;
+      const waypoints = readEdgeWaypoints(h.cell);
       const isHumanConnector =
         h.wrapper?.attrs.qbotdraw_human === '1' ||
         layerKind === 'human' ||
@@ -409,7 +441,12 @@ function parseGraphPage(
       const hasPendingTerminal = Boolean(
         h.wrapper?.attrs.pending_source || h.wrapper?.attrs.pending_target,
       );
-      if (!source && !target && !isHumanConnector && !hasPendingTerminal) continue;
+      if (
+        !source && !target && !isHumanConnector && !hasPendingTerminal &&
+        edgeKind === undefined && !waypoints
+      ) {
+        continue;
+      }
       const isReviewConnector =
         !isHumanConnector &&
         (h.wrapper?.attrs.qbotdraw_review === '1' || layerKind === 'review');
@@ -418,6 +455,8 @@ function parseGraphPage(
         label: label || undefined,
         source,
         target,
+        edgeKind,
+        waypoints,
         layerId,
         parentId,
         style,
@@ -785,6 +824,7 @@ export function serializeCanvasSnapshot(snapshot: CanvasSnapshot): string {
           },
         ],
       };
+      if (edge.waypoints !== undefined) writeEdgeWaypoints(cellEl, edge.waypoints);
       placeFloatingEdgeEnds(
         cellEl,
         !edge.source && Boolean(edge.metadata.extra?.pending_source),
@@ -795,6 +835,7 @@ export function serializeCanvasSnapshot(snapshot: CanvasSnapshot): string {
 
       const needsWrapper =
         hasAnyMetadata(edge.metadata) ||
+        edge.edgeKind !== undefined ||
         Boolean(edge.isProposal) ||
         Boolean(edge.isReviewConnector) ||
         Boolean(edge.isHumanConnector);
@@ -813,6 +854,7 @@ export function serializeCanvasSnapshot(snapshot: CanvasSnapshot): string {
         if (edge.isReviewConnector) wrapper.attrs.qbotdraw_review = '1';
         if (edge.isHumanConnector) wrapper.attrs.qbotdraw_human = '1';
         writeMetadataToWrapper(wrapper, edge.metadata);
+        if (edge.edgeKind !== undefined) wrapper.attrs.qbotdraw_edge_kind = edge.edgeKind;
         rootChildren.push(wrapper);
       } else {
         cellEl.attrs = {
@@ -1117,6 +1159,50 @@ function ensureEdgeGeometry(cell: XmlElementNode): XmlElementNode {
     cell.children.push(geo);
   }
   return geo;
+}
+
+function findWaypointArray(geo: XmlElementNode): XmlElementNode | undefined {
+  return findChildElements(geo, 'Array').find((array) => array.attrs.as === 'points');
+}
+
+function readEdgeWaypoints(cell: XmlElementNode): GraphEdge['waypoints'] {
+  const geo = findChildElement(cell, 'mxGeometry');
+  const array = geo && findWaypointArray(geo);
+  if (!array) return undefined;
+
+  const waypoints = findChildElements(array, 'mxPoint')
+    .map(({ attrs }) => ({ x: Number(attrs.x ?? 0), y: Number(attrs.y ?? 0) }))
+    .filter(({ x, y }) => Number.isFinite(x) && Number.isFinite(y));
+  return waypoints.length > 0 ? waypoints : undefined;
+}
+
+function writeEdgeWaypoints(cell: XmlElementNode, waypoints: NonNullable<GraphEdge['waypoints']>): void {
+  const geo = waypoints.length > 0 ? ensureEdgeGeometry(cell) : findChildElement(cell, 'mxGeometry');
+  if (!geo) return;
+  const existing = findWaypointArray(geo);
+  if (waypoints.length === 0) {
+    if (existing) geo.children.splice(geo.children.indexOf(existing), 1);
+    return;
+  }
+
+  const array: XmlElementNode = existing ?? {
+    type: 'element',
+    name: 'Array',
+    attrs: { as: 'points' },
+    children: [],
+  };
+  array.children = waypoints.map(({ x, y }) => ({
+    type: 'element',
+    name: 'mxPoint',
+    attrs: { x: String(x), y: String(y) },
+    children: [],
+  }));
+  if (!existing) geo.children.push(array);
+}
+
+function resolveEdgeBaseStyle(_edgeKind?: string, _themeId?: DiagramThemeId): string {
+  // TODO(wave1-merge): wire getEdgePreset
+  return DEFAULT_EDGE_STYLE;
 }
 
 function findTerminalPoint(
@@ -1636,6 +1722,12 @@ export function applyGraphPatchToXml(
     return true;
   }
 
+  function canDeleteInPatchMode(handle: CellHandle, kind: 'node' | 'edge'): boolean {
+    if (patch.mode !== 'draft' || isProposalHandle(handle)) return true;
+    warnings.push(`draft mode: refusing to delete confirmed ${kind} "${handle.id}".`);
+    return false;
+  }
+
   for (const op of patch.ops) {
     if (op.op === 'add_page') {
       const addPageOp: AddPageOp = op;
@@ -1866,21 +1958,21 @@ export function applyGraphPatchToXml(
 
       case 'delete_node': {
         const delOp: DeleteNodeOp = op;
-        const removed = removeHandle(page.rootEl, handles, delOp.id);
-        if (!removed) {
+        const handle = handles.find((h) => h.id === delOp.id);
+        if (!handle) {
           warnings.push(`delete_node: node "${delOp.id}" not found on page "${page.id}".`);
           break;
         }
+        if (!canDeleteInPatchMode(handle, 'node')) break;
+        removeHandle(page.rootEl, handles, handle.id);
         if (delOp.cascadeEdges !== false) {
-          const incidentEdges = handles
-            .filter(
-              (h) =>
-                h.cell.attrs.edge === '1' &&
-                (h.cell.attrs.source === delOp.id || h.cell.attrs.target === delOp.id),
-            )
-            .map((h) => h.id);
-          for (const edgeId of incidentEdges) {
-            removeHandle(page.rootEl, handles, edgeId);
+          const incidentEdges = handles.filter(
+            (h) =>
+              h.cell.attrs.edge === '1' &&
+              (h.cell.attrs.source === delOp.id || h.cell.attrs.target === delOp.id),
+          );
+          for (const edge of incidentEdges) {
+            if (canDeleteInPatchMode(edge, 'edge')) removeHandle(page.rootEl, handles, edge.id);
           }
         }
         affectedPages.add(page.id);
@@ -1908,7 +2000,7 @@ export function applyGraphPatchToXml(
         }
 
         const isDraft = edgeOp.proposal ?? patch.mode === 'draft';
-        let style = edgeOp.style ?? DEFAULT_EDGE_STYLE;
+        let style = edgeOp.style ?? resolveEdgeBaseStyle(edgeOp.edgeKind, patch.themeId);
         if (isDraft) {
           style = applyDraftStyle(style, true);
         }
@@ -1936,6 +2028,7 @@ export function applyGraphPatchToXml(
             },
           ],
         };
+        if (edgeOp.waypoints !== undefined) writeEdgeWaypoints(cellEl, edgeOp.waypoints);
         placeFloatingEdgeEnds(cellEl, floatSource, floatTarget, vertexGeometry, freeSpot);
 
         const proposalSummary = isDraft
@@ -1954,7 +2047,8 @@ export function applyGraphPatchToXml(
         };
 
         const needsWrapper =
-          isDraft || hasAnyMetadata(mergedMeta) || floatSource || floatTarget;
+          isDraft || hasAnyMetadata(mergedMeta) || floatSource || floatTarget ||
+          edgeOp.edgeKind !== undefined;
         if (needsWrapper) {
           const wrapper: XmlElementNode = {
             type: 'element',
@@ -1967,6 +2061,7 @@ export function applyGraphPatchToXml(
           };
           if (isDraft) wrapper.attrs.qbotdraw_proposal = '1';
           writeMetadataToWrapper(wrapper, mergedMeta);
+          if (edgeOp.edgeKind !== undefined) wrapper.attrs.qbotdraw_edge_kind = edgeOp.edgeKind;
           // Preserve the intended terminal ids so the edge can be re-attached later.
           if (floatSource) wrapper.attrs.pending_source = edgeOp.source;
           if (floatTarget) wrapper.attrs.pending_target = edgeOp.target;
@@ -2026,13 +2121,20 @@ export function applyGraphPatchToXml(
         } else if (updateOp.layerId !== undefined) {
           handle.cell.attrs.parent = updateOp.layerId;
         }
-        if (updateOp.style !== undefined) handle.cell.attrs.style = updateOp.style;
+        if (updateOp.edgeKind !== undefined) {
+          const base = updateOp.style ?? resolveEdgeBaseStyle(updateOp.edgeKind, patch.themeId);
+          handle.cell.attrs.style = isProposalHandle(handle) ? applyDraftStyle(base, true) : base;
+        } else if (updateOp.style !== undefined) {
+          handle.cell.attrs.style = updateOp.style;
+        }
         if (updateOp.stylePatch) {
           handle.cell.attrs.style = mergeStyle(handle.cell.attrs.style, updateOp.stylePatch);
         }
-        if (hasAnyMetadata(updateOp.metadata)) {
+        if (updateOp.waypoints !== undefined) writeEdgeWaypoints(handle.cell, updateOp.waypoints);
+        if (updateOp.edgeKind !== undefined || hasAnyMetadata(updateOp.metadata)) {
           const wrapper = promoteCellToObject(page.rootEl, handle);
           writeMetadataToWrapper(wrapper, updateOp.metadata);
+          if (updateOp.edgeKind !== undefined) wrapper.attrs.qbotdraw_edge_kind = updateOp.edgeKind;
         }
         affectedPages.add(page.id);
         appliedOps++;
@@ -2041,11 +2143,13 @@ export function applyGraphPatchToXml(
 
       case 'delete_edge': {
         const delOp: DeleteEdgeOp = op;
-        const removed = removeHandle(page.rootEl, handles, delOp.id);
-        if (!removed) {
+        const handle = handles.find((h) => h.id === delOp.id);
+        if (!handle) {
           warnings.push(`delete_edge: edge "${delOp.id}" not found on page "${page.id}".`);
           break;
         }
+        if (!canDeleteInPatchMode(handle, 'edge')) break;
+        removeHandle(page.rootEl, handles, handle.id);
         affectedPages.add(page.id);
         appliedOps++;
         break;
@@ -2448,18 +2552,20 @@ export function applyGraphPatchToXml(
           removeHandle(page.rootEl, handles, h.id);
         }
 
-        // Cascade-delete any edges whose source or target was a rejected proposal node
+        // Cascade only draft edges whose source or target was a rejected proposal node.
         if (removedNodeIds.size > 0) {
-          const danglingEdges = handles
-            .filter(
-              (h) =>
-                h.cell.attrs.edge === '1' &&
-                ((h.cell.attrs.source && removedNodeIds.has(h.cell.attrs.source)) ||
-                  (h.cell.attrs.target && removedNodeIds.has(h.cell.attrs.target))),
-            )
-            .map((h) => h.id);
-          for (const edgeId of danglingEdges) {
-            removeHandle(page.rootEl, handles, edgeId);
+          const incidentEdges = handles.filter(
+            (h) =>
+              h.cell.attrs.edge === '1' &&
+              (removedNodeIds.has(h.cell.attrs.source ?? '') ||
+                removedNodeIds.has(h.cell.attrs.target ?? '')),
+          );
+          for (const edge of incidentEdges) {
+            if (isProposalHandle(edge)) {
+              removeHandle(page.rootEl, handles, edge.id);
+            } else {
+              warnings.push(`reject_proposal: confirmed edge "${edge.id}" left untouched.`);
+            }
           }
         }
 

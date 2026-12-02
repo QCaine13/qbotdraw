@@ -34,6 +34,9 @@ function formatMetadataInline(node: {
   if (node.metadata.code_ref) parts.push(`code_ref=${node.metadata.code_ref}`);
   if (node.metadata.owner) parts.push(`owner=${node.metadata.owner}`);
   if (node.metadata.agent) parts.push(`agent=${node.metadata.agent}`);
+  if (node.metadata.actor_role) parts.push(`actor_role=${node.metadata.actor_role}`);
+  if (node.metadata.hitl_policy) parts.push(`hitl_policy=${node.metadata.hitl_policy}`);
+  if (node.metadata.sla) parts.push(`sla="${node.metadata.sla}"`);
   if (node.metadata.spec) parts.push(`spec="${node.metadata.spec}"`);
   if (node.metadata.tags && node.metadata.tags.length > 0) {
     parts.push(`tags=[${node.metadata.tags.join(',')}]`);
@@ -265,7 +268,8 @@ function formatNodeLine(node: GraphNode): string {
 function formatEdgeLine(edge: GraphEdge): string {
   const plainLabel = labelToPlainText(edge.label);
   const label = plainLabel ? ` "${plainLabel}"` : '';
-  return `- [${edge.id}] ${edge.source} -> ${edge.target}${label}${formatMetadataInline(edge)}`;
+  const kind = edge.edgeKind ? ` (edgeKind=${edge.edgeKind})` : '';
+  return `- [${edge.id}] ${edge.source} -> ${edge.target}${kind}${label}${formatMetadataInline(edge)}`;
 }
 
 /**

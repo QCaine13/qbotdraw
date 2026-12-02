@@ -166,6 +166,10 @@ export const MCP_AGENT_PATCH_OP_NAMES: readonly string[] = GRAPH_PATCH_OP_NAMES.
   (name) => !MCP_AGENT_FORBIDDEN_PATCH_OPS.includes(name),
 );
 
+const HITL_PATCH_GUIDANCE =
+  'HITL node kinds (kind on add_node / update_node): human_actor, ai_agent, agent_team, mcp_tool, approval_gate, human_input, handoff, guardrail, feedback_loop, trigger, memory_store, artifact_card. ' +
+  'HITL connector kinds (edgeKind on add_edge / update_edge): sync_call, async_event, human_command, ai_stream, approval_pass, approval_reject, fallback_escalation, context_read.';
+
 export interface McpToolSpec {
   name: string;
   title: string;
@@ -215,14 +219,14 @@ export const QBOTDRAW_MCP_TOOLS: readonly McpToolSpec[] = [
     name: 'propose_patch',
     title: 'Propose draft graph patch',
     description:
-      `Propose a non-destructive GraphPatch as draft elements (dashed nodes/edges, status=draft); mode is forced to draft and existing coordinates/layers are untouched. Required: patch.patchId and patch.ops; always set patch.summary and patch.author. Optional patch.pageId targets a page for ops without their own pageId (default: active page). On add_node / update_node, zOrder ("back" | "front") controls sibling stacking order — use kind: "group" with zOrder: "back" for background partition/zone color blocks. Drafts are grouped by patchId (unless an op sets proposalId); the user or agent accepts/rejects them via accept_proposal / reject_proposal with proposalId = patchId. Allowed ops: ${MCP_AGENT_PATCH_OP_NAMES.join(', ')} (human annotation cards are the human's: answer them with reply_human_annotation; deleting/updating one is applied but warned). Unknown keys are rejected.`,
+      `Propose a non-destructive GraphPatch as draft elements (dashed nodes/edges, status=draft). Draft mode is forced and protects confirmed cells from deletion. Required: patch.patchId and patch.ops; always set patch.summary and patch.author. Optional patch.pageId targets a page for ops without their own pageId (default: active page). On add_node / update_node, zOrder ("back" | "front") controls sibling stacking order — use kind: "group" with zOrder: "back" for background partition/zone color blocks. Drafts are grouped by patchId (unless an op sets proposalId); the user or agent accepts/rejects them via accept_proposal / reject_proposal with proposalId = patchId. Allowed ops: ${MCP_AGENT_PATCH_OP_NAMES.join(', ')}. Answer human annotation cards with reply_human_annotation. Unknown keys are rejected. ${HITL_PATCH_GUIDANCE}`,
     annotations: { readOnlyHint: false, destructiveHint: false },
   },
   {
     name: 'apply_patch',
     title: 'Apply direct graph patch',
     description:
-      `Apply a GraphPatch directly as confirmed elements: mode defaults to direct here (pass mode: draft for dashed drafts). Required: patch.patchId and patch.ops (each op has an op field: ${MCP_AGENT_PATCH_OP_NAMES.join(', ')}; human annotation cards are the human's: answer them with reply_human_annotation, deleting/updating one is applied but warned). Optional patch.pageId targets a page for ops without their own pageId (default: active page). On add_node / update_node, zOrder ("back" | "front") controls sibling stacking order — use kind: "group" with zOrder: "back" for background partition/zone color blocks. Unknown keys are rejected.`,
+      `Apply a GraphPatch directly as confirmed elements. Mode defaults to direct here; draft mode adds dashed proposals and protects confirmed cells from deletion. Required: patch.patchId and patch.ops (each op has an op field: ${MCP_AGENT_PATCH_OP_NAMES.join(', ')}). Answer human annotation cards with reply_human_annotation. Direct deletion or updates of these cards emit a warning. Optional patch.pageId targets a page for ops without their own pageId (default: active page). On add_node / update_node, zOrder ("back" | "front") controls sibling stacking order — use kind: "group" with zOrder: "back" for background partition/zone color blocks. Unknown keys are rejected. ${HITL_PATCH_GUIDANCE}`,
     annotations: { readOnlyHint: false, destructiveHint: true },
   },
   {
@@ -302,6 +306,31 @@ export const EmbedPluginMessageSchema = z.discriminatedUnion('type', [
     type: z.literal('qbotdraw:set_layer_visibility'),
     layerId: z.string(),
     visible: z.boolean(),
+  }),
+  z.object({
+    type: z.literal('qbotdraw:insert_hitl_node'),
+    kind: z.string().min(1),
+    label: z.string().optional(),
+    nearNodeId: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal('qbotdraw:hitl_drag_move'),
+    kind: z.string().min(1),
+    x: z.number(),
+    y: z.number(),
+  }),
+  z.object({
+    type: z.literal('qbotdraw:hitl_drag_drop'),
+    kind: z.string().min(1),
+    x: z.number(),
+    y: z.number(),
+  }),
+  z.object({
+    type: z.literal('qbotdraw:hitl_drag_cancel'),
+  }),
+  z.object({
+    type: z.literal('qbotdraw:refresh_libraries'),
+    libraryUrls: z.array(z.string()).optional(),
   }),
   z.object({
     type: z.literal('qbotdraw:annotate_drag_move'),

@@ -238,6 +238,41 @@ describe('GRAPH_PATCH_JSON_SCHEMA', () => {
     expect(() => zodToJsonSchema(z.string().email())).toThrow(/unsupported/);
     expect(() => zodToJsonSchema(z.number().max(3))).toThrow(/unsupported/);
   });
+
+  it('publishes optional theme, HITL metadata, connector kinds and waypoints', () => {
+    expect(GRAPH_PATCH_JSON_SCHEMA.properties.themeId).toEqual({
+      type: 'string', enum: ['product-flow', 'blueprint', 'high-contrast'],
+    });
+    expect(GRAPH_PATCH_JSON_SCHEMA.required).not.toContain('themeId');
+
+    for (const op of ['add_node', 'update_node', 'add_edge', 'update_edge']) {
+      const variant = byOp.get(op)!;
+      const props = variant.properties as Record<string, JsonSchema>;
+      expect(props.metadata).toMatchObject({
+        properties: {
+          actor_role: { type: 'string', enum: ['human', 'ai', 'hybrid', 'system'] },
+          hitl_policy: { type: 'string', enum: ['auto', 'confirm', 'approve_required', 'escalate'] },
+          trigger_type: { type: 'string' },
+          fallback_action: { type: 'string' },
+          sla: { type: 'string' },
+        },
+      });
+      expect(props.metadata).not.toHaveProperty('required');
+      if (!op.endsWith('_edge')) continue;
+      expect(props.edgeKind).toEqual({ type: 'string' });
+      expect(props.waypoints).toEqual({
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: { x: { type: 'number' }, y: { type: 'number' } },
+          required: ['x', 'y'],
+          additionalProperties: false,
+        },
+      });
+      expect(variant.required).not.toContain('edgeKind');
+      expect(variant.required).not.toContain('waypoints');
+    }
+  });
 });
 
 describe('dangling add_edge', () => {

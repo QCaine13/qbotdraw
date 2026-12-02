@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { HumanAnnotationStateSchema, NodeMetadataSchema } from './ir.js';
+import { DiagramThemeIdSchema, HumanAnnotationStateSchema, NodeMetadataSchema } from './ir.js';
 
 /**
  * Deterministic GraphPatch DSL.
@@ -93,6 +93,8 @@ export const AddEdgeOpSchema = z.object({
   id: z.string().min(1).optional(),
   source: z.string().min(1).describe('node ids on the same page'),
   target: z.string().min(1).describe('node ids on the same page'),
+  edgeKind: z.string().optional(),
+  waypoints: z.array(PointSchema).optional(),
   label: z.string().optional(),
   layerId: z.string().min(1).optional(),
   parentId: z.string().min(1).optional(),
@@ -112,6 +114,8 @@ export const UpdateEdgeOpSchema = z.object({
   label: z.string().optional(),
   source: z.string().min(1).optional().describe('node ids on the same page'),
   target: z.string().min(1).optional().describe('node ids on the same page'),
+  edgeKind: z.string().optional(),
+  waypoints: z.array(PointSchema).optional(),
   layerId: z.string().min(1).optional(),
   parentId: z.string().min(1).optional(),
   style: z.string().optional(),
@@ -238,16 +242,20 @@ export const GraphPatchSchema = z.object({
     .describe('default page for ops without their own pageId; defaults to the active page'),
   author: z.string().optional(),
   summary: z.string().optional(),
+  themeId: DiagramThemeIdSchema.optional(),
   baseRevision: z.number().int().nonnegative().optional(),
   /**
    * `draft` (default): new nodes/edges render with dashed proposal styling and
    * `status="draft"` unless explicitly overridden on the op.
+   * Confirmed nodes and edges are protected from deletion in draft mode.
    * `direct`: new nodes/edges are added directly as confirmed elements.
    */
   mode: z
     .enum(['draft', 'direct'])
     .default('draft')
-    .describe('draft (default): dashed proposal elements grouped by proposal id; direct: confirmed elements'),
+    .describe(
+      'In draft (default), dashed proposals are grouped by proposal id and confirmed cells are protected from deletion. In direct mode, new elements are confirmed.',
+    ),
   ops: z.array(GraphPatchOpSchema).min(1),
 });
 export type GraphPatch = z.infer<typeof GraphPatchSchema>;

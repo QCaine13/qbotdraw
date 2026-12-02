@@ -1,6 +1,9 @@
 import { z } from 'zod';
 import { CanvasSnapshotSchema, SelectionContextSchema } from './ir.js';
 import { GraphPatchSchema } from './patch.js';
+import { ChatActionModeSchema, QbotdrawSettingsSchema } from './settings.js';
+
+export { ChatActionModeSchema, type ChatActionMode } from './settings.js';
 
 /**
  * WebSocket JSON-RPC 2.0 + Event Protocol between Draw.io Frontend (`packages/plugin`)
@@ -80,9 +83,6 @@ export type AgentTarget = z.infer<typeof AgentTargetSchema>;
 
 export const ContextModeSchema = z.enum(['selection', 'page', 'full']);
 export type ContextMode = z.infer<typeof ContextModeSchema>;
-
-export const ChatActionModeSchema = z.enum(['auto', 'ask', 'propose', 'review', 'dry_run']);
-export type ChatActionMode = z.infer<typeof ChatActionModeSchema>;
 
 export const ChatHistoryItemSchema = z.object({
   role: z.enum(['user', 'assistant']),
@@ -441,6 +441,9 @@ export const BridgeStatusEventSchema = z.object({
 });
 export type BridgeStatusEvent = z.infer<typeof BridgeStatusEventSchema>;
 
+export const SettingsUpdatedEventSchema = z.object({ settings: QbotdrawSettingsSchema });
+export type SettingsUpdatedEvent = z.infer<typeof SettingsUpdatedEventSchema>;
+
 export const QbotApprovalRequestEventSchema = z.object({
   toolCallId: z.string().min(1),
   conversationId: z.string().min(1),
@@ -495,6 +498,7 @@ export const RPC_METHODS = {
   CHAT_ERROR: 'chat.error',
   REVIEW_PROGRESS: 'review.progress',
   BRIDGE_STATUS: 'bridge.status',
+  SETTINGS_UPDATED: 'settings.updated',
   QBOT_APPROVAL_REQUESTED: 'qbot.approval_requested',
 } as const;
 

@@ -33,6 +33,12 @@ export const HUMAN_PENDING_PROPOSAL_ATTR = 'pending_proposal' as const;
 export const NodeStatusSchema = z.enum(['confirmed', 'draft', 'review', 'deprecated']);
 export type NodeStatus = z.infer<typeof NodeStatusSchema>;
 
+export const ActorRoleSchema = z.enum(['human', 'ai', 'hybrid', 'system']);
+export const HitlPolicySchema = z.enum(['auto', 'confirm', 'approve_required', 'escalate']);
+
+export const DiagramThemeIdSchema = z.enum(['product-flow', 'blueprint', 'high-contrast']);
+export type DiagramThemeId = z.infer<typeof DiagramThemeIdSchema>;
+
 /**
  * Lifecycle of a human annotation card:
  * - `draft`: written by the human, not yet sent to an agent.
@@ -63,6 +69,11 @@ export const NodeMetadataSchema = z.object({
   severity: z.enum(['info', 'suggestion', 'warning', 'blocker']).optional(),
   target_id: z.string().optional(),
   tags: z.array(z.string()).optional(),
+  actor_role: ActorRoleSchema.optional(),
+  hitl_policy: HitlPolicySchema.optional(),
+  trigger_type: z.string().optional(),
+  fallback_action: z.string().optional(),
+  sla: z.string().optional(),
   /** Arbitrary non-standard `<object>` attributes preserved verbatim across round-trips. */
   extra: z.record(z.string(), z.string()).optional(),
 });
@@ -110,6 +121,8 @@ export const GraphEdgeSchema = z.object({
   label: z.string().optional(),
   source: z.string(),
   target: z.string(),
+  edgeKind: z.string().optional(),
+  waypoints: z.array(z.object({ x: z.number(), y: z.number() })).optional(),
   layerId: z.string().min(1).default('1'),
   parentId: z.string().min(1).default('1'),
   style: z.string().optional(),
