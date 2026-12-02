@@ -59,13 +59,17 @@ Zero-Node-dependency, browser-and-Node isomorphic package exporting Zod schemas,
 | Module | Exports | Responsibility |
 | --- | --- | --- |
 | `xml.ts` | `parseXml`, `serializeXml`, `cloneXmlElement`, `XmlParseError` | Zero-dep XML AST preserving element order, comments, CDATA, `<mxGeometry>` waypoints, and arbitrary attributes. |
-| `style.ts` | `parseStyle`, `serializeStyle`, `mergeStyle`, `getNodePreset`, `applyDraftStyle`, `promoteDraftStyleToConfirmed`, `getAgentReviewTheme`, `buildReviewNoteStyle`, `buildReviewConnectorStyle` | Draw.io style engine with post-`v32.5.5` edge label keys (`labelPerimeter=1`, `labelBackgroundColor=default;defaultLabelBackgroundColor=page`, `labelPlacement=auto`), dashed draft theme, and deterministic per-agent review colors. |
-| `ir.ts` | `CanvasSnapshotSchema`, `GraphPageSchema`, `GraphLayerSchema`, `GraphNodeSchema`, `GraphEdgeSchema`, `NodeMetadataSchema`, `SelectionContextSchema` | Semantic Graph IR modeling `<object>` metadata (`code_ref`, `status`, `spec`, `owner`, `agent`, `proposal_id`, `tags`, `extra`), layers, and selection subgraphs. |
-| `patch.ts` | `GraphPatchSchema`, `GraphPatchOpSchema` (10 ops), `PatchApplyResult` | Deterministic `GraphPatch` DSL: `add_node`, `update_node`, `delete_node`, `add_edge`, `update_edge`, `delete_edge`, `add_review_note`, `accept_proposal`, `reject_proposal`, `add_page`. |
+| `style.ts` | `parseStyle`, `serializeStyle`, `mergeStyle`, `getNodePreset`, `applyDraftStyle`, `promoteDraftStyleToConfirmed`, `getAgentReviewTheme`, `buildReviewNoteStyle`, `buildReviewConnectorStyle` | Draw.io style engine with 12 dedicated HITL kinds + 10 legacy kinds, 8 semantic edge kinds, and 3 themes (`product-flow` default / `blueprint` / `high-contrast`); post-`v32.5.5` edge label keys, dashed drafts, and deterministic review colors. |
+| `hitl-library.ts` | `HITL_NODE_CATALOG`, `EDGE_KIND_CATALOG`, `DIAGRAM_THEME_PRESETS`, `buildDrawioMxLibraryXml` | Semantic node/edge catalogs and themed Draw.io `<mxlibrary>` generation, including custom node presets and inline SVG icon definitions. |
+| `settings.ts` | `QbotdrawSettingsSchema`, `DiagramTemplateSchema`, `DEFAULT_QBOTDRAW_SETTINGS` | Validated customization documents: themes, custom node/edge presets, Prompt presets, Review Rubrics, inspector fields, libraries, and diagram templates. |
+| `ir.ts` | `CanvasSnapshotSchema`, `GraphPageSchema`, `GraphLayerSchema`, `GraphNodeSchema`, `GraphEdgeSchema`, `NodeMetadataSchema`, `SelectionContextSchema` | Semantic Graph IR modeling `<object>` metadata (`code_ref`, `status`, `spec`, `owner`, `agent`, `proposal_id`, `tags`, `actor_role`, `hitl_policy`, `trigger_type`, `fallback_action`, `sla`, `extra`), layers, and selection subgraphs. |
+| `patch.ts` | `GraphPatchSchema`, `GraphPatchOpSchema` (12 ops), `PatchApplyResult` | Deterministic `GraphPatch` DSL: `add_node`, `update_node`, `delete_node`, `add_edge`, `update_edge`, `delete_edge`, `add_review_note`, `add_human_annotation`, `set_human_annotation_state`, `accept_proposal`, `reject_proposal`, `add_page`. |
 | `codec.ts` | `parseMxGraphXml`, `serializeCanvasSnapshot`, `createEmptyMxFileXml`, `applyGraphPatchToXml`, `applyGraphPatch`, `CompressedDiagramError` | Bidirectional `<mxfile>`/`<mxGraphModel>` codec + non-destructive XML AST patch applier (preserves untouched coordinates, `<Array as="points">`, `<object>` attributes, review layer isolation, and draft/confirmed styling). |
 | `selection.ts` | `extractSelectionContext`, `formatSnapshotForLlm` | Computes primary selected cells + 1-hop neighbors + connecting edges + compact Markdown prompt summary. |
 | `rpc.ts` | `RPC_METHODS`, `WsMessageSchema`, `HelloParamsSchema`, `WelcomeResultSchema`, `CanvasSyncParamsSchema`, `ChatSendParamsSchema`, `ReviewRunMultiParamsSchema`, `DryRunStepSchema`, `CanvasApplyPatchParamsSchema`, `CanvasHighlightParamsSchema`, `CanvasExportParamsSchema`, `CanvasExportResultSchema`, `QbotApprovalRequestEventSchema`, envelope builders | Typed WebSocket JSON-RPC 2.0 contract between `packages/plugin` and `packages/bridge`. |
 | `mcp.ts` | `QBOTDRAW_MCP_TOOLS`, input schemas (`McpGetCanvasSnapshotInputSchema`, `McpProposePatchInputSchema`, etc.), `EmbedPluginMessageSchema` | Canonical MCP tool registry with `readOnlyHint` annotations aligned to `qbot`'s `ReplayPolicy`, plus Draw.io `#5837` non-string JS object `postMessage` contract. |
+
+The dedicated HITL kinds are `human_actor`, `ai_agent`, `agent_team`, `mcp_tool`, `approval_gate`, `human_input`, `handoff`, `guardrail`, `feedback_loop`, `trigger`, `memory_store`, and `artifact_card`; the legacy kinds are `service`, `database`, `queue`, `actor`, `decision`, `note`, `group`, `process`, `container`, and `generic`. The semantic edges are `sync_call`, `async_event`, `human_command`, `ai_stream`, `approval_pass`, `approval_reject`, `fallback_escalation`, and `context_read`.
 
 ---
 
@@ -79,11 +83,12 @@ Runs locally on `127.0.0.1:17734` (configurable via `QBOTDRAW_HOST` / `QBOTDRAW_
    - `GET /api/libraries/hitl.xml` serves the themed HITL shapes and custom node presets as a Draw.io `<mxlibrary>` with public CORS so the embedded editor can load it.
    - The Embed Workbench reads `/api/config` with `Authorization: Bearer <token>` before it loads the Draw.io iframe. It resolves `hitlLibraryUrl` and every enabled `customLibraries[].urlOrPath` to absolute URLs against the Bridge origin (`library-config.ts`). Only absolute http(s) URLs and Bridge-served paths (`/api/...`, `/drawio/...`) are kept. Local filesystem entries are dropped: no Bridge route serves them, and forwarding them would leak private paths to the Draw.io iframe. It passes them to `EmbedBridgeController.setCustomLibraryUrls`, so the Draw.io `configure` handshake already carries them. A relative `drawioEmbedUrl` (`/drawio/...`) is resolved against the Bridge as well. An explicit `?drawio=` overrides only the iframe URL. Saving settings, or receiving a `settings.updated` broadcast that changes the enabled libraries, rebuilds the list for the next `configure`. When the native plugin is active, the workbench also sends `qbotdraw:refresh_libraries`, and the plugin re-registers its HITL palette without duplicating it.
    - `GET /api/templates` lists built-in and user templates. `POST /api/templates` saves a validated `DiagramTemplate` (bare or wrapped in `{ template }`). `DELETE /api/templates/<encoded-id>` removes a user template. Built-in IDs are reserved. User templates are stored as JSON under `$QBOTDRAW_DATA_DIR/templates` or `<cwd>/.qbotdraw/templates`.
-   - The config, settings, and template APIs check the loopback origin and enforce `QBOTDRAW_BRIDGE_TOKEN` when configured.
+   - Four built-in HITL templates (`hitl-approval-flow`, `multi-agent-swarm`, `copilot-interaction-loop`, `mcp-tool-gateway`) are pure `GraphPatch` lists with separated 200x64 cards, stable edge IDs, all 8 semantic edge kinds across the set, and per-node `actor_role` / `hitl_policy` / `trigger_type` / `fallback_action` / `sla` metadata.
+   - The config, settings, and template APIs check the loopback origin and enforce `QBOTDRAW_BRIDGE_TOKEN` when configured. The Workbench forwards `Authorization: Bearer <token>` to these HTTP routes and through WebSocket authentication.
    - `GET /` & static routes: Serves built Local Embed Workbench (`packages/plugin/dist`) and optional self-hosted Draw.io web bundle (`QBOTDRAW_DRAWIO_WEB_DIR`) with CSP allowing `ws://127.0.0.1:*`.
    - `WS /ws`: JSON-RPC 2.0 hub implementing `RPC_METHODS`. Validates `Origin` (loopback only) and optional `QBOTDRAW_BRIDGE_TOKEN` on handshake (`session.hello`).
    - **Live Canvas Export (`canvas.export`, Bridge → one frontend)**: the only Bridge-initiated JSON-RPC *request* (everything else the Bridge sends is a notification). For `export_canvas_image`, the Bridge picks the authenticated `embed-workbench` / `self-hosted-plugin` client that most recently sent it a message, sends `{ jsonrpc, id, method: 'canvas.export', params: { pageId, format: 'png' | 'svg' } }` (`CanvasExportParamsSchema`), and awaits that client's JSON-RPC response: `result: { pageId, format, mimeType, data }` (`CanvasExportResultSchema`; `data` is plain base64 with no `data:` prefix, `pageId` is the page the frontend confirmed it rendered) or a JSON-RPC `error`. Only the client that was asked can settle the request. The Bridge returns the image only when `pageId` and `format` match the request; on an error reply or a mismatch it tries the next most recently active frontend, and on timeout (`exportTimeoutMs`, env `QBOTDRAW_EXPORT_TIMEOUT_MS`, one shared budget for the whole attempt), disconnect, or no eligible client it reports the reason and the MCP tool falls back to the Bridge preview.
-   - `POST /mcp` (and `GET/DELETE /mcp` per Streamable HTTP MCP spec): Exposes `QBOTDRAW_MCP_TOOLS` with optional `Authorization: Bearer <QBOTDRAW_MCP_TOKEN>`.
+   - `POST /mcp` (and `GET/DELETE /mcp` per Streamable HTTP MCP spec): Exposes `QBOTDRAW_MCP_TOOLS` with optional `Authorization: Bearer <QBOTDRAW_MCP_BEARER_TOKEN>` (`QBOTDRAW_MCP_TOKEN` alias).
    - `dist/mcp-stdio.js` (optional thin stdio entry): Proxies stdio MCP requests to the running Bridge daemon (or runs in-process) for hosts that prefer stdio (Claude Code, Antigravity, or `qbot-node` stdio fallback).
 
 2. **Canvas State & Revision Store (`canvas-store.ts`)**
@@ -95,7 +100,7 @@ Runs locally on `127.0.0.1:17734` (configurable via `QBOTDRAW_HOST` / `QBOTDRAW_
      4. Broadcasts `canvas.apply_patch` (carrying both `patch` and pre-computed `resultingXml`) to connected Draw.io frontend(s).
    - If no live frontend is connected yet, initializes with `createEmptyMxFileXml()` or an optionally loaded `.drawio` file path (`--file <path>`), allowing headless MCP usage + later browser attach!
 
-3. **MCP Server (`mcp-server.ts`)**
+3. **MCP Server (`mcp.ts`)**
    - Implements all 13 tools in `QBOTDRAW_MCP_TOOLS` (`@qbotdraw/protocol`):
      - **Read-only (`annotations: { readOnlyHint: true }` → `qbot` `replay: safe`)**:
        - `get_canvas_snapshot` (one page by default — `pageId` or the active page; `allPages`, `format: full|ir|markdown`; always returns a `pages` index; markdown labels are plain text)
@@ -172,11 +177,14 @@ Two complementary build outputs sharing the same WebSocket RPC client (`ws-clien
        - **Proposals Bar**: Lists pending `proposal_id` batches (dashed cells on canvas) with one-click **Accept** / **Reject**.
        - **Review Layers Panel**: Lists detected `Review: <agent>` layers with agent color badges and visibility eye-toggles.
        - **Compare Pages & Dry-Run Controls**: Clone/compare two pages; play/pause/step through `DryRunStep[]` with canvas focus and step explanations.
+       - **Customization Center**: Settings & Templates modals edit the workspace `.qbotdraw.json` document through `/api/settings` and `/api/templates`, including themes, custom node/edge presets, Prompt presets, Review Rubrics, custom inspector fields, and libraries. The Semantic Inspector edits HITL metadata, `edgeKind`, and `waypoints` through round-trip `update_node` / `update_edge` patches.
+       - **HITL Floating Dock**: Exposes quick nodes, the full 12-kind palette, and custom presets for click/drag insertion. The iframe `configure` handshake loads `/api/libraries/hitl.xml` plus enabled custom libraries.
 
 2. **Self-Hosted Draw.io `Draw.loadPlugin` Bundle (`src/drawio-plugin/`)** — *Full native integration mode*
    - Single browser JS bundle loaded by self-hosted Draw.io (`v32.7.4+`) via `?p=qbotdraw` or `Draw.loadPlugin(function(ui) { ... })`.
    - Subscribes to `ui.editor.graph.getSelectionModel().addListener(mxEvent.CHANGE, ...)` and emits `qbotdraw:selection_changed` via non-string JS object `window.parent.postMessage(...)` (or directly over `ws://127.0.0.1` when standalone), following the official `jgraph/drawio#5837` pattern that never collides with `proto=json` string frames.
    - Listens for `embedLoaded` on `EditorUi` to re-bind selection and transient overlays after `load`/`merge`/`patch`.
+   - Registers the native `qbotdraw-hitl` palette with all 12 dedicated HITL kinds and re-registers it after settings changes without duplication.
    - Implements view-only Dry-Run highlighting via `graph.addCellOverlay(...)` and `graph.getCellStyle(cell, resolve)` (strictly guarding `resolve !== false` so XML export/save stays clean).
    - When connected directly to the Bridge (standalone, not embedded in the Workbench), answers `canvas.export` from `ui.editor.exportToCanvas` (PNG) / `graph.getSvg` (SVG) for the active page only; any other page (or a view zoomed out below 5%) is refused so the Bridge preview renders it instead.
 
@@ -211,10 +219,18 @@ Two complementary build outputs sharing the same WebSocket RPC client (`ws-clien
 - **Credential Isolation**: API keys and `qbot` tokens exist only in Bridge process memory (loaded from env vars). They never cross the WebSocket boundary to the browser, never enter Draw.io XML or `<object>` attributes, never enter logs, and never leak into ACP subprocess environments.
 - **Transport Boundaries**:
   - Bridge HTTP/WS binds strictly to `127.0.0.1`.
-  - WebSocket checks `Origin` against loopback origins and optionally enforces `QBOTDRAW_BRIDGE_TOKEN`.
-  - MCP Streamable HTTP checks `Origin` (DNS-rebinding mitigation) and optional `QBOTDRAW_MCP_TOKEN`.
+  - WebSocket checks `Origin` against loopback origins and optionally enforces `QBOTDRAW_BRIDGE_TOKEN`; HTTP API clients pass the same Bearer token through to `/api/settings`, `/api/templates`, and `/api/config`.
+  - Workbench iframe messages accept only the page origin, stock Draw.io origins, and the Bridge origin; native-plugin host messages use their own explicit origin allowlist.
+  - MCP Streamable HTTP checks `Origin` (DNS-rebinding mitigation) and optional `QBOTDRAW_MCP_BEARER_TOKEN` (`QBOTDRAW_MCP_TOKEN` alias).
   - Outbound `qbotd` calls require `https://` for any non-loopback host.
 - **Safe Mutation Boundaries**:
   - Raw LLM XML is rejected by design; only Zod-validated `GraphPatch` ops reach the XML codec.
-  - `reject_proposal` refuses to delete confirmed cells.
+  - `reject_proposal` refuses to delete confirmed cells and confirmed incident edges; `draft` mode refuses confirmed node/edge deletion. `update_edge.waypoints` round-trips through the XML codec without affecting unrelated routes.
+  - Patches carrying a stale `baseRevision` fail before XML, history, or disk mutation; WebSocket callers receive conflict error `-32009` with both revisions.
   - MCP tools explicitly declare `readOnlyHint` so `qbot`'s authorization & `ReplayPolicy` engine enforces write approvals accurately.
+
+---
+
+## 5. Verified Test Coverage
+
+`pnpm -r test` currently verifies **288 tests**: **106** in `packages/protocol`, **111** in `packages/bridge`, and **71** in `packages/plugin`. The live end-to-end HITL suite starts `BridgeServer` on port `0` with `QBOTDRAW_BRIDGE_TOKEN`, checks authenticated settings/template APIs and public library XML, verifies immediate theme/custom-preset updates, applies and renders all 4 built-in templates, and round-trips inspector edits plus confirmed-incident-edge preservation during `reject_proposal`.

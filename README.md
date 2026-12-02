@@ -18,7 +18,7 @@ Co-design architectures and workflows with **Antigravity (AGY)**, **Claude** (Cl
   <img src="https://img.shields.io/badge/Node.js-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js >= 20" />
   <img src="https://img.shields.io/badge/MCP-2025--03--26-0f172a?style=flat-square" alt="MCP 2025-03-26" />
   <img src="https://img.shields.io/badge/Draw.io-v32.7%2B-f08705?style=flat-square" alt="Draw.io v32.7+" />
-  <img src="https://img.shields.io/badge/Tests-37%20passing-16a34a?style=flat-square" alt="37 tests passing" />
+  <img src="https://img.shields.io/badge/Tests-288%20passing-16a34a?style=flat-square" alt="288 tests passing" />
 </p>
 
 </div>
@@ -48,11 +48,21 @@ Real system design is **conversational and spatial**. You want to point at a nod
   - Extracts primary selected nodes/edges, 1-hop neighbors, connecting edges, and Draw.io `<object>` attributes (`code_ref`, `status`, `spec`, `owner`).
   - The sidebar explicitly displays **`已同步给 Agent：<nodes>`** (synced to Agent) so there is never guesswork between Draw.io iframe selection and what MCP agents actually see.
 - **Non-Destructive `GraphPatch` DSL & Draft Proposals**
-  - Agents never author raw `mxGraph` XML. They emit typed `GraphPatch` ops (`add_node`, `update_node`, `delete_node`, `add_edge`, `update_edge`, `delete_edge`, `add_review_note`, `accept_proposal`, `reject_proposal`, `add_page`).
+  - Agents never author raw `mxGraph` XML. They emit **12 typed `GraphPatch` ops** (`add_node`, `update_node`, `delete_node`, `add_edge`, `update_edge`, `delete_edge`, `add_review_note`, `add_human_annotation`, `set_human_annotation_state`, `accept_proposal`, `reject_proposal`, `add_page`).
   - Drafts render with dashed violet styling (`status="draft"`, `proposal_summary`) and appear in the **Draft Proposals** inbox with:
     - **Change purpose headline** + affected nodes/edges summary
     - **Inspect on Canvas (`在图上查看`)**: selects the proposal items and projects a non-destructive amber spotlight frame without dirtying saved XML
     - **One-click Accept / Reject** & **50-step Undo/Redo**
+- **HITL Design System & Native Draw.io Palette**
+  - **12 dedicated HITL kinds** (`human_actor`, `ai_agent`, `agent_team`, `mcp_tool`, `approval_gate`, `human_input`, `handoff`, `guardrail`, `feedback_loop`, `trigger`, `memory_store`, `artifact_card`) plus **10 legacy kinds** (`service`, `database`, `queue`, `actor`, `decision`, `note`, `group`, `process`, `container`, `generic`).
+  - **8 semantic edge kinds** (`sync_call`, `async_event`, `human_command`, `ai_stream`, `approval_pass`, `approval_reject`, `fallback_escalation`, `context_read`) and **3 diagram themes** (`product-flow` default, `blueprint`, `high-contrast`).
+  - The self-hosted plugin registers the native **`qbotdraw-hitl`** palette; Embed mode loads the themed **`/api/libraries/hitl.xml`** custom `<mxlibrary>`. The upgraded floating HITL dock inserts or drags semantic nodes, while four built-in templates provide non-overlapping layouts, stable edge IDs, and `actor_role` / `hitl_policy` / `trigger_type` / `fallback_action` / `sla` metadata.
+- **Customization Center & Semantic Inspector**
+  - Workspace `.qbotdraw.json` settings (with home-directory fallback) drive **`GET/PUT /api/settings`**; **`/api/templates`** lists and persists built-in/user templates. Settings & Templates modals manage themes, custom node/edge presets, Prompt presets, Review Rubrics, custom inspector fields, and Draw.io libraries.
+  - The Semantic Inspector round-trips HITL node metadata, semantic `edgeKind`, and edge `waypoints` without discarding unrelated XML.
+- **Mutation & Transport Hardening**
+  - `reject_proposal` preserves confirmed cells and confirmed incident edges; `draft` mode refuses confirmed-node/edge deletion; stale `baseRevision` patches fail before mutation.
+  - Bearer authentication passes through HTTP and WebSocket clients, and Workbench/plugin `postMessage` handlers enforce explicit origin allowlists.
 - **Parallel Multi-Agent Review Layers**
   - Fan out a design review concurrently across **Claude**, **ChatGPT**, **DeepSeek**, **Kimi**, **GLM**, **qbot**, and **ACP**; each reviewer writes callout notes onto its own toggleable `layer-review-<agent>` overlay layer.
 - **Multi-Page Variant Comparison & Dry-Run Walkthrough**
@@ -237,23 +247,25 @@ Enable `mcp.qbotdraw.*` on the desired bots in `qbot`. Read-only tools carry `an
 | Category | Variable | Default / Notes |
 | :--- | :--- | :--- |
 | **Bridge Server** | `QBOTDRAW_HOST`, `QBOTDRAW_PORT` | `127.0.0.1`, `17734` |
-| **Bridge Auth** | `QBOTDRAW_BRIDGE_TOKEN`, `QBOTDRAW_MCP_BEARER_TOKEN` | Optional bearer tokens (`QBOTDRAW_MCP_TOKEN` alias supported) |
-| **Canvas Host** | `QBOTDRAW_FILE`, `QBOTDRAW_DRAWIO_WEB_DIR`, `QBOTDRAW_DRAWIO_CLI` | Optional `.drawio` sync path, self-hosted Draw.io dir, desktop CLI |
+| **Bridge Auth** | `QBOTDRAW_BRIDGE_TOKEN`, `QBOTDRAW_MCP_BEARER_TOKEN` | Optional bearer tokens (`QBOTDRAW_MCP_TOKEN` alias supported); `QBOTDRAW_BRIDGE_URL` sets the stdio proxy target |
+| **Data & Customization** | `QBOTDRAW_DATA_DIR`, `QBOTDRAW_FILE`, `QBOTDRAW_PLUGIN_DIST_DIR` | Template/thread storage, optional `.drawio` sync path, optional built frontend override; settings use workspace `.qbotdraw.json` or `~/.qbotdraw/settings.json` |
+| **Canvas Host** | `QBOTDRAW_DRAWIO_WEB_DIR`, `QBOTDRAW_DRAWIO_CLI`, `QBOTDRAW_DRAWIO_TARGET` | Self-hosted Draw.io dir, optional desktop CLI, and setup-script destination |
 | **Live Export** | `QBOTDRAW_EXPORT_TIMEOUT_MS` | `5000` — how long `export_canvas_image` waits for a Draw.io frontend before falling back to the Bridge preview |
+| **Local Coding CLIs** | `QBOTDRAW_<CLI>_BIN` | Explicit binary overrides for `CLAUDE`, `AGY`, `BAILIAN`, `CODEX`, `KIMI`, `GEMINI`, `OPENCODE`, `GROK`, and `PI`; `QBOTDRAW_AGY_MODELS` / `QBOTDRAW_BAILIAN_MODELS` set optional model allowlists |
 | **ChatGPT / OpenAI** | `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL` | `https://api.openai.com/v1`, `gpt-4.1` |
 | **Claude / Anthropic** | `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL` | `https://api.anthropic.com`, `claude-sonnet-4-5` |
-| **DeepSeek** | `DEEPSEEK_API_KEY`, `DEEPSEEK_BASE_URL` | `https://api.deepseek.com/v1` |
-| **Kimi (Moonshot)** | `KIMI_API_KEY`, `KIMI_BASE_URL` | `https://api.moonshot.cn/v1` |
-| **GLM (Zhipu AI)** | `GLM_API_KEY`, `GLM_BASE_URL` | `https://open.bigmodel.cn/api/paas/v4` |
-| **qbot (`qbotd`)** | `QBOT_URL` (`QBOT_BASE_URL`), `QBOT_TOKEN`, `QBOT_DEVICE_ID` | Enforces `https://` or loopback `http://`; optional `CF_ACCESS_CLIENT_ID`/`SECRET`, `QBOT_AGENT_BOTS` |
-| **ACP Agent** | `QBOTDRAW_ACP_CMD` | Command string to spawn a local stdio JSON-RPC ACP agent |
+| **DeepSeek** | `DEEPSEEK_API_KEY`, `DEEPSEEK_BASE_URL`, `DEEPSEEK_MODEL` | `https://api.deepseek.com/v1`, `deepseek-chat` |
+| **Kimi (Moonshot)** | `KIMI_API_KEY`, `KIMI_BASE_URL`, `KIMI_MODEL`, `MOONSHOT_API_KEY` | `https://api.moonshot.cn/v1`, `kimi-k2-0905-preview`; Moonshot key aliases support Pi |
+| **GLM (Zhipu AI)** | `GLM_API_KEY`, `GLM_BASE_URL`, `GLM_MODEL`, `ZHIPU_API_KEY` | `https://open.bigmodel.cn/api/paas/v4`, `glm-4.5`; Zhipu key aliases support Pi |
+| **qbot (`qbotd`)** | `QBOT_URL` (`QBOT_BASE_URL`), `QBOT_TOKEN` (`QBOT_API_TOKEN`), `QBOT_DEVICE_ID` | Enforces `https://` or loopback `http://`; optional `CF_ACCESS_CLIENT_ID`/`SECRET`, `QBOT_CF_ACCESS_CLIENT_ID`/`SECRET`, `QBOT_AGENT_BOTS` |
+| **ACP Agent** | `QBOTDRAW_ACP_CMD`, `QBOTDRAW_ACP_ARGS` | Command and optional arguments for a local stdio JSON-RPC ACP agent |
 | **Pi agent (direct models)** | `QBOTDRAW_PI_MODELS`, `QBOTDRAW_PI_BIN` | Comma-separated `provider/model` list for the local `pi` CLI, e.g. `deepseek/deepseek-chat,zhipuai/glm-4.6`; Pi stays unavailable until at least one is set. Runs read-only (`read,grep,find,ls`). Of the vendor keys the Bridge strips from local CLIs (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, `KIMI_API_KEY`, `MOONSHOT_API_KEY`, `ZHIPU_API_KEY`), Pi gets back only the selected provider's. Any other variable in the Bridge environment (e.g. `DASHSCOPE_API_KEY`, `XIAOMI_API_KEY`) reaches every local CLI unchanged. Verified with the Rust `pi` 0.7.x |
 
 ---
 
 ## Security & Privacy Model
 
-- **Loopback-Only by Default**: Bridge binds strictly to `127.0.0.1` and enforces loopback `Origin` checks on WebSocket upgrades and Streamable HTTP MCP requests to mitigate DNS-rebinding attacks.
+- **Loopback-Only by Default**: Bridge binds strictly to `127.0.0.1` and enforces loopback `Origin` checks on WebSocket upgrades and Streamable HTTP MCP requests to mitigate DNS-rebinding attacks. Workbench/plugin `postMessage` handlers also enforce explicit Draw.io/Bridge origin allowlists.
 - **Secret Isolation**: API keys, bearer tokens, and Cloudflare Access credentials live strictly in Bridge memory — never sent to the browser, never stored in `.drawio` XML, never forwarded to ACP child processes, and automatically redacted from error responses.
 - **No Unintended `http://` Egress**: Outbound `qbotd` connections reject plain `http://` for any non-loopback host.
 
@@ -270,7 +282,7 @@ Enable `mcp.qbotdraw.*` on the desired bots in `qbot`. Read-only tools carry `an
 ```bash
 pnpm -r build       # Build protocol -> bridge & plugin
 pnpm -r typecheck   # Strict TypeScript check across all packages
-pnpm -r test        # Run all 37 unit & integration tests (vitest)
+pnpm -r test        # 288 tests: 106 protocol + 111 bridge + 71 plugin (vitest)
 ```
 
 ### Documentation

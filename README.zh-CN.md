@@ -18,7 +18,7 @@
   <img src="https://img.shields.io/badge/Node.js-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js >= 20" />
   <img src="https://img.shields.io/badge/MCP-2025--03--26-0f172a?style=flat-square" alt="MCP 2025-03-26" />
   <img src="https://img.shields.io/badge/Draw.io-v32.7%2B-f08705?style=flat-square" alt="Draw.io v32.7+" />
-  <img src="https://img.shields.io/badge/Tests-37%20passing-16a34a?style=flat-square" alt="37 tests passing" />
+  <img src="https://img.shields.io/badge/Tests-288%20passing-16a34a?style=flat-square" alt="288 tests passing" />
 </p>
 
 </div>
@@ -48,11 +48,21 @@
   - 自动提取主选区、一跳相邻节点、关联连线，以及 Draw.io `<object>` 中的 `code_ref`、`status`、`spec`、`owner` 属性。
   - 侧栏顶部实时展示 **`已同步给 Agent：<节点列表>`**，并在嵌入模式下明确提示选区同步方式，彻底消除“图上亮着蓝框但 Agent 没读到”的误会。
 - **不毁排版的 `GraphPatch` DSL 与草稿提案工作流**
-  - Agent 只输出结构化 `GraphPatch` 操作（`add_node`、`update_node`、`delete_node`、`add_edge`、`update_edge`、`delete_edge`、`add_review_note`、`accept_proposal`、`reject_proposal`、`add_page`），由本地协议层确定性应用到 XML AST。
+  - Agent 只输出 **12 种结构化 `GraphPatch` 操作**（`add_node`、`update_node`、`delete_node`、`add_edge`、`update_edge`、`delete_edge`、`add_review_note`、`add_human_annotation`、`set_human_annotation_state`、`accept_proposal`、`reject_proposal`、`add_page`），由本地协议层确定性应用到 XML AST。
   - 提案以紫色虚线渲染（`status="draft"`，持久化 `proposal_summary`），在侧栏卡片展示：
     - **改图目的标题** + 涉及的节点/连线清单
     - **「在图上查看」**：一键同步选中提案节点/连线并在嵌入画布上投射临时琥珀色聚焦框（绝不污染持久化 XML）
     - **采纳 / 驳回** + **50 步撤销 / 重做**
+- **HITL 设计系统与 Draw.io 原生图元库**
+  - **12 种专用 HITL 节点**（`human_actor`、`ai_agent`、`agent_team`、`mcp_tool`、`approval_gate`、`human_input`、`handoff`、`guardrail`、`feedback_loop`、`trigger`、`memory_store`、`artifact_card`），以及 **10 种传统节点**（`service`、`database`、`queue`、`actor`、`decision`、`note`、`group`、`process`、`container`、`generic`）。
+  - **8 种语义连线**（`sync_call`、`async_event`、`human_command`、`ai_stream`、`approval_pass`、`approval_reject`、`fallback_escalation`、`context_read`）与 **3 套主题**（默认 `product-flow`、`blueprint`、`high-contrast`）。
+  - 自托管插件注册原生 **`qbotdraw-hitl`** 图元面板；Embed 模式加载带主题的 **`/api/libraries/hitl.xml`** 自定义 `<mxlibrary>`。升级版 HITL 悬浮工具栏支持点击或拖拽插入；4 套内置模板提供无重叠布局、稳定连线 ID，以及 `actor_role` / `hitl_policy` / `trigger_type` / `fallback_action` / `sla` 元数据。
+- **定制中心与语义检查器**
+  - 工作区 `.qbotdraw.json`（无文件时回退到用户目录）由 **`GET/PUT /api/settings`** 读取和更新；**`/api/templates`** 管理内置及用户模板。设置与模板弹窗可维护主题、自定义节点/连线、Prompt 预设、评审 Rubric、自定义检查器字段及 Draw.io 图元库。
+  - 语义检查器完整往返 HITL 节点元数据、语义 `edgeKind` 与连线 `waypoints`，不丢弃其他 XML。
+- **修改与传输安全加固**
+  - `reject_proposal` 保留正式元素及关联的正式连线；`draft` 模式禁止删除正式节点/连线；过期 `baseRevision` 补丁在任何修改前即被拒绝。
+  - HTTP 与 WebSocket 客户端透传 Bearer 鉴权；工作台和插件的 `postMessage` 处理器均执行明确的 Origin 白名单。
 - **多 Agent 隔离批注图层（Parallel Review）**
   - 并行发给 **Claude**、**ChatGPT**、**DeepSeek**、**Kimi**、**GLM**、**qbot** 或 **ACP**，各自写入独立的 `layer-review-<agent>` 彩色批注层，支持一键显示/隐藏或清空。
 - **多页方案对比 & 流程推演（Roundtable & Dry-Run）**
@@ -236,23 +246,25 @@ timeout_secs = 60
 | 分类 | 变量名 | 默认值 / 说明 |
 | :--- | :--- | :--- |
 | **Bridge 服务** | `QBOTDRAW_HOST`, `QBOTDRAW_PORT` | `127.0.0.1`, `17734` |
-| **Bridge 鉴权** | `QBOTDRAW_BRIDGE_TOKEN`, `QBOTDRAW_MCP_BEARER_TOKEN` | 可选 Bearer 校验（兼容 `QBOTDRAW_MCP_TOKEN`） |
-| **画布与插件** | `QBOTDRAW_FILE`, `QBOTDRAW_DRAWIO_WEB_DIR`, `QBOTDRAW_DRAWIO_CLI` | 可选 `.drawio` 同步路径、自托管 Draw.io 静态目录、桌面 CLI |
+| **Bridge 鉴权** | `QBOTDRAW_BRIDGE_TOKEN`, `QBOTDRAW_MCP_BEARER_TOKEN` | 可选 Bearer 校验（兼容 `QBOTDRAW_MCP_TOKEN`）；`QBOTDRAW_BRIDGE_URL` 设置 stdio 代理目标 |
+| **数据与定制** | `QBOTDRAW_DATA_DIR`, `QBOTDRAW_FILE`, `QBOTDRAW_PLUGIN_DIST_DIR` | 模板/会话存储目录、可选 `.drawio` 同步路径、前端构建目录覆盖；设置使用工作区 `.qbotdraw.json` 或 `~/.qbotdraw/settings.json` |
+| **画布与插件** | `QBOTDRAW_DRAWIO_WEB_DIR`, `QBOTDRAW_DRAWIO_CLI`, `QBOTDRAW_DRAWIO_TARGET` | 自托管 Draw.io 静态目录、可选桌面 CLI、安装脚本目标目录 |
 | **实时导出** | `QBOTDRAW_EXPORT_TIMEOUT_MS` | `5000` — `export_canvas_image` 等待 Draw.io 前端应答的时长，超时后回退为 Bridge 预览 |
+| **本地编程 CLI** | `QBOTDRAW_<CLI>_BIN` | 覆盖 `CLAUDE`、`AGY`、`BAILIAN`、`CODEX`、`KIMI`、`GEMINI`、`OPENCODE`、`GROK`、`PI` 的可执行文件；`QBOTDRAW_AGY_MODELS` / `QBOTDRAW_BAILIAN_MODELS` 配置可选模型白名单 |
 | **ChatGPT / OpenAI** | `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL` | `https://api.openai.com/v1`, `gpt-4.1` |
 | **Claude / Anthropic** | `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL` | `https://api.anthropic.com`, `claude-sonnet-4-5` |
-| **DeepSeek** | `DEEPSEEK_API_KEY`, `DEEPSEEK_BASE_URL` | `https://api.deepseek.com/v1` |
-| **Kimi (月之暗面)** | `KIMI_API_KEY`, `KIMI_BASE_URL` | `https://api.moonshot.cn/v1` |
-| **GLM (智谱)** | `GLM_API_KEY`, `GLM_BASE_URL` | `https://open.bigmodel.cn/api/paas/v4` |
-| **qbot (`qbotd`)** | `QBOT_URL` (`QBOT_BASE_URL`), `QBOT_TOKEN`, `QBOT_DEVICE_ID` | 强制 `https://` 或回环 `http://`；可选 `CF_ACCESS_CLIENT_ID`/`SECRET`、`QBOT_AGENT_BOTS` |
-| **ACP Agent** | `QBOTDRAW_ACP_CMD` | 启动本地 stdio JSON-RPC ACP Agent 的命令 |
+| **DeepSeek** | `DEEPSEEK_API_KEY`, `DEEPSEEK_BASE_URL`, `DEEPSEEK_MODEL` | `https://api.deepseek.com/v1`, `deepseek-chat` |
+| **Kimi (月之暗面)** | `KIMI_API_KEY`, `KIMI_BASE_URL`, `KIMI_MODEL`, `MOONSHOT_API_KEY` | `https://api.moonshot.cn/v1`, `kimi-k2-0905-preview`；Moonshot 别名供 Pi 使用 |
+| **GLM (智谱)** | `GLM_API_KEY`, `GLM_BASE_URL`, `GLM_MODEL`, `ZHIPU_API_KEY` | `https://open.bigmodel.cn/api/paas/v4`, `glm-4.5`；智谱别名供 Pi 使用 |
+| **qbot (`qbotd`)** | `QBOT_URL` (`QBOT_BASE_URL`), `QBOT_TOKEN` (`QBOT_API_TOKEN`), `QBOT_DEVICE_ID` | 强制 `https://` 或回环 `http://`；可选 `CF_ACCESS_CLIENT_ID`/`SECRET`、`QBOT_CF_ACCESS_CLIENT_ID`/`SECRET`、`QBOT_AGENT_BOTS` |
+| **ACP Agent** | `QBOTDRAW_ACP_CMD`, `QBOTDRAW_ACP_ARGS` | 启动本地 stdio JSON-RPC ACP Agent 的命令与可选参数 |
 | **Pi Agent（直连模型）** | `QBOTDRAW_PI_MODELS`, `QBOTDRAW_PI_BIN` | 本机 `pi` CLI 可用的 `provider/model` 列表（逗号分隔），如 `deepseek/deepseek-chat,zhipuai/glm-4.6`；至少配置一个 Pi 才可用。Pi 以只读方式运行（`read,grep,find,ls`）。Bridge 会从本机 CLI 环境中剔除的厂商 Key（`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`DEEPSEEK_API_KEY`、`KIMI_API_KEY`、`MOONSHOT_API_KEY`、`ZHIPU_API_KEY`）里，Pi 只拿回所选 provider 的那一个；Bridge 环境中的其他变量（如 `DASHSCOPE_API_KEY`、`XIAOMI_API_KEY`）会原样传给所有本机 CLI。已在 Rust 版 `pi` 0.7.x 上验证 |
 
 ---
 
 ## 安全与隐私边界
 
-- **默认仅回环监听**：Bridge 严格绑定 `127.0.0.1`，并对 WebSocket 握手与 MCP HTTP 请求校验回环 `Origin`，防止 DNS Rebinding 攻击。
+- **默认仅回环监听**：Bridge 严格绑定 `127.0.0.1`，并对 WebSocket 握手与 MCP HTTP 请求校验回环 `Origin`，防止 DNS Rebinding 攻击。工作台与插件的 `postMessage` 处理器还执行明确的 Draw.io/Bridge Origin 白名单。
 - **凭证绝不落盘进图**：API Key 与 `qbot` Token 只存在于 Bridge 进程内存中——绝不下发给浏览器、绝不写入 `.drawio` XML、绝不透传进 ACP 子进程环境，并在异常报错时自动脱敏。
 - **拒绝非本地明文协议**：出站连接 `qbotd` 时，任何非回环地址一律禁止 `http://`。
 
@@ -269,7 +281,7 @@ timeout_secs = 60
 ```bash
 pnpm -r build       # 按依赖拓扑构建 protocol -> bridge / plugin
 pnpm -r typecheck   # 全仓严格 TypeScript 类型检查
-pnpm -r test        # 运行全部 37 个单元与集成测试（vitest）
+pnpm -r test        # 288 个测试：protocol 106 + bridge 111 + plugin 71（vitest）
 ```
 
 ### 更多文档
