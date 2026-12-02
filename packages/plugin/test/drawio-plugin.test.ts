@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createEmptyMxFileXml,
+  getNodePreset,
+  HITL_NODE_CATALOG,
   makeRpcRequest,
   makeRpcResult,
   PROTOCOL_VERSION,
@@ -139,8 +141,8 @@ function createMockHostWindow() {
   return {
     hostWindow,
     parentPosts,
-    dispatchMessage(data: unknown) {
-      for (const fn of listeners) fn({ data });
+    dispatchMessage(data: unknown, origin?: string) {
+      for (const fn of listeners) fn({ data, origin });
     },
   };
 }
@@ -508,5 +510,202 @@ describe('Self-Hosted Draw.io Native Plugin (Draw.loadPlugin)', () => {
     expect(createdNote.style).toContain('#d97706');
 
     plugin.dispose();
+  });
+});
+
+
+function enableHitlInsertion(mock: ReturnType<typeof createMockDrawioUi>) {
+  const graph = mock.ui.editor.graph;
+  graph.getDefaultParent = () => ({ id: '1' });
+  graph.setSelectionCell = (cell) => graph.setSelectionCells?.([cell]);
+  graph.startEditingAtCell = vi.fn();
+  graph.insertVertex = (parent, id, value, x, y, width, height, style) => {
+    const cell: MxCellLike = {
+      id: id ?? `hitl-generated-${mock.cells.size}`,
+      vertex: true,
+      value,
+      style,
+      parent: parent ?? null,
+      geometry: { x, y, width, height },
+    };
+    mock.cells.set(cell.id, cell);
+    return cell;
+  };
+  return graph;
+}
+
+function readWrapperAttr(cell: MxCellLike, attr: string): string | null {
+  return (cell.value as { getAttribute(name: string): string | null }).getAttribute(attr);
+}
+
+describe('Draw.io native HITL palette and drag-drop', () => {
+  it('registers qbotdraw-hitl with all 12 themed semantic object templates', () => {
+    const mock = createMockDrawioUi();
+    const addPaletteFunctions = vi.fn();
+    const createVertexTemplateEntry = vi.fn(
+      (
+        style: string,
+        width: number,
+        height: number,
+        value: unknown,
+        title: string,
+        _showLabel?: boolean,
+        _showTitle?: boolean,
+        tags?: string,
+      ) => ({ style, width, height, value, title, tags }),
+    );
+    mock.ui.sidebar = { addPaletteFunctions, createVertexTemplateEntry };
+
+    const plugin = installQbotDrawPlugin(mock.ui, {
+      hostWindow: null,
+      enableDirectWs: false,
+      diagramTheme: 'blueprint',
+    });
+
+    expect(HITL_NODE_CATALOG).toHaveLength(12);
+    expect(addPaletteFunctions).toHaveBeenCalledWith(
+      'qbotdraw-hitl',
+      '人机交互逻辑 (qbotdraw)',
+      true,
+      expect.any(Array),
+    );
+    const fns = addPaletteFunctions.mock.calls[0]?.[3] as Array<() => unknown>;
+    expect(fns).toHaveLength(12);
+    const templates = fns.map((fn) => fn() as {
+      style: string;
+      width: number;
+      height: number;
+      value: unknown;
+      title: string;
+    });
+    const expectedRoles = {
+      human: 'human',
+      ai: 'ai',
+      team: 'hybrid',
+      tool: 'system',
+      system: 'system',
+    } as const;
+    const expectedPolicies = {
+      none: 'auto',
+      optional: 'confirm',
+      required: 'approve_required',
+    } as const;
+
+    templates.forEach((template, index) => {
+      const entry = HITL_NODE_CATALOG[index]!;
+      const preset = getNodePreset(entry.kind, 'blueprint');
+      const cell = { id: `template-${index}`, value: template.value };
+      expect(template.title).toBe(`${entry.name} / ${entry.nameZh}`);
+      expect(template.style).toBe(preset.style);
+      expect(template.width).toBe(preset.width);
+      expect(template.height).toBe(preset.height);
+      expect(readWrapperAttr(cell, 'label')).toBe(entry.name);
+      expect(readWrapperAttr(cell, 'qbotdraw_kind')).toBe(entry.kind);
+      expect(readWrapperAttr(cell, 'actor_role')).toBe(expectedRoles[entry.defaultActorRole]);
+      expect(readWrapperAttr(cell, 'hitl_policy')).toBe(expectedPolicies[entry.defaultHitlPolicy]);
+    });
+    expect(createVertexTemplateEntry).toHaveBeenCalledTimes(12);
+    plugin.dispose();
+  });
+
+  it('inserts a HITL node near its neighbor with preset style, metadata, selection, and inline editing', () => {
+    const mock = createMockDrawioUi();
+    const graph = enableHitlInsertion(mock);
+    const nearCell = mock.cells.get('n-gw')!;
+    nearCell.geometry = { x: 100, y: 80, width: 140, height: 60 };
+    const plugin = installQbotDrawPlugin(mock.ui, {
+      hostWindow: null,
+      enableDirectWs: false,
+      diagramTheme: 'high-contrast',
+    });
+
+    plugin.handleHostPluginMessage({
+      type: 'qbotdraw:insert_hitl_node',
+      kind: 'approval_gate',
+      label: 'Release approval',
+      nearNodeId: 'n-gw',
+    });
+
+    const created = Array.from(mock.cells.values()).find((cell) =>
+      cell.id.startsWith('hitl-approval_gate-'),
+    )!;
+    const preset = getNodePreset('approval_gate', 'high-contrast');
+    expect(created.geometry).toEqual({ x: 288, y: 80, width: 200, height: 64 });
+    expect(created.style).toBe(preset.style);
+    expect(readWrapperAttr(created, 'label')).toBe('Release approval');
+    expect(readWrapperAttr(created, 'qbotdraw_kind')).toBe('approval_gate');
+    expect(readWrapperAttr(created, 'actor_role')).toBe('human');
+    expect(readWrapperAttr(created, 'hitl_policy')).toBe('approve_required');
+    expect(graph.getSelectionCells?.()).toEqual([created]);
+    expect(graph.startEditingAtCell).toHaveBeenCalledWith(created);
+    plugin.dispose();
+  });
+
+  it('centers drag-drop nodes in graph coordinates, clears hover, and starts editing after 20ms', () => {
+    vi.useFakeTimers();
+    try {
+      const mock = createMockDrawioUi();
+      const graph = enableHitlInsertion(mock);
+      graph.view!.scale = 2;
+      graph.view!.translate = { x: 10, y: 20 };
+      const hoverCell = mock.cells.get('n-gw')!;
+      graph.getCellAt = () => hoverCell;
+      const plugin = installQbotDrawPlugin(mock.ui, {
+        hostWindow: null,
+        enableDirectWs: false,
+        diagramTheme: 'blueprint',
+      });
+
+      plugin.handleHostPluginMessage({ type: 'qbotdraw:hitl_drag_move', kind: 'mcp_tool', x: 400, y: 300 });
+      expect(graph.getCellStyle(hoverCell, true)).toMatchObject({ strokeColor: '#d97706', strokeWidth: '4' });
+      plugin.handleHostPluginMessage({ type: 'qbotdraw:hitl_drag_cancel' });
+      expect(graph.getCellStyle(hoverCell, true).strokeColor).toBe('#6c8ebf');
+      expect(() =>
+        plugin.handleHostPluginMessage({ type: 'qbotdraw:refresh_libraries', libraryUrls: ['/api/libraries/hitl.xml'] }),
+      ).not.toThrow();
+
+      plugin.handleHostPluginMessage({ type: 'qbotdraw:hitl_drag_drop', kind: 'mcp_tool', x: 400, y: 300 });
+      const created = Array.from(mock.cells.values()).find((cell) => cell.id.startsWith('hitl-mcp_tool-'))!;
+      const preset = getNodePreset('mcp_tool', 'blueprint');
+      expect(created.geometry).toEqual({ x: 90, y: 98, width: 200, height: 64 });
+      expect(created.style).toBe(preset.style);
+      expect(readWrapperAttr(created, 'qbotdraw_kind')).toBe('mcp_tool');
+      expect(readWrapperAttr(created, 'actor_role')).toBe('system');
+      expect(readWrapperAttr(created, 'hitl_policy')).toBe('confirm');
+      expect(graph.getSelectionCells?.()).toEqual([created]);
+      expect(graph.startEditingAtCell).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(19);
+      expect(graph.startEditingAtCell).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(graph.startEditingAtCell).toHaveBeenCalledWith(created);
+      plugin.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('rejects untrusted host origins when configured and removes the listener on dispose', () => {
+    const mock = createMockDrawioUi();
+    const win = createMockHostWindow();
+    const plugin = installQbotDrawPlugin(mock.ui, {
+      hostWindow: win.hostWindow,
+      enableDirectWs: false,
+      allowedHostOrigins: ['http://127.0.0.1:17734'],
+    });
+    const message = {
+      type: 'qbotdraw:highlight' as const,
+      nodeIds: ['n-gw'],
+      edgeIds: [],
+    };
+
+    win.dispatchMessage(message, 'https://evil.example');
+    win.dispatchMessage(message);
+    expect(plugin.getActiveHighlightIds().nodeIds).toEqual([]);
+    win.dispatchMessage(message, 'http://127.0.0.1:17734');
+    expect(plugin.getActiveHighlightIds().nodeIds).toEqual(['n-gw']);
+
+    plugin.dispose();
+    win.dispatchMessage(message, 'http://127.0.0.1:17734');
+    expect(plugin.getActiveHighlightIds().nodeIds).toEqual([]);
   });
 });
