@@ -632,6 +632,87 @@ describe('Draw.io native HITL palette and drag-drop', () => {
     legacyPlugin.dispose();
   });
 
+  it('passes real Draw.io createVertexTemplateEntry factories directly without double-wrapping', () => {
+    const mock = createMockDrawioUi();
+    const palettes: Record<string, unknown> = {};
+    const renderedNodes: Array<{
+      nodeType: number;
+      tagName: string;
+      style: string;
+      width: number;
+      height: number;
+      value: unknown;
+      title: string;
+      tags?: string;
+    }> = [];
+
+    // Mirrors real Draw.io Sidebar.prototype.createVertexTemplateEntry -> addEntry(tags, () => createVertexTemplate(...))
+    const createVertexTemplateEntry = vi.fn(
+      (
+        style: string,
+        width: number,
+        height: number,
+        value: unknown,
+        title: string,
+        _showLabel?: boolean,
+        _showTitle?: boolean,
+        tags?: string,
+      ) =>
+        () => ({
+          nodeType: 1,
+          tagName: 'A',
+          style,
+          width,
+          height,
+          value,
+          title,
+          tags,
+        }),
+    );
+
+    // Mirrors real Draw.io Sidebar.prototype.addPaletteFunctions: invokes fn(container) and expects a DOM Node, not a function
+    const addPaletteFunctions = vi.fn(
+      (id: string, _title: string, _expand: boolean, fns: Array<() => unknown>) => {
+        palettes[id] = [];
+        for (const fn of fns) {
+          const domNode = fn();
+          expect(typeof domNode).not.toBe('function');
+          expect(domNode).toMatchObject({ nodeType: 1, tagName: 'A' });
+          renderedNodes.push(domNode as (typeof renderedNodes)[number]);
+        }
+      },
+    );
+
+    const removePalette = vi.fn((id: string) => {
+      if (palettes[id]) {
+        delete palettes[id];
+        return true;
+      }
+      return false;
+    });
+
+    mock.ui.sidebar = {
+      palettes,
+      addPaletteFunctions,
+      createVertexTemplateEntry,
+      removePalette,
+    };
+
+    const plugin = installQbotDrawPlugin(mock.ui, { hostWindow: null, enableDirectWs: false });
+    expect(addPaletteFunctions).toHaveBeenCalledTimes(1);
+    expect(createVertexTemplateEntry).toHaveBeenCalledTimes(HITL_NODE_CATALOG.length);
+    expect(renderedNodes).toHaveLength(HITL_NODE_CATALOG.length);
+    expect(palettes['qbotdraw-hitl']).toBeDefined();
+
+    // Simulate Draw.io sidebar.refresh() wiping `palettes`, followed by `embedLoaded`
+    delete palettes['qbotdraw-hitl'];
+    mock.triggerEmbedLoaded();
+    expect(removePalette).not.toHaveBeenCalled();
+    expect(addPaletteFunctions).toHaveBeenCalledTimes(2);
+    expect(palettes['qbotdraw-hitl']).toBeDefined();
+    plugin.dispose();
+  });
+
   it('inserts a HITL node near its neighbor with preset style, metadata, selection, and inline editing', () => {
     const mock = createMockDrawioUi();
     const graph = enableHitlInsertion(mock);

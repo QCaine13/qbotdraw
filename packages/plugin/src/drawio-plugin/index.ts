@@ -185,6 +185,7 @@ export interface DrawioUiLike {
   /** Shows layers as stored in the file for an export; returns a restore function. */
   showGraphAsStored?: (graph: MxGraphLike) => () => void;
   sidebar?: {
+    palettes?: Record<string, unknown>;
     addPaletteFunctions?: (
       id: string,
       title: string,
@@ -884,19 +885,24 @@ export function installQbotDrawPlugin(
     if (!sidebar || typeof addPaletteFunctions !== 'function') return;
     // `refresh_libraries` re-registers the palette; drop the previous copy first
     // so the Draw.io sidebar never shows duplicate qbotdraw sections.
-    if (hitlPaletteRegistered) {
+    const currentlyMounted = sidebar.palettes
+      ? Boolean(sidebar.palettes[HITL_PALETTE_ID])
+      : hitlPaletteRegistered;
+    if (currentlyMounted) {
       if (typeof sidebar.removePalette !== 'function') return;
       sidebar.removePalette.call(sidebar, HITL_PALETTE_ID);
     }
 
-    const entries = HITL_NODE_CATALOG.map((entry) => () => {
+    const doc = graph.container?.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
+    const entries: Array<() => unknown> = HITL_NODE_CATALOG.map((entry) => {
       const preset = getNodePreset(entry.kind, themeId);
       const title = `${entry.name} / ${entry.nameZh}`;
-      const tags = `qbotdraw hitl ${entry.category} ${entry.kind}`;
-      const doc = graph.container?.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
+      const tags = `qbotdraw hitl ${entry.category} ${entry.kind} ${entry.name} ${entry.nameZh}`;
       const value = createHitlWrapperValue(entry, entry.name, mxUtilsRef, doc);
       if (typeof sidebar.createVertexTemplateEntry === 'function') {
-        return sidebar.createVertexTemplateEntry(
+        // Draw.io's `createVertexTemplateEntry` already returns a factory `() => HTMLElement`;
+        // wrapping it in another `() =>` would make `addPaletteFunctions` pass a Function to `appendChild`.
+        const templateEntry = sidebar.createVertexTemplateEntry(
           preset.style,
           preset.width,
           preset.height,
@@ -906,15 +912,18 @@ export function installQbotDrawPlugin(
           true,
           tags,
         );
+        return typeof templateEntry === 'function'
+          ? (templateEntry as () => unknown)
+          : () => templateEntry;
       }
-      return {
+      return () => ({
         value,
         style: preset.style,
         width: preset.width,
         height: preset.height,
         title,
         tags,
-      };
+      });
     });
 
     addPaletteFunctions.call(
@@ -1923,6 +1932,9 @@ export function installQbotDrawPlugin(
 
   // 2. Draw.io `embedLoaded` event (v32.7.4+ #5837) — re-sync selection, overlays & highlights
   const onEmbedLoaded = () => {
+    if (ui.sidebar?.palettes && !ui.sidebar.palettes[HITL_PALETTE_ID]) {
+      registerHitlPalette();
+    }
     lastKnownLabels.clear();
     for (const cell of collectModelCells(graph.model)) {
       if (isVertexCell(cell, graph.model) && isHumanCell(cell)) {
