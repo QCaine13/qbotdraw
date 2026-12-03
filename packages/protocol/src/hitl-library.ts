@@ -4,7 +4,7 @@ import {
   type HitlNodeCategory,
   type HitlNodeKind,
 } from './hitl-icons.js';
-import { getNodePreset, type DiagramThemeId } from './style.js';
+import { getNodePreset, type DiagramThemeId, type HitlZoneKind } from './style.js';
 
 export type HitlActorRole = 'human' | 'ai' | 'team' | 'tool' | 'system';
 export type HitlPolicy = 'none' | 'optional' | 'required';
@@ -80,6 +80,55 @@ export const EDGE_KIND_CATALOG: EdgeKindCatalogEntry[] = [
   { edgeKind: 'context_read', name: 'Context Read', nameZh: '上下文读取', description: 'A read of memory, files, or other interaction context.', accentColor: '#0284c7', dashed: true },
 ];
 
+export interface HitlZoneCatalogEntry {
+  kind: HitlZoneKind;
+  name: string;
+  nameZh: string;
+  description: string;
+  defaultActorRole: HitlActorRole;
+  accentColor: string;
+  fillColor: string;
+}
+
+export const HITL_ZONE_CATALOG: HitlZoneCatalogEntry[] = [
+  {
+    kind: 'human_lane',
+    name: 'Human Swimlane',
+    nameZh: '人类决策泳道',
+    description: 'Responsibility lane grouping human review, command, and manual sign-off actions.',
+    defaultActorRole: 'human',
+    accentColor: '#d97706',
+    fillColor: '#fffbeb',
+  },
+  {
+    kind: 'agent_lane',
+    name: 'Agent Swimlane',
+    nameZh: 'Agent 自治泳道',
+    description: 'Execution lane grouping autonomous AI reasoning, drafting, and orchestration steps.',
+    defaultActorRole: 'ai',
+    accentColor: '#6366f1',
+    fillColor: '#eef2ff',
+  },
+  {
+    kind: 'tool_lane',
+    name: 'Tools & Data Swimlane',
+    nameZh: '工具与数据泳道',
+    description: 'Infrastructure lane grouping MCP tools, external APIs, and memory/context stores.',
+    defaultActorRole: 'system',
+    accentColor: '#0d9488',
+    fillColor: '#f0fdfa',
+  },
+  {
+    kind: 'autonomy_zone',
+    name: 'Autonomy Zone',
+    nameZh: 'AI 自治边界框',
+    description: 'Dashed boundary where AI operates autonomously until crossing a human approval gate.',
+    defaultActorRole: 'ai',
+    accentColor: '#7c3aed',
+    fillColor: '#f5f3ff',
+  },
+];
+
 export interface DiagramThemePreset {
   themeId: DiagramThemeId;
   name: string;
@@ -119,6 +168,7 @@ export interface DrawioCustomLibraryPreset {
 export interface DrawioMxLibraryOptions {
   themeId?: DiagramThemeId;
   customPresets?: DrawioCustomLibraryPreset[];
+  includeZones?: boolean;
 }
 
 export interface DrawioMxLibraryEntry {
@@ -167,6 +217,22 @@ export function buildDrawioMxLibraryXml(options: DrawioMxLibraryOptions = {}): s
       `hitl-${entry.kind}`,
     );
   });
+  if (options.includeZones) {
+    for (const zone of HITL_ZONE_CATALOG) {
+      const preset = getNodePreset(zone.kind, options.themeId);
+      entries.push(
+        buildLibraryEntry(
+          zone.kind,
+          zone.nameZh,
+          `${zone.name} / ${zone.nameZh}`,
+          preset.style,
+          preset.width,
+          preset.height,
+          `hitl-${zone.kind}`,
+        ),
+      );
+    }
+  }
   for (const [index, custom] of (options.customPresets ?? []).entries()) {
     entries.push(
       buildLibraryEntry(

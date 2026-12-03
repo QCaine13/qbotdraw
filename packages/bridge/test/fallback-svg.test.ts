@@ -3,6 +3,7 @@ import {
   findChildElements,
   getNodePreset,
   HITL_NODE_CATALOG,
+  HITL_ZONE_CATALOG,
   parseXml,
   XmlElementNode,
 } from '@qbotdraw/protocol';
@@ -127,7 +128,7 @@ describe('HITL fallback SVG rendering', () => {
   });
   const svg = render(cells.join('\n'));
 
-  it('renders every HITL kind as a rounded card with a semantic group and inline vector badge', () => {
+  it('renders every HITL kind with distinct geometry, semantic group, and inline vector badge', () => {
     const doc = parseXml(svg);
     const groups = collect(doc.root, 'g').filter((group) => group.attrs['data-kind']);
     expect(groups.map((group) => group.attrs['data-kind'])).toEqual(
@@ -137,11 +138,20 @@ describe('HITL fallback SVG rendering', () => {
     for (const entry of HITL_NODE_CATALOG) {
       const group = groups.find((candidate) => candidate.attrs['data-kind'] === entry.kind)!;
       expect(group.attrs['data-id']).toBe(entry.kind);
-      const card = collect(group, 'rect')[0]!;
-      expect(card.attrs.rx).toBe('8');
-      expect(card.attrs.fill).toBe(entry.fillColor);
-      expect(card.attrs.stroke).toBe(entry.accentColor);
-      expect(card.attrs['stroke-width']).toBe('1.5');
+      // Exclude nested `<svg data-icon-kind>` artwork when inspecting the node's own geometry element.
+      const nonIconChildren = group.children.filter(
+        (child): child is XmlElementNode =>
+          child.type === 'element' && child.attrs.class !== 'hitl-badge',
+      );
+      const shapeEl = nonIconChildren
+        .flatMap((child) =>
+          child.name === 'g' ? findChildElements(child) : [child],
+        )
+        .find((el) => el.name === 'rect' || el.name === 'path' || el.name === 'ellipse')!;
+      expect(shapeEl).toBeDefined();
+      expect(shapeEl.attrs.fill).toBe(entry.fillColor);
+      expect(shapeEl.attrs.stroke).toBe(entry.accentColor);
+      expect(shapeEl.attrs['stroke-width']).toBe('1.5');
       const icon = collect(group, 'svg').find(
         (candidate) => candidate.attrs['data-icon-kind'] === entry.kind,
       );
@@ -150,6 +160,31 @@ describe('HITL fallback SVG rendering', () => {
       expect(collect(icon!, 'path').length + collect(icon!, 'circle').length).toBeGreaterThan(0);
       expect(collect(group, 'g').some((badge) => badge.attrs.class === 'hitl-badge')).toBe(true);
     }
+    // Spot-check distinct non-rect SVG shapes
+    const triggerGroup = groups.find((candidate) => candidate.attrs['data-kind'] === 'trigger')!;
+    expect(collect(triggerGroup, 'ellipse')).toHaveLength(1);
+    const gateGroup = groups.find((candidate) => candidate.attrs['data-kind'] === 'approval_gate')!;
+    expect(collect(gateGroup, 'path').some((p) => (p.attrs['data-id'] ?? '') === 'approval_gate')).toBe(true);
+    const teamGroup = groups.find((candidate) => candidate.attrs['data-kind'] === 'agent_team')!;
+    expect(collect(teamGroup, 'g').some((g) => g.attrs['data-id'] === 'agent_team')).toBe(true);
+  });
+
+  it('renders horizontal swimlanes and dashed autonomy zones cleanly', () => {
+    const zoneCells = HITL_ZONE_CATALOG.map((zone, index) => {
+      const preset = getNodePreset(zone.kind);
+      return `<mxCell id="${zone.kind}" value="${esc(zone.nameZh)}" style="${esc(preset.style)}" vertex="1" parent="1"><mxGeometry x="0" y="${index * 260}" width="${preset.width}" height="${preset.height}" as="geometry"/></mxCell>`;
+    });
+    const zoneSvg = render(zoneCells.join('\n'));
+    const doc = parseXml(zoneSvg);
+    for (const zone of HITL_ZONE_CATALOG) {
+      expect(zoneSvg).toContain(`data-id="${zone.kind}"`);
+      expect(zoneSvg).toContain(zone.nameZh);
+    }
+    expect(zoneSvg).toContain('stroke-dasharray="16 8"');
+    const laneGroup = collect(doc.root, 'g').find((g) => g.attrs['data-id'] === 'human_lane');
+    expect(laneGroup).toBeDefined();
+    // Vertical header divider bar for horizontal=0 swimlane (`M32 ...V...`)
+    expect(collect(laneGroup!, 'path')[0]!.attrs.d).toContain('M32 ');
   });
 
   it('keeps every label to the right of its icon', () => {

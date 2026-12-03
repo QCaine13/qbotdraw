@@ -13,6 +13,7 @@ import {
   GraphPatch,
   GraphPatchSchema,
   HITL_NODE_CATALOG,
+  HITL_ZONE_CATALOG,
   HUMAN_OPINIONS_LEGEND,
   ReviewSeveritySchema,
   SelectionContext,
@@ -85,6 +86,9 @@ export function buildHitlLogicGuide(settings?: QbotdrawSettings): string {
   const nodeLines = HITL_NODE_CATALOG.map(
     (entry) => `- \`${entry.kind}\` — ${entry.name} / ${entry.nameZh}: ${entry.description}`,
   ).join('\n');
+  const zoneLines = HITL_ZONE_CATALOG.map(
+    (entry) => `- \`${entry.kind}\` — ${entry.name} / ${entry.nameZh}: ${entry.description}`,
+  ).join('\n');
   const edgeLines = EDGE_KIND_CATALOG.map(
     (entry) => `- \`${entry.edgeKind}\` — ${entry.name} / ${entry.nameZh}: ${entry.description}`,
   ).join('\n');
@@ -94,6 +98,7 @@ export function buildHitlLogicGuide(settings?: QbotdrawSettings): string {
       'Use these exact `kind` values on `add_node` / `update_node` and `edgeKind` values on `add_edge` / `update_edge`. ' +
       'Prefer them over generic kinds whenever a node or edge has a human/AI/agent/tool meaning.\n' +
       `### nodeKind (12)\n${nodeLines}\n` +
+      `### zoneKind (4, swimlanes & autonomy boundaries on add_node)\n${zoneLines}\n` +
       `### edgeKind (8)\n${edgeLines}`,
   ];
 

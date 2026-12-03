@@ -174,39 +174,315 @@ const BLUEPRINT_NODE_COLORS: Record<string, { fillColor: string; strokeColor: st
   generic: { fillColor: '#ffffff', strokeColor: '#334155' },
 };
 
+export const HITL_ZONE_KINDS = [
+  'human_lane',
+  'agent_lane',
+  'tool_lane',
+  'autonomy_zone',
+] as const;
+
+export type HitlZoneKind = (typeof HITL_ZONE_KINDS)[number];
+
+export function isHitlZoneKind(kind?: string): kind is HitlZoneKind {
+  return kind !== undefined && (HITL_ZONE_KINDS as readonly string[]).includes(kind);
+}
+
 function normalizeTheme(themeId?: DiagramThemeId): DiagramThemeId {
   return themeId === 'blueprint' || themeId === 'high-contrast' ? themeId : 'product-flow';
 }
 
-function buildHitlNodePreset(kind: HitlNodeKind, themeId: DiagramThemeId): NodeStylePreset {
-  const palette = HITL_NODE_PALETTES[kind];
+interface HitlThemeColors {
+  fillColor: string;
+  strokeColor: string;
+  fontColor: string;
+  strokeWidth: string;
+  blueprint: boolean;
+  highContrast: boolean;
+}
+
+function resolveHitlColors(
+  accentColor: string,
+  fillColor: string,
+  themeId: DiagramThemeId,
+  blueprintFontColor = '#0f172a',
+  productFontColor = '#334155',
+): HitlThemeColors {
   const blueprint = themeId === 'blueprint';
   const highContrast = themeId === 'high-contrast';
   return {
+    fillColor: highContrast ? '#ffffff' : blueprint ? '#e2e8f0' : fillColor,
+    strokeColor: highContrast ? '#000000' : blueprint ? '#475569' : accentColor,
+    fontColor: highContrast ? '#000000' : blueprint ? blueprintFontColor : productFontColor,
+    strokeWidth: highContrast ? '2' : '1.5',
+    blueprint,
+    highContrast,
+  };
+}
+
+function buildHitlLabelStyle(
+  kind: HitlNodeKind,
+  colors: HitlThemeColors,
+  extra: Record<string, string>,
+): string {
+  return serializeStyle({
+    shape: 'label',
+    image: svgToDrawioDataUri(HITL_ICON_SVGS[kind]),
+    imageAlign: 'left',
+    imageVerticalAlign: 'middle',
+    imageWidth: '22',
+    imageHeight: '22',
+    spacingLeft: '34',
+    spacingRight: '10',
+    align: 'left',
+    verticalAlign: 'middle',
+    whiteSpace: 'wrap',
+    html: '1',
+    fillColor: colors.fillColor,
+    strokeColor: colors.strokeColor,
+    fontColor: colors.fontColor,
+    strokeWidth: colors.strokeWidth,
+    ...extra,
+    qbotdrawKind: kind,
+  });
+}
+
+function buildHitlNodePreset(kind: HitlNodeKind, themeId: DiagramThemeId): NodeStylePreset {
+  const palette = HITL_NODE_PALETTES[kind];
+  const colors = resolveHitlColors(palette.accentColor, palette.fillColor, themeId);
+  const commonShapeProps = {
+    whiteSpace: 'wrap',
+    html: '1',
+    fillColor: colors.fillColor,
+    strokeColor: colors.strokeColor,
+    fontColor: colors.fontColor,
+    strokeWidth: colors.strokeWidth,
+    qbotdrawKind: kind,
+  };
+
+  switch (kind) {
+    case 'human_actor':
+      return {
+        style: buildHitlLabelStyle(kind, colors, {
+          rounded: '1',
+          absoluteArcSize: '1',
+          arcSize: colors.blueprint ? '16' : '30',
+        }),
+        width: 200,
+        height: 60,
+      };
+    case 'ai_agent':
+      return {
+        style: buildHitlLabelStyle(kind, colors, {
+          rounded: '1',
+          absoluteArcSize: '1',
+          arcSize: colors.blueprint ? '8' : '16',
+        }),
+        width: 200,
+        height: 64,
+      };
+    case 'agent_team':
+      return {
+        style: serializeStyle({
+          shape: 'process',
+          rounded: '1',
+          absoluteArcSize: '1',
+          arcSize: colors.blueprint ? '6' : '12',
+          size: '14',
+          backgroundOutline: '1',
+          fontStyle: '1',
+          align: 'center',
+          verticalAlign: 'middle',
+          ...commonShapeProps,
+        }),
+        width: 204,
+        height: 68,
+      };
+    case 'mcp_tool':
+      return {
+        style: buildHitlLabelStyle(kind, colors, {
+          rounded: '0',
+        }),
+        width: 200,
+        height: 60,
+      };
+    case 'approval_gate':
+      return {
+        style: serializeStyle({
+          shape: 'hexagon',
+          perimeter: 'hexagonPerimeter2',
+          fixedSize: '1',
+          size: '18',
+          fontStyle: '1',
+          align: 'center',
+          verticalAlign: 'middle',
+          ...commonShapeProps,
+        }),
+        width: 192,
+        height: 68,
+      };
+    case 'human_input':
+      return {
+        style: serializeStyle({
+          shape: 'parallelogram',
+          perimeter: 'parallelogramPerimeter',
+          fixedSize: '1',
+          size: '18',
+          align: 'center',
+          verticalAlign: 'middle',
+          ...commonShapeProps,
+        }),
+        width: 200,
+        height: 64,
+      };
+    case 'handoff':
+      return {
+        style: serializeStyle({
+          shape: 'step',
+          perimeter: 'stepPerimeter',
+          fixedSize: '1',
+          size: '16',
+          align: 'center',
+          verticalAlign: 'middle',
+          ...commonShapeProps,
+        }),
+        width: 196,
+        height: 64,
+      };
+    case 'guardrail':
+      return {
+        style: serializeStyle({
+          shape: 'card',
+          size: '16',
+          fontStyle: '1',
+          align: 'center',
+          verticalAlign: 'middle',
+          ...commonShapeProps,
+        }),
+        width: 192,
+        height: 64,
+      };
+    case 'feedback_loop':
+      return {
+        style: buildHitlLabelStyle(kind, colors, {
+          rounded: '1',
+          absoluteArcSize: '1',
+          arcSize: colors.blueprint ? '10' : '24',
+          dashed: '1',
+          dashPattern: '6 3',
+        }),
+        width: 200,
+        height: 60,
+      };
+    case 'trigger':
+      return {
+        style: serializeStyle({
+          shape: 'ellipse',
+          fontStyle: '1',
+          align: 'center',
+          verticalAlign: 'middle',
+          ...commonShapeProps,
+        }),
+        width: 172,
+        height: 64,
+      };
+    case 'memory_store':
+      return {
+        style: serializeStyle({
+          shape: 'cylinder3',
+          boundedLbl: '1',
+          backgroundOutline: '1',
+          size: '12',
+          align: 'center',
+          verticalAlign: 'middle',
+          ...commonShapeProps,
+        }),
+        width: 160,
+        height: 76,
+      };
+    case 'artifact_card':
+      return {
+        style: serializeStyle({
+          shape: 'note',
+          backgroundOutline: '1',
+          size: '14',
+          align: 'left',
+          verticalAlign: 'middle',
+          spacingLeft: '12',
+          spacingRight: '10',
+          ...commonShapeProps,
+        }),
+        width: 188,
+        height: 72,
+      };
+  }
+}
+
+const ZONE_PALETTES: Record<HitlZoneKind, { fillColor: string; strokeColor: string; fontColor: string }> = {
+  human_lane: { fillColor: '#fffbeb', strokeColor: '#d97706', fontColor: '#92400e' },
+  agent_lane: { fillColor: '#eef2ff', strokeColor: '#6366f1', fontColor: '#3730a3' },
+  tool_lane: { fillColor: '#f0fdfa', strokeColor: '#0d9488', fontColor: '#115e59' },
+  autonomy_zone: { fillColor: '#f5f3ff', strokeColor: '#7c3aed', fontColor: '#5b21b6' },
+};
+
+export function getZonePreset(zoneKind: HitlZoneKind, themeId?: DiagramThemeId): NodeStylePreset {
+  const theme = normalizeTheme(themeId);
+  const palette = ZONE_PALETTES[zoneKind];
+  const colors = resolveHitlColors(
+    palette.strokeColor,
+    palette.fillColor,
+    theme,
+    '#0f172a',
+    palette.fontColor,
+  );
+  if (theme === 'blueprint') {
+    colors.fillColor = '#f1f5f9';
+  }
+
+  if (zoneKind === 'autonomy_zone') {
+    return {
+      style: serializeStyle({
+        rounded: '1',
+        whiteSpace: 'wrap',
+        html: '1',
+        container: '1',
+        collapsible: '0',
+        verticalAlign: 'top',
+        align: 'left',
+        spacingLeft: '12',
+        spacingTop: '8',
+        dashed: '1',
+        dashPattern: '8 4',
+        fontStyle: '1',
+        fillOpacity: '40',
+        fillColor: colors.fillColor,
+        strokeColor: colors.strokeColor,
+        fontColor: colors.fontColor,
+        strokeWidth: '2',
+        qbotdrawKind: zoneKind,
+      }),
+      width: 420,
+      height: 240,
+    };
+  }
+
+  return {
     style: serializeStyle({
-      shape: 'label',
-      image: svgToDrawioDataUri(HITL_ICON_SVGS[kind]),
-      imageAlign: 'left',
-      imageVerticalAlign: 'middle',
-      imageWidth: '22',
-      imageHeight: '22',
-      spacingLeft: '34',
-      spacingRight: '10',
-      align: 'left',
-      verticalAlign: 'middle',
+      shape: 'swimlane',
+      horizontal: '0',
+      startSize: '32',
+      rounded: '1',
+      collapsible: '0',
       whiteSpace: 'wrap',
       html: '1',
-      rounded: '1',
-      absoluteArcSize: '1',
-      arcSize: blueprint ? '8' : '16',
-      fillColor: highContrast ? '#ffffff' : blueprint ? '#e2e8f0' : palette.fillColor,
-      strokeColor: highContrast ? '#000000' : blueprint ? '#475569' : palette.accentColor,
-      fontColor: highContrast ? '#000000' : blueprint ? '#0f172a' : '#334155',
-      strokeWidth: highContrast ? '2' : '1.5',
-      qbotdrawKind: kind,
+      fontStyle: '1',
+      fillColor: colors.fillColor,
+      strokeColor: colors.strokeColor,
+      fontColor: colors.fontColor,
+      strokeWidth: colors.strokeWidth,
+      qbotdrawKind: zoneKind,
     }),
-    width: 200,
-    height: 64,
+    width: 560,
+    height: 170,
   };
 }
 
@@ -313,6 +589,7 @@ export function getNodePreset(kind?: string, themeId?: DiagramThemeId): NodeStyl
   const normalizedKind = kind?.toLowerCase();
   const theme = normalizeTheme(themeId);
   if (isHitlNodeKind(normalizedKind)) return buildHitlNodePreset(normalizedKind, theme);
+  if (isHitlZoneKind(normalizedKind)) return getZonePreset(normalizedKind, theme);
   const legacyKind = normalizedKind && NODE_KIND_PRESETS[normalizedKind] ? normalizedKind : 'generic';
   return buildLegacyNodePreset(legacyKind, NODE_KIND_PRESETS[legacyKind]!, theme);
 }
@@ -365,6 +642,8 @@ export function promoteDraftStyleToConfirmed(
   }
 
   const presetProps = parseStyle(getNodePreset(kind).style);
+  if (presetProps.dashed) parsed.dashed = presetProps.dashed;
+  if (presetProps.dashPattern) parsed.dashPattern = presetProps.dashPattern;
   if (parsed.fillColor?.toLowerCase() === '#f5f3ff') {
     parsed.fillColor = presetProps.fillColor ?? '#ffffff';
   }
@@ -372,7 +651,8 @@ export function promoteDraftStyleToConfirmed(
     parsed.strokeColor = presetProps.strokeColor ?? '#334155';
   }
   if (parsed.strokeWidth === '2') {
-    delete parsed.strokeWidth;
+    if (presetProps.strokeWidth) parsed.strokeWidth = presetProps.strokeWidth;
+    else delete parsed.strokeWidth;
   }
   return serializeStyle(parsed);
 }

@@ -13,13 +13,18 @@ import {
   CanvasSyncParamsSchema,
   cleanHumanAnnotationLabel,
   DiagramThemeId,
+  EDGE_KIND_CATALOG,
   encodeXmlAttr,
   EmbedPluginMessage,
   EmbedPluginMessageSchema,
+  getEdgePreset,
   getHumanAnnotationTheme,
   getNodePreset,
+  getZonePreset,
   HITL_NODE_CATALOG,
+  HITL_ZONE_CATALOG,
   HitlNodeCatalogEntry,
+  HitlZoneCatalogEntry,
   NodeMetadata,
   HUMAN_ANNOTATION_KIND,
   HUMAN_ANNOTATION_PLACEHOLDER,
@@ -200,6 +205,15 @@ export interface DrawioUiLike {
       title: string,
       showLabel?: boolean,
       showTitle?: boolean,
+      tags?: string,
+    ) => unknown;
+    createEdgeTemplateEntry?: (
+      style: string,
+      width: number,
+      height: number,
+      value: unknown,
+      title: string,
+      showLabel?: boolean,
       tags?: string,
     ) => unknown;
     /** Draw.io `Sidebar.prototype.removePalette(id)`; used to re-register without duplicates. */
@@ -604,6 +618,39 @@ function createHitlWrapperValue(
   );
 }
 
+function createHitlEdgeWrapperValue(
+  edgeKind: string,
+  label: string,
+  mxUtilsRef?: { createXmlDocument?: () => Document },
+  doc?: Document | null,
+): unknown {
+  return createWrapperValue(
+    {
+      label,
+      qbotdraw_edge_kind: edgeKind,
+    },
+    mxUtilsRef,
+    doc,
+  );
+}
+
+function createHitlZoneWrapperValue(
+  entry: HitlZoneCatalogEntry,
+  mxUtilsRef?: { createXmlDocument?: () => Document },
+  doc?: Document | null,
+): unknown {
+  const actorRole = entry.defaultActorRole === 'team' ? 'hybrid' : entry.defaultActorRole === 'tool' ? 'system' : entry.defaultActorRole;
+  return createWrapperValue(
+    {
+      label: entry.nameZh,
+      qbotdraw_kind: entry.kind,
+      actor_role: actorRole,
+    },
+    mxUtilsRef,
+    doc,
+  );
+}
+
 function collectModelCells(model: MxGraphModelLike): MxCellLike[] {
   const result: MxCellLike[] = [];
   const seen = new Set<MxCellLike>();
@@ -682,7 +729,9 @@ export function installQbotDrawPlugin(
   let highlightTooltip: string | undefined;
   const activeOverlays = new Map<string, { cell: MxCellLike; overlay: unknown }>();
   const HITL_PALETTE_ID = 'qbotdraw-hitl';
-  let hitlPaletteRegistered = false;
+  const HITL_EDGES_PALETTE_ID = 'qbotdraw-hitl-edges';
+  const HITL_ZONES_PALETTE_ID = 'qbotdraw-hitl-zones';
+  const registeredPalettes = new Set<string>();
   const lastKnownLabels = new Map<string, string>();
   /**
    * In-memory note id → time this plugin instance saw the card go `sending`
@@ -883,18 +932,33 @@ export function installQbotDrawPlugin(
     const sidebar = ui.sidebar;
     const addPaletteFunctions = sidebar?.addPaletteFunctions;
     if (!sidebar || typeof addPaletteFunctions !== 'function') return;
-    // `refresh_libraries` re-registers the palette; drop the previous copy first
-    // so the Draw.io sidebar never shows duplicate qbotdraw sections.
-    const currentlyMounted = sidebar.palettes
-      ? Boolean(sidebar.palettes[HITL_PALETTE_ID])
-      : hitlPaletteRegistered;
-    if (currentlyMounted) {
-      if (typeof sidebar.removePalette !== 'function') return;
-      sidebar.removePalette.call(sidebar, HITL_PALETTE_ID);
-    }
+
+    const wrapTemplateEntry = (raw: unknown): (() => unknown) =>
+      typeof raw === 'function' ? (raw as () => unknown) : () => raw;
+
+    const mountPalette = (
+      id: string,
+      title: string,
+      expanded: boolean,
+      entries: Array<() => unknown>,
+    ): void => {
+      // `refresh_libraries` re-registers each palette; drop the previous copy first
+      // so the Draw.io sidebar never shows duplicate qbotdraw sections.
+      const currentlyMounted = sidebar.palettes
+        ? Boolean(sidebar.palettes[id])
+        : registeredPalettes.has(id);
+      if (currentlyMounted) {
+        if (typeof sidebar.removePalette !== 'function') return;
+        sidebar.removePalette.call(sidebar, id);
+      }
+      addPaletteFunctions.call(sidebar, id, title, expanded, entries);
+      registeredPalettes.add(id);
+    };
 
     const doc = graph.container?.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
-    const entries: Array<() => unknown> = HITL_NODE_CATALOG.map((entry) => {
+
+    // 1. 12 distinct HITL Logic Nodes
+    const nodeEntries: Array<() => unknown> = HITL_NODE_CATALOG.map((entry) => {
       const preset = getNodePreset(entry.kind, themeId);
       const title = `${entry.name} / ${entry.nameZh}`;
       const tags = `qbotdraw hitl ${entry.category} ${entry.kind} ${entry.name} ${entry.nameZh}`;
@@ -902,19 +966,18 @@ export function installQbotDrawPlugin(
       if (typeof sidebar.createVertexTemplateEntry === 'function') {
         // Draw.io's `createVertexTemplateEntry` already returns a factory `() => HTMLElement`;
         // wrapping it in another `() =>` would make `addPaletteFunctions` pass a Function to `appendChild`.
-        const templateEntry = sidebar.createVertexTemplateEntry(
-          preset.style,
-          preset.width,
-          preset.height,
-          value,
-          title,
-          true,
-          true,
-          tags,
+        return wrapTemplateEntry(
+          sidebar.createVertexTemplateEntry(
+            preset.style,
+            preset.width,
+            preset.height,
+            value,
+            title,
+            true,
+            true,
+            tags,
+          ),
         );
-        return typeof templateEntry === 'function'
-          ? (templateEntry as () => unknown)
-          : () => templateEntry;
       }
       return () => ({
         value,
@@ -925,15 +988,69 @@ export function installQbotDrawPlugin(
         tags,
       });
     });
+    mountPalette(HITL_PALETTE_ID, '人机交互逻辑 · 节点 (qbotdraw)', true, nodeEntries);
 
-    addPaletteFunctions.call(
-      sidebar,
-      HITL_PALETTE_ID,
-      '人机交互逻辑 (qbotdraw)',
-      true,
-      entries,
-    );
-    hitlPaletteRegistered = true;
+    // 2. 8 Semantic Relationship Edges
+    const edgeEntries: Array<() => unknown> = EDGE_KIND_CATALOG.map((entry) => {
+      const preset = getEdgePreset(entry.edgeKind, themeId);
+      const title = `${entry.name} / ${entry.nameZh}`;
+      const tags = `qbotdraw hitl edge relation ${entry.edgeKind} ${entry.name} ${entry.nameZh}`;
+      const value = createHitlEdgeWrapperValue(entry.edgeKind, entry.nameZh, mxUtilsRef, doc);
+      if (typeof sidebar.createEdgeTemplateEntry === 'function') {
+        return wrapTemplateEntry(
+          sidebar.createEdgeTemplateEntry(
+            preset.style,
+            80,
+            40,
+            value,
+            title,
+            true,
+            tags,
+          ),
+        );
+      }
+      return () => ({
+        edge: true,
+        value,
+        style: preset.style,
+        width: 80,
+        height: 40,
+        title,
+        tags,
+      });
+    });
+    mountPalette(HITL_EDGES_PALETTE_ID, '人机交互逻辑 · 关系连线', false, edgeEntries);
+
+    // 3. 4 Swimlanes & Autonomy Boundary Zones
+    const zoneEntries: Array<() => unknown> = HITL_ZONE_CATALOG.map((entry) => {
+      const preset = getZonePreset(entry.kind, themeId);
+      const title = `${entry.name} / ${entry.nameZh}`;
+      const tags = `qbotdraw hitl zone swimlane ${entry.kind} ${entry.name} ${entry.nameZh}`;
+      const value = createHitlZoneWrapperValue(entry, mxUtilsRef, doc);
+      if (typeof sidebar.createVertexTemplateEntry === 'function') {
+        return wrapTemplateEntry(
+          sidebar.createVertexTemplateEntry(
+            preset.style,
+            preset.width,
+            preset.height,
+            value,
+            title,
+            true,
+            true,
+            tags,
+          ),
+        );
+      }
+      return () => ({
+        value,
+        style: preset.style,
+        width: preset.width,
+        height: preset.height,
+        title,
+        tags,
+      });
+    });
+    mountPalette(HITL_ZONES_PALETTE_ID, '人机交互逻辑 · 泳道与边界', false, zoneEntries);
   }
 
   function getViewportCenter(): { graphX: number; graphY: number } | null {
@@ -1932,7 +2049,13 @@ export function installQbotDrawPlugin(
 
   // 2. Draw.io `embedLoaded` event (v32.7.4+ #5837) — re-sync selection, overlays & highlights
   const onEmbedLoaded = () => {
-    if (ui.sidebar?.palettes && !ui.sidebar.palettes[HITL_PALETTE_ID]) {
+    const palettes = ui.sidebar?.palettes;
+    if (
+      palettes &&
+      (!palettes[HITL_PALETTE_ID] ||
+        !palettes[HITL_EDGES_PALETTE_ID] ||
+        !palettes[HITL_ZONES_PALETTE_ID])
+    ) {
       registerHitlPalette();
     }
     lastKnownLabels.clear();

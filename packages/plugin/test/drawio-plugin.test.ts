@@ -1,8 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createEmptyMxFileXml,
+  EDGE_KIND_CATALOG,
+  getEdgePreset,
   getNodePreset,
+  getZonePreset,
   HITL_NODE_CATALOG,
+  HITL_ZONE_CATALOG,
   makeRpcRequest,
   makeRpcResult,
   PROTOCOL_VERSION,
@@ -539,7 +543,7 @@ function readWrapperAttr(cell: MxCellLike, attr: string): string | null {
 }
 
 describe('Draw.io native HITL palette and drag-drop', () => {
-  it('registers qbotdraw-hitl with all 12 themed semantic object templates', () => {
+  it('registers qbotdraw-hitl nodes, semantic edges, and swimlane/boundary zones', () => {
     const mock = createMockDrawioUi();
     const addPaletteFunctions = vi.fn();
     const createVertexTemplateEntry = vi.fn(
@@ -554,7 +558,22 @@ describe('Draw.io native HITL palette and drag-drop', () => {
         tags?: string,
       ) => ({ style, width, height, value, title, tags }),
     );
-    mock.ui.sidebar = { addPaletteFunctions, createVertexTemplateEntry };
+    const createEdgeTemplateEntry = vi.fn(
+      (
+        style: string,
+        width: number,
+        height: number,
+        value: unknown,
+        title: string,
+        _showLabel?: boolean,
+        tags?: string,
+      ) => ({ edge: true, style, width, height, value, title, tags }),
+    );
+    mock.ui.sidebar = {
+      addPaletteFunctions,
+      createVertexTemplateEntry,
+      createEdgeTemplateEntry,
+    };
 
     const plugin = installQbotDrawPlugin(mock.ui, {
       hostWindow: null,
@@ -563,12 +582,29 @@ describe('Draw.io native HITL palette and drag-drop', () => {
     });
 
     expect(HITL_NODE_CATALOG).toHaveLength(12);
-    expect(addPaletteFunctions).toHaveBeenCalledWith(
+    expect(addPaletteFunctions).toHaveBeenCalledTimes(3);
+    expect(addPaletteFunctions).toHaveBeenNthCalledWith(
+      1,
       'qbotdraw-hitl',
-      '人机交互逻辑 (qbotdraw)',
+      '人机交互逻辑 · 节点 (qbotdraw)',
       true,
       expect.any(Array),
     );
+    expect(addPaletteFunctions).toHaveBeenNthCalledWith(
+      2,
+      'qbotdraw-hitl-edges',
+      '人机交互逻辑 · 关系连线',
+      false,
+      expect.any(Array),
+    );
+    expect(addPaletteFunctions).toHaveBeenNthCalledWith(
+      3,
+      'qbotdraw-hitl-zones',
+      '人机交互逻辑 · 泳道与边界',
+      false,
+      expect.any(Array),
+    );
+
     const fns = addPaletteFunctions.mock.calls[0]?.[3] as Array<() => unknown>;
     expect(fns).toHaveLength(12);
     const templates = fns.map((fn) => fn() as {
@@ -604,22 +640,52 @@ describe('Draw.io native HITL palette and drag-drop', () => {
       expect(readWrapperAttr(cell, 'actor_role')).toBe(expectedRoles[entry.defaultActorRole]);
       expect(readWrapperAttr(cell, 'hitl_policy')).toBe(expectedPolicies[entry.defaultHitlPolicy]);
     });
-    expect(createVertexTemplateEntry).toHaveBeenCalledTimes(12);
+
+    const edgeFns = addPaletteFunctions.mock.calls[1]?.[3] as Array<() => unknown>;
+    expect(edgeFns).toHaveLength(EDGE_KIND_CATALOG.length);
+    edgeFns.forEach((fn, index) => {
+      const entry = EDGE_KIND_CATALOG[index]!;
+      const preset = getEdgePreset(entry.edgeKind, 'blueprint');
+      const tpl = fn() as { style: string; width: number; height: number; value: unknown; title: string };
+      expect(tpl.style).toBe(preset.style);
+      expect(tpl.width).toBe(80);
+      expect(tpl.height).toBe(40);
+      expect(readWrapperAttr({ id: `edge-${index}`, value: tpl.value }, 'qbotdraw_edge_kind')).toBe(entry.edgeKind);
+    });
+
+    const zoneFns = addPaletteFunctions.mock.calls[2]?.[3] as Array<() => unknown>;
+    expect(zoneFns).toHaveLength(HITL_ZONE_CATALOG.length);
+    zoneFns.forEach((fn, index) => {
+      const entry = HITL_ZONE_CATALOG[index]!;
+      const preset = getZonePreset(entry.kind, 'blueprint');
+      const tpl = fn() as { style: string; width: number; height: number; value: unknown; title: string };
+      expect(tpl.style).toBe(preset.style);
+      expect(tpl.width).toBe(preset.width);
+      expect(tpl.height).toBe(preset.height);
+      expect(readWrapperAttr({ id: `zone-${index}`, value: tpl.value }, 'qbotdraw_kind')).toBe(entry.kind);
+    });
+
+    expect(createVertexTemplateEntry).toHaveBeenCalledTimes(HITL_NODE_CATALOG.length + HITL_ZONE_CATALOG.length);
+    expect(createEdgeTemplateEntry).toHaveBeenCalledTimes(EDGE_KIND_CATALOG.length);
+    expect(createEdgeTemplateEntry.mock.calls[0]?.[5]).toBe(true);
+    expect(createEdgeTemplateEntry.mock.calls[0]?.[6]).toContain('qbotdraw hitl edge relation');
     plugin.dispose();
   });
 
-  it('re-registers the HITL palette on refresh_libraries without duplicating it', () => {
+  it('re-registers all three HITL palettes on refresh_libraries without duplicating them', () => {
     const mock = createMockDrawioUi();
     const addPaletteFunctions = vi.fn();
     const removePalette = vi.fn(() => true);
     mock.ui.sidebar = { addPaletteFunctions, removePalette };
     const plugin = installQbotDrawPlugin(mock.ui, { hostWindow: null, enableDirectWs: false });
-    expect(addPaletteFunctions).toHaveBeenCalledTimes(1);
+    expect(addPaletteFunctions).toHaveBeenCalledTimes(3);
     expect(removePalette).not.toHaveBeenCalled();
 
     plugin.handleHostPluginMessage({ type: 'qbotdraw:refresh_libraries', libraryUrls: ['http://127.0.0.1:17734/api/libraries/hitl.xml'] });
     expect(removePalette).toHaveBeenCalledWith('qbotdraw-hitl');
-    expect(addPaletteFunctions).toHaveBeenCalledTimes(2);
+    expect(removePalette).toHaveBeenCalledWith('qbotdraw-hitl-edges');
+    expect(removePalette).toHaveBeenCalledWith('qbotdraw-hitl-zones');
+    expect(addPaletteFunctions).toHaveBeenCalledTimes(6);
     plugin.dispose();
 
     // Sidebars that cannot remove a palette keep the original instead of duplicating it.
@@ -628,14 +694,14 @@ describe('Draw.io native HITL palette and drag-drop', () => {
     legacy.ui.sidebar = { addPaletteFunctions: legacyAdd };
     const legacyPlugin = installQbotDrawPlugin(legacy.ui, { hostWindow: null, enableDirectWs: false });
     legacyPlugin.handleHostPluginMessage({ type: 'qbotdraw:refresh_libraries' });
-    expect(legacyAdd).toHaveBeenCalledTimes(1);
+    expect(legacyAdd).toHaveBeenCalledTimes(3);
     legacyPlugin.dispose();
   });
 
-  it('passes real Draw.io createVertexTemplateEntry factories directly without double-wrapping', () => {
+  it('passes real Draw.io vertex and edge template factories directly without double-wrapping', () => {
     const mock = createMockDrawioUi();
     const palettes: Record<string, unknown> = {};
-    const renderedNodes: Array<{
+    const renderedByPalette: Record<string, Array<{
       nodeType: number;
       tagName: string;
       style: string;
@@ -644,9 +710,8 @@ describe('Draw.io native HITL palette and drag-drop', () => {
       value: unknown;
       title: string;
       tags?: string;
-    }> = [];
+    }>> = {};
 
-    // Mirrors real Draw.io Sidebar.prototype.createVertexTemplateEntry -> addEntry(tags, () => createVertexTemplate(...))
     const createVertexTemplateEntry = vi.fn(
       (
         style: string,
@@ -670,15 +735,38 @@ describe('Draw.io native HITL palette and drag-drop', () => {
         }),
     );
 
+    const createEdgeTemplateEntry = vi.fn(
+      (
+        style: string,
+        width: number,
+        height: number,
+        value: unknown,
+        title: string,
+        _showLabel?: boolean,
+        tags?: string,
+      ) =>
+        () => ({
+          nodeType: 1,
+          tagName: 'A',
+          style,
+          width,
+          height,
+          value,
+          title,
+          tags,
+        }),
+    );
+
     // Mirrors real Draw.io Sidebar.prototype.addPaletteFunctions: invokes fn(container) and expects a DOM Node, not a function
     const addPaletteFunctions = vi.fn(
       (id: string, _title: string, _expand: boolean, fns: Array<() => unknown>) => {
         palettes[id] = [];
+        renderedByPalette[id] = [];
         for (const fn of fns) {
           const domNode = fn();
           expect(typeof domNode).not.toBe('function');
           expect(domNode).toMatchObject({ nodeType: 1, tagName: 'A' });
-          renderedNodes.push(domNode as (typeof renderedNodes)[number]);
+          renderedByPalette[id]!.push(domNode as (typeof renderedByPalette)[string][number]);
         }
       },
     );
@@ -695,21 +783,26 @@ describe('Draw.io native HITL palette and drag-drop', () => {
       palettes,
       addPaletteFunctions,
       createVertexTemplateEntry,
+      createEdgeTemplateEntry,
       removePalette,
     };
 
     const plugin = installQbotDrawPlugin(mock.ui, { hostWindow: null, enableDirectWs: false });
-    expect(addPaletteFunctions).toHaveBeenCalledTimes(1);
-    expect(createVertexTemplateEntry).toHaveBeenCalledTimes(HITL_NODE_CATALOG.length);
-    expect(renderedNodes).toHaveLength(HITL_NODE_CATALOG.length);
-    expect(palettes['qbotdraw-hitl']).toBeDefined();
+    expect(addPaletteFunctions).toHaveBeenCalledTimes(3);
+    expect(renderedByPalette['qbotdraw-hitl']).toHaveLength(HITL_NODE_CATALOG.length);
+    expect(renderedByPalette['qbotdraw-hitl-edges']).toHaveLength(EDGE_KIND_CATALOG.length);
+    expect(renderedByPalette['qbotdraw-hitl-zones']).toHaveLength(HITL_ZONE_CATALOG.length);
 
     // Simulate Draw.io sidebar.refresh() wiping `palettes`, followed by `embedLoaded`
     delete palettes['qbotdraw-hitl'];
+    delete palettes['qbotdraw-hitl-edges'];
+    delete palettes['qbotdraw-hitl-zones'];
     mock.triggerEmbedLoaded();
     expect(removePalette).not.toHaveBeenCalled();
-    expect(addPaletteFunctions).toHaveBeenCalledTimes(2);
+    expect(addPaletteFunctions).toHaveBeenCalledTimes(6);
     expect(palettes['qbotdraw-hitl']).toBeDefined();
+    expect(palettes['qbotdraw-hitl-edges']).toBeDefined();
+    expect(palettes['qbotdraw-hitl-zones']).toBeDefined();
     plugin.dispose();
   });
 
@@ -735,7 +828,7 @@ describe('Draw.io native HITL palette and drag-drop', () => {
       cell.id.startsWith('hitl-approval_gate-'),
     )!;
     const preset = getNodePreset('approval_gate', 'high-contrast');
-    expect(created.geometry).toEqual({ x: 288, y: 80, width: 200, height: 64 });
+    expect(created.geometry).toEqual({ x: 288, y: 80, width: 192, height: 68 });
     expect(created.style).toBe(preset.style);
     expect(readWrapperAttr(created, 'label')).toBe('Release approval');
     expect(readWrapperAttr(created, 'qbotdraw_kind')).toBe('approval_gate');
@@ -772,7 +865,7 @@ describe('Draw.io native HITL palette and drag-drop', () => {
       plugin.handleHostPluginMessage({ type: 'qbotdraw:hitl_drag_drop', kind: 'mcp_tool', x: 400, y: 300 });
       const created = Array.from(mock.cells.values()).find((cell) => cell.id.startsWith('hitl-mcp_tool-'))!;
       const preset = getNodePreset('mcp_tool', 'blueprint');
-      expect(created.geometry).toEqual({ x: 90, y: 98, width: 200, height: 64 });
+      expect(created.geometry).toEqual({ x: 90, y: 100, width: 200, height: 60 });
       expect(created.style).toBe(preset.style);
       expect(readWrapperAttr(created, 'qbotdraw_kind')).toBe('mcp_tool');
       expect(readWrapperAttr(created, 'actor_role')).toBe('system');

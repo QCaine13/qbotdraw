@@ -6,6 +6,7 @@ import {
   HITL_ICON_SVGS,
   inferNodeKindFromStyle,
   isHitlNodeKind,
+  isHitlZoneKind,
   parseStyle,
 } from '@qbotdraw/protocol';
 
@@ -423,7 +424,24 @@ function renderText(layout: TextLayout, defaults: { size: number; color: string 
 // Nodes
 // ---------------------------------------------------------------------------
 
-const KNOWN_SHAPES = ['ellipse', 'rhombus', 'text', 'swimlane', 'cylinder3', 'cylinder', 'note', 'group', 'image', 'triangle', 'hexagon', 'label'];
+const KNOWN_SHAPES = [
+  'ellipse',
+  'rhombus',
+  'text',
+  'swimlane',
+  'cylinder3',
+  'cylinder',
+  'note',
+  'group',
+  'image',
+  'triangle',
+  'hexagon',
+  'parallelogram',
+  'step',
+  'card',
+  'process',
+  'label',
+];
 
 function shapeOf(style: Style): string {
   if (style.shape) return style.shape;
@@ -510,6 +528,31 @@ function renderNodeShape(p: PreparedNode): string {
       const s = Math.min(w / 4, num(style.size, w / 4));
       return `<path${id} d="M${n(x + s)} ${n(y)}H${n(x + w - s)}L${n(x + w)} ${n(y + h / 2)}L${n(x + w - s)} ${n(y + h)}H${n(x + s)}L${n(x)} ${n(y + h / 2)}Z" ${common}/>`;
     }
+    case 'parallelogram': {
+      const s = Math.max(0, Math.min(w / 3, num(style.size, 18)));
+      return `<path${id} d="M${n(x + s)} ${n(y)}H${n(x + w)}L${n(x + w - s)} ${n(y + h)}H${n(x)}Z" ${common}/>`;
+    }
+    case 'step': {
+      const s = Math.max(0, Math.min(w / 3, num(style.size, 16)));
+      return `<path${id} d="M${n(x)} ${n(y)}H${n(x + w - s)}L${n(x + w)} ${n(y + h / 2)}L${n(x + w - s)} ${n(y + h)}H${n(x)}L${n(x + s)} ${n(y + h / 2)}Z" ${common}/>`;
+    }
+    case 'card': {
+      const s = Math.max(0, Math.min(w / 2, h / 2, num(style.size, 16)));
+      return `<path${id} d="M${n(x + s)} ${n(y)}H${n(x + w)}V${n(y + h)}H${n(x)}V${n(y + s)}Z" ${common}/>`;
+    }
+    case 'process': {
+      const s = Math.max(4, Math.min(w / 4, num(style.size, 14)));
+      let rx = 0;
+      if (style.rounded === '1') {
+        rx =
+          style.absoluteArcSize === '1'
+            ? num(style.arcSize, 12) / 2
+            : (Math.min(w, h) * num(style.arcSize, 12)) / 100;
+        rx = Math.min(rx, w / 2, h / 2);
+      }
+      const noFill = common.replace(/fill="[^"]*"/, 'fill="none"');
+      return `<g${id}><rect x="${n(x)}" y="${n(y)}" width="${n(w)}" height="${n(h)}"${rx > 0 ? ` rx="${n(rx)}"` : ''} ${common}/><path d="M${n(x + s)} ${n(y)}V${n(y + h)}M${n(x + w - s)} ${n(y)}V${n(y + h)}" ${noFill}/></g>`;
+    }
     case 'cylinder':
     case 'cylinder3': {
       const dy = Math.min(h / 2, num(style.size, 15));
@@ -525,6 +568,11 @@ function renderNodeShape(p: PreparedNode): string {
       return `<g${id}><path d="${outline}" ${common}/><path d="${fold}" ${common.replace(/fill="[^"]*"/, 'fill="none"')}/></g>`;
     }
     case 'swimlane': {
+      const horizontal = style.horizontal === '0';
+      if (horizontal) {
+        const start = Math.min(w, num(style.startSize, 32));
+        return `<g${id}><rect x="${n(x)}" y="${n(y)}" width="${n(w)}" height="${n(h)}" ${common}/><path d="M${n(x + start)} ${n(y)}V${n(y + h)}" ${common.replace(/fill="[^"]*"/, 'fill="none"')}/></g>`;
+      }
       const start = Math.min(h, num(style.startSize, 23));
       return `<g${id}><rect x="${n(x)}" y="${n(y)}" width="${n(w)}" height="${n(h)}" ${common}/><path d="M${n(x)} ${n(y + start)}H${n(x + w)}" ${common.replace(/fill="[^"]*"/, 'fill="none"')}/></g>`;
     }
@@ -540,6 +588,64 @@ function renderNodeShape(p: PreparedNode): string {
       return `<rect${id} x="${n(x)}" y="${n(y)}" width="${n(w)}" height="${n(h)}"${rx > 0 ? ` rx="${n(rx)}"` : ''} ${common}/>`;
     }
   }
+}
+
+interface HitlBadgeMetrics {
+  framed: boolean;
+  badgeX: number;
+  badgeY: number;
+  badgeWidth: number;
+  badgeHeight: number;
+  iconX: number;
+  iconY: number;
+  iconSize: number;
+}
+
+function hitlBadgeMetrics(p: PreparedNode): HitlBadgeMetrics {
+  const { box, style, shape } = p;
+  if (shape === 'label') {
+    const iconSize = Math.max(1, num(style.imageWidth, 22));
+    const badgeWidth = iconSize + 6;
+    const badgeHeight = iconSize + 6;
+    const badgeX = box.x + 7;
+    const badgeY = box.y + (box.h - badgeHeight) / 2;
+    return {
+      framed: true,
+      badgeX,
+      badgeY,
+      badgeWidth,
+      badgeHeight,
+      iconX: badgeX + 3,
+      iconY: badgeY + 3,
+      iconSize,
+    };
+  }
+
+  const iconSize = 18;
+  const leftOffset =
+    shape === 'process' || shape === 'hexagon' || shape === 'parallelogram' || shape === 'step'
+      ? 20
+      : shape === 'ellipse' || shape === 'card'
+        ? 16
+        : 10;
+  const iconX = box.x + leftOffset;
+  let iconY = box.y + (box.h - iconSize) / 2;
+  if (shape === 'cylinder' || shape === 'cylinder3') {
+    const dy = Math.min(box.h / 2, num(style.size, 12));
+    const bodyTop = box.y + dy * 1.8;
+    const bodyH = box.h - dy * 2.2;
+    iconY = bodyTop + Math.max(0, (bodyH - iconSize) / 2);
+  }
+  return {
+    framed: false,
+    badgeX: iconX,
+    badgeY: iconY,
+    badgeWidth: iconSize,
+    badgeHeight: iconSize,
+    iconX,
+    iconY,
+    iconSize,
+  };
 }
 
 function renderNodeLabel(p: PreparedNode): string {
@@ -564,41 +670,57 @@ function renderNodeLabel(p: PreparedNode): string {
     y += dy * 2;
     h -= dy * 3;
   }
-  if (shape === 'swimlane') h = Math.min(h, num(style.startSize, 23));
+  if (shape === 'swimlane') {
+    if (style.horizontal === '0') {
+      const stripW = Math.min(w, num(style.startSize, 32));
+      const cx = x + stripW / 2;
+      const cy = y + h / 2;
+      const rotBox: Box = {
+        x: cx - Math.max(12, h - 16) / 2,
+        y: cy - Math.max(12, stripW - 4) / 2,
+        w: Math.max(12, h - 16),
+        h: Math.max(12, stripW - 4),
+      };
+      const rotLayout = layoutText(lines, rotBox, 'center', 'middle', true);
+      const rendered = renderText(rotLayout, { size, color: font });
+      return rendered ? `<g transform="rotate(-90 ${n(cx)} ${n(cy)})">${rendered}</g>` : '';
+    }
+    h = Math.min(h, num(style.startSize, 23));
+  }
   const kind = inferNodeKindFromStyle(node.style);
-  const iconClearance = isHitlNodeKind(kind) ? 10 + num(style.imageWidth, 22) + 6 : 0;
+  let iconClearance = 0;
+  if (isHitlNodeKind(kind)) {
+    const m = hitlBadgeMetrics(p);
+    iconClearance = m.iconX + m.iconSize - p.box.x + 6;
+  }
   const left = Math.max(spacing + num(style.spacingLeft, 0) + 2, iconClearance);
   const right = spacing + num(style.spacingRight, 0) + 2;
   const top = spacing + num(style.spacingTop, 0);
   const bottom = spacing + num(style.spacingBottom, 0);
-  const inner: Box = { x: x + left, y: y + top, w: w - left - right, h: h - top - bottom };
+  const inner: Box = { x: x + left, y: y + top, w: Math.max(12, w - left - right), h: Math.max(12, h - top - bottom) };
   const vAlign = shape === 'swimlane' ? 'middle' : style.verticalAlign ?? 'middle';
   const layout = layoutText(lines, inner, style.align ?? 'center', vAlign, true);
   return renderText(layout, { size, color: font });
 }
 
 function renderHitlBadge(p: PreparedNode, kind: keyof typeof HITL_ICON_SVGS): string {
-  const { box, style } = p;
-  const iconWidth = Math.max(1, num(style.imageWidth, 22));
-  const iconHeight = Math.max(1, num(style.imageHeight, 22));
-  const badgeWidth = iconWidth + 6;
-  const badgeHeight = iconHeight + 6;
-  const badgeX = box.x + 7;
-  const badgeY = box.y + (box.h - badgeHeight) / 2;
-  const iconX = badgeX + 3;
-  const iconY = badgeY + 3;
+  const { style } = p;
+  const m = hitlBadgeMetrics(p);
   const stroke = color(style.strokeColor) ?? '#475569';
   const fill = color(style.fillColor) ?? '#ffffff';
   const icon = HITL_ICON_SVGS[kind]
     .replace(
       '<svg ',
-      `<svg data-icon-kind="${kind}" x="${n(iconX)}" y="${n(iconY)}" width="${n(iconWidth)}" height="${n(iconHeight)}" `,
+      `<svg data-icon-kind="${kind}" x="${n(m.iconX)}" y="${n(m.iconY)}" width="${n(m.iconSize)}" height="${n(m.iconSize)}" `,
     )
     .replace(' width="24" height="24"', '');
+  if (!m.framed) {
+    return `<g class="hitl-badge">${icon}</g>`;
+  }
   return (
     `<g class="hitl-badge">` +
-    `<rect x="${n(badgeX)}" y="${n(badgeY)}" width="${n(badgeWidth)}" height="${n(badgeHeight)}" rx="7" fill="${escapeXml(fill)}" stroke="${escapeXml(stroke)}" stroke-width="1"/>` +
-    `<path d="M${n(badgeX + 1.5)} ${n(badgeY + 7)}V${n(badgeY + badgeHeight - 7)}" stroke="${escapeXml(stroke)}" stroke-width="3" stroke-linecap="round"/>` +
+    `<rect x="${n(m.badgeX)}" y="${n(m.badgeY)}" width="${n(m.badgeWidth)}" height="${n(m.badgeHeight)}" rx="7" fill="${escapeXml(fill)}" stroke="${escapeXml(stroke)}" stroke-width="1"/>` +
+    `<path d="M${n(m.badgeX + 1.5)} ${n(m.badgeY + 7)}V${n(m.badgeY + m.badgeHeight - 7)}" stroke="${escapeXml(stroke)}" stroke-width="3" stroke-linecap="round"/>` +
     icon +
     '</g>'
   );
@@ -1016,9 +1138,12 @@ export function renderFallbackSvg(snapshot: CanvasSnapshot, pageId?: string): st
   if (nodes.length === 0) return EMPTY_SVG;
 
   for (const a of nodes) {
+    const kind = inferNodeKindFromStyle(a.node.style);
     a.isContainer =
-      !isHitlNodeKind(inferNodeKindFromStyle(a.node.style)) &&
-      nodes.some((b) => b !== a && contains(a.box, b.box));
+      isHitlZoneKind(kind) ||
+      a.shape === 'swimlane' ||
+      a.style.container === '1' ||
+      (!isHitlNodeKind(kind) && nodes.some((b) => b !== a && contains(a.box, b.box)));
   }
   const byId = new Map(nodes.map((p) => [p.node.id, p]));
 
