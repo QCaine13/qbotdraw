@@ -168,7 +168,10 @@ export const MCP_AGENT_PATCH_OP_NAMES: readonly string[] = GRAPH_PATCH_OP_NAMES.
 
 const HITL_PATCH_GUIDANCE =
   'HITL node kinds (kind on add_node / update_node): human_actor, ai_agent, agent_team, mcp_tool, approval_gate, human_input, handoff, guardrail, feedback_loop, trigger, memory_store, artifact_card. ' +
-  'HITL connector kinds (edgeKind on add_edge / update_edge): sync_call, async_event, human_command, ai_stream, approval_pass, approval_reject, fallback_escalation, context_read.';
+  'HITL zone kinds (kind on add_node / update_node with zOrder: "back"): human_lane, agent_lane, tool_lane, autonomy_zone. ' +
+  'HITL connector kinds (edgeKind on add_edge / update_edge): sync_call, async_event, human_command, ai_stream, approval_pass, approval_reject, fallback_escalation, context_read. ' +
+  'Exact argument shape (do NOT wrap ops in node/edge or use geometry — use flat op fields position/size): ' +
+  '{"patch":{"patchId":"p-1","summary":"...","ops":[{"op":"add_node","id":"n1","kind":"ai_agent","label":"Agent","position":{"x":80,"y":120},"size":{"width":200,"height":64}},{"op":"add_edge","id":"e1","source":"n1","target":"n2","edgeKind":"sync_call","label":"calls"}]}}.';
 
 export interface McpToolSpec {
   name: string;

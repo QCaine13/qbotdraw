@@ -84,7 +84,14 @@ describe('MCP tools/list schemas', () => {
     expect(proposeMode.default).toBe('draft');
     expect(apply.description).toContain('add_node');
     expect(apply.description).toContain('add_page');
+    expect(apply.description).toContain('human_lane');
+    expect(apply.description).toContain('autonomy_zone');
+    expect(apply.description).toContain('"patchId"');
+    expect(apply.description).toContain('"position"');
+    expect(apply.description).toContain('"size"');
     expect(propose.description).toContain('accept_proposal');
+    expect(propose.description).toContain('human_lane');
+    expect(propose.description).toContain('"patchId"');
     const reject = tools.find((t) => t.name === 'reject_proposal')!;
     expect(Object.keys(reject.inputSchema.properties as object)).not.toContain('targetLayerId');
   });
