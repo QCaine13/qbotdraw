@@ -349,4 +349,52 @@ describe('LlmRouter (OpenAI-compat, Anthropic, Parallel Review, Resilience & Red
       expect(String(err)).not.toContain(secret);
     }
   });
+
+  it('passes structured review prompt to external targets and emits onResult incrementally', async () => {
+    const router = new LlmRouter({});
+    const store = new CanvasStore();
+    const seenPrompts: string[] = [];
+    const incrementalAgents: string[] = [];
+
+    const results = await router.runParallelReview({
+      requestId: 'rev-ext-1',
+      targets: [
+        { provider: 'cli', cliId: 'claude', label: 'Claude Code (本机)' },
+        { provider: 'cli', cliId: 'agy', label: 'Antigravity (本机)' },
+      ],
+      snapshot: store.getSnapshot(),
+      contextMode: 'page',
+      onResult: (item) => incrementalAgents.push(`${item.agent}:${item.status}:${item.noteCount}`),
+      runExternalTarget: async (target, prompt) => {
+        seenPrompts.push(prompt);
+        if (target.cliId === 'agy') {
+          throw new Error('agy timed out');
+        }
+        return JSON.stringify({
+          summary: 'Checked gateway SPOF',
+          notes: [{ body: 'Add redundant gateway instance', severity: 'warning' }],
+        });
+      },
+    });
+
+    expect(seenPrompts).toHaveLength(2);
+    for (const p of seenPrompts) {
+      expect(p).toContain('"notes"');
+    }
+    expect(incrementalAgents).toEqual(['Claude Code (本机):done:1']);
+    expect(results).toEqual([
+      expect.objectContaining({
+        agent: 'Claude Code (本机)',
+        status: 'done',
+        noteCount: 1,
+        summary: 'Checked gateway SPOF',
+      }),
+      expect.objectContaining({
+        agent: 'Antigravity (本机)',
+        status: 'error',
+        noteCount: 0,
+        error: 'agy timed out',
+      }),
+    ]);
+  });
 });

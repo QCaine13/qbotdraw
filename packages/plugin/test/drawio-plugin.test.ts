@@ -906,4 +906,38 @@ describe('Draw.io native HITL palette and drag-drop', () => {
     win.dispatchMessage(message, 'http://127.0.0.1:17734');
     expect(plugin.getActiveHighlightIds().nodeIds).toEqual([]);
   });
+
+  it('pushes updated pageId on Draw.io editor pageSelected event and cleans up on dispose', () => {
+    const mock = createMockDrawioUi();
+    const win = createMockHostWindow();
+    const editorListeners = new Set<(sender: unknown, evt: unknown) => void>();
+    mock.ui.editor.addListener = (_eventName, fn) => {
+      editorListeners.add(fn);
+    };
+    mock.ui.editor.removeListener = (fn) => {
+      editorListeners.delete(fn);
+    };
+    let currentPageId = 'page-1';
+    mock.ui.currentPage = { getId: () => currentPageId };
+
+    const plugin = installQbotDrawPlugin(mock.ui, {
+      hostWindow: win.hostWindow,
+      enableDirectWs: false,
+    });
+    expect(win.parentPosts.at(-1)?.message).toEqual({
+      type: 'qbotdraw:plugin_ready',
+      pageId: 'page-1',
+    });
+
+    currentPageId = 'page-2';
+    for (const fn of editorListeners) fn(mock.ui.editor, {});
+    expect(win.parentPosts.at(-1)?.message).toEqual({
+      type: 'qbotdraw:selection_changed',
+      pageId: 'page-2',
+      selectedIds: [],
+    });
+
+    plugin.dispose();
+    expect(editorListeners.size).toBe(0);
+  });
 });

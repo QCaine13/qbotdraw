@@ -816,6 +816,7 @@ export class LlmRouter {
     /** Active user settings (theme, custom presets, prompt appendix). */
     settings?: QbotdrawSettings;
     onProgress?: (event: ReviewProgressEvent) => void;
+    onResult?: (item: ParallelReviewItemResult) => void;
     runExternalTarget?: (
       target: AgentTarget,
       prompt: string,
@@ -872,10 +873,9 @@ export class LlmRouter {
               userPrompt,
             );
           } else if (options.runExternalTarget) {
-            const addendum = buildSettingsPromptAddendum(options.settings);
             rawText = await options.runExternalTarget(
               target,
-              addendum ? `${focus}\n\n${addendum}` : focus,
+              `${focus}\n\n${buildReviewPrompt(options.settings)}`,
               contextText,
             );
           } else {
@@ -883,15 +883,7 @@ export class LlmRouter {
           }
 
           const parsed = parseReviewOrFallback(rawText, label, activePageId, fallbackTargetId);
-          options.onProgress?.({
-            requestId: options.requestId,
-            agent: label,
-            status: 'done',
-            layerId: parsed.layerId,
-            noteCount: parsed.noteCount,
-            summary: parsed.summary,
-          });
-          return {
+          const doneResult: ParallelReviewItemResult = {
             target,
             agent: label,
             status: 'done',
@@ -900,6 +892,16 @@ export class LlmRouter {
             noteCount: parsed.noteCount,
             layerId: parsed.layerId,
           };
+          options.onResult?.(doneResult);
+          options.onProgress?.({
+            requestId: options.requestId,
+            agent: label,
+            status: 'done',
+            layerId: parsed.layerId,
+            noteCount: parsed.noteCount,
+            summary: parsed.summary,
+          });
+          return doneResult;
         } catch (err) {
           const message = sanitizeErrorMessage(err, this.getSecrets());
           options.onProgress?.({

@@ -178,6 +178,8 @@ export interface DrawioEditorLike {
   setGraphXml?: (node: Element | string) => void;
   /** Draw.io `Editor.prototype.exportToCanvas(callback, width, imageCache, background, error, limitHeight, ignoreSelection, scale, transparentBackground, addShadow, converter, graph, border)`. */
   exportToCanvas?: (...args: unknown[]) => void;
+  addListener?: (eventName: string, fn: (sender: unknown, evt: unknown) => void) => void;
+  removeListener?: (fn: (sender: unknown, evt: unknown) => void) => void;
 }
 
 export interface DrawioUiLike {
@@ -2041,11 +2043,18 @@ export function installQbotDrawPlugin(
     }
   }
 
-  // 1. Real-time selection listener
+  // 1. Real-time selection & page-tab switch listeners
   const onSelectionChange = () => {
     pushSelectionNow();
   };
   graph.getSelectionModel().addListener(mxEventRef.CHANGE, onSelectionChange);
+
+  const onPageSelected = () => {
+    pushSelectionNow();
+    syncHumanOverlaysNow();
+  };
+  ui.editor.addListener?.('pageSelected', onPageSelected);
+  ui.addListener?.('pageSelected', onPageSelected);
 
   // 2. Draw.io `embedLoaded` event (v32.7.4+ #5837) — re-sync selection, overlays & highlights
   const onEmbedLoaded = () => {
@@ -2179,6 +2188,8 @@ export function installQbotDrawPlugin(
       graph.container?.removeEventListener?.('scroll', onContainerScroll);
       overlayRoot?.remove();
       styleTag?.remove();
+      ui.editor.removeListener?.(onPageSelected);
+      ui.removeListener?.(onPageSelected);
       ui.removeListener?.(onEmbedLoaded);
       hostWindow?.removeEventListener('message', onWindowMessage);
       wsClient?.disconnect();

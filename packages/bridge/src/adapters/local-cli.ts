@@ -352,7 +352,15 @@ export const LOCAL_CLI_SPECS: readonly LocalCliSpec[] = [
     buildInvocation: (prompt, model) => {
       const m = sanitizeModelArg(model);
       return {
-        args: [...(m ? ['--model', m] : []), '-p', prompt],
+        args: [
+          ...(m ? ['--model', m] : []),
+          '--permission-mode',
+          'plan',
+          '--output-format',
+          'plain',
+          '-p',
+          prompt,
+        ],
       };
     },
   },

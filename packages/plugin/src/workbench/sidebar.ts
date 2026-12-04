@@ -1965,17 +1965,21 @@ export function mountWorkbenchSidebar(
 
     if (multiAgentGrid) {
       const checkedSet = new Set(state.multiReviewAgentIds);
-      multiAgentGrid.innerHTML = state.providers
-        .map(
-          (p) => {
-            const label = p.id === 'acp' && p.label === 'ACP Agent' ? 'ACP 代理' : p.label;
-            return `
-          <label class="agent-check-item">
-            <input type="checkbox" data-review-agent="${escapeHtml(p.id)}" ${checkedSet.has(p.id) ? 'checked' : ''} />
-            <span>${escapeHtml(label)}</span>
+      const sortedProviders = [...state.providers].sort(
+        (a, b) => Number(b.available) - Number(a.available),
+      );
+      multiAgentGrid.innerHTML = sortedProviders
+        .map((p) => {
+          const label = p.id === 'acp' && p.label === 'ACP Agent' ? 'ACP 代理' : p.label;
+          const checked = p.available && checkedSet.has(p.id);
+          const itemClass = p.available ? 'agent-check-item' : 'agent-check-item unavailable';
+          const reasonTitle = !p.available && p.reason ? ` title="${escapeHtml(p.reason)}"` : '';
+          return `
+          <label class="${itemClass}"${reasonTitle}>
+            <input type="checkbox" data-review-agent="${escapeHtml(p.id)}" ${checked ? 'checked' : ''} ${p.available ? '' : 'disabled'} />
+            <span>${escapeHtml(label)}</span>${p.available ? '' : '<small class="agent-unavailable-tag">未就绪</small>'}
           </label>`;
-          },
-        )
+        })
         .join('');
       multiAgentGrid.querySelectorAll<HTMLInputElement>('[data-review-agent]').forEach((cb) => {
         cb.addEventListener('change', () => {
@@ -1985,26 +1989,41 @@ export function mountWorkbenchSidebar(
       });
     }
 
+    if (runReviewBtn) {
+      runReviewBtn.disabled = state.reviewRunning;
+      runReviewBtn.textContent = state.reviewRunning ? '评审中…' : '开始评审';
+    }
+
     if (reviewProgressList) {
       const statusLabel = (s: string): string =>
         s === 'queued'
           ? '排队中'
           : s === 'running'
             ? '评审中…'
-            : s === 'completed'
+            : s === 'done' || s === 'completed'
               ? '已完成'
               : s === 'error'
                 ? '失败'
                 : s;
       const entries = Object.values(state.reviewProgress);
       reviewProgressList.innerHTML = entries
-        .map(
-          (ev) => `
-          <div class="item-row">
-            <span>${escapeHtml(ev.agent)}</span>
-            <span class="muted-text">${escapeHtml(statusLabel(ev.status))}${ev.noteCount !== undefined ? `（${ev.noteCount} 条）` : ''}</span>
-          </div>`,
-        )
+        .map((ev) => {
+          const detail =
+            ev.status === 'error'
+              ? `<div class="review-progress-error">${escapeHtml(ev.error ?? '执行失败')}</div>`
+              : ev.summary
+                ? `<div class="review-progress-detail">${escapeHtml(ev.summary)}</div>`
+                : '';
+          const noteSuffix = ev.noteCount !== undefined ? `（${ev.noteCount} 条）` : '';
+          return `
+          <div class="review-progress-item" data-review-status="${escapeHtml(ev.status)}">
+            <div class="review-progress-head">
+              <span>${escapeHtml(ev.agent)}</span>
+              <span class="muted-text">${escapeHtml(statusLabel(ev.status))}${noteSuffix}</span>
+            </div>
+            ${detail}
+          </div>`;
+        })
         .join('');
     }
 

@@ -1173,4 +1173,115 @@ describe('WorkbenchStateController & BridgeWsClient', () => {
     controller.destroy();
     wsClient.disconnect();
   });
+
+  it('switches activePageId on setSelectionFromCanvas, filters unavailable multi-review agents, avoids model leakage, and surfaces review progress + errors', async () => {
+    const mockWs = new MockWebSocket();
+    const wsClient = new BridgeWsClient({
+      url: 'ws://127.0.0.1:17734/ws',
+      clientId: 'test-review',
+      frontendMode: 'embed-workbench',
+      autoReconnect: false,
+      createWebSocket: () => mockWs,
+    });
+
+    const multiPageXml = applyGraphPatchToXml(createEmptyMxFileXml('Page-1', 'page-1'), {
+      schemaVersion: '1.0',
+      patchId: 'add-p2',
+      mode: 'direct',
+      ops: [{ op: 'add_page', id: 'page-2', name: '毛利模型' }],
+    }).xml;
+
+    const controller = new WorkbenchStateController({
+      initialXml: multiPageXml,
+      wsClient,
+      canvasBridge: {
+        loadXml: vi.fn(),
+        requestXml: async () => multiPageXml,
+      },
+    });
+
+    wsClient.connect();
+    mockWs.serverOpen();
+    mockWs.serverSend(
+      makeRpcResult(mockWs.sent[0]!.id as number, {
+        protocolVersion: PROTOCOL_VERSION,
+        bridgeVersion: '0.1.0',
+        sessionId: 'sess-rev',
+        providers: [
+          { id: 'cli:claude', provider: 'cli', vendor: 'claude', label: 'Claude Code (本机)', models: ['sonnet'], available: true },
+          { id: 'cli:agy', provider: 'cli', vendor: 'agy', label: 'Antigravity (本机)', models: ['gemini-3'], available: true },
+          { id: 'cli:kimi', provider: 'cli', vendor: 'kimi', label: 'Kimi Code (本机)', models: [], available: false, reason: '未安装' },
+        ],
+      }),
+    );
+    await flushMicrotasks();
+
+    // Unavailable cli:kimi must be filtered out of default multiReviewAgentIds
+    expect(controller.getState().multiReviewAgentIds).toEqual(['cli:claude', 'cli:agy']);
+    controller.toggleMultiReviewAgent('cli:kimi');
+    expect(controller.getState().multiReviewAgentIds).toEqual(['cli:claude', 'cli:agy']);
+
+    // selectedModel on claude must not leak to agy target
+    controller.setSelectedAgent('cli:claude');
+    controller.setSelectedModel('opus');
+    expect(controller.buildAgentTarget('cli:claude').model).toBe('opus');
+    expect(controller.buildAgentTarget('cli:agy').model).toBeUndefined();
+
+    // Switching page inside Draw.io switches activePageId and notifies Bridge even when selection stays empty
+    const switched = controller.setSelectionFromCanvas([], 'page-2');
+    expect(switched).toBe(true);
+    expect(controller.getState().activePageId).toBe('page-2');
+    const pageSelMsg = mockWs.sent.filter((m) => m.method === RPC_METHODS.CANVAS_SELECTION_CHANGED).pop();
+    expect(pageSelMsg?.params).toMatchObject({ pageId: 'page-2', selectedIds: [] });
+
+    const requestSpy = vi.spyOn(wsClient, 'request');
+    const reviewPromise = controller.runParallelReview('检查权限边界');
+    await flushMicrotasks();
+    expect(controller.getState().reviewRunning).toBe(true);
+    expect(requestSpy).toHaveBeenCalledWith(
+      RPC_METHODS.REVIEW_RUN_MULTI,
+      expect.objectContaining({ pageId: 'page-2' }),
+      210_000,
+    );
+
+    const revReq = mockWs.sent.find((m) => m.method === RPC_METHODS.REVIEW_RUN_MULTI)!;
+    mockWs.serverSend(
+      makeRpcResult(revReq.id as number, {
+        requestId: (revReq.params as { requestId: string }).requestId,
+        results: [
+          {
+            agent: 'Claude Code (本机)',
+            status: 'done',
+            layerId: 'layer-review-claude-code',
+            noteCount: 2,
+            summary: '需要补充异常回滚',
+          },
+          {
+            agent: 'Antigravity (本机)',
+            status: 'error',
+            noteCount: 0,
+            error: '超时 180s',
+          },
+        ],
+      }),
+    );
+    await reviewPromise;
+
+    expect(controller.getState().reviewRunning).toBe(false);
+    expect(controller.getState().reviewProgress['Claude Code (本机)']).toMatchObject({
+      status: 'done',
+      noteCount: 2,
+      summary: '需要补充异常回滚',
+    });
+    expect(controller.getState().reviewProgress['Antigravity (本机)']).toMatchObject({
+      status: 'error',
+      error: '超时 180s',
+    });
+    expect(controller.getState().chatMessages.at(-1)?.text).toContain('毛利模型');
+    expect(controller.getState().chatMessages.at(-1)?.text).toContain('需要补充异常回滚');
+    expect(controller.getState().chatMessages.at(-1)?.text).toContain('超时 180s');
+
+    controller.destroy();
+    wsClient.disconnect();
+  });
 });

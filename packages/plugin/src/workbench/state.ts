@@ -95,6 +95,8 @@ export interface ChatMessageEntry {
   timestamp: number;
 }
 
+const AI_RPC_TIMEOUT_MS = 210_000;
+
 export interface WorkbenchState {
   connectionStatus: ConnectionStatus;
   connectionDetail?: string;
@@ -119,6 +121,7 @@ export interface WorkbenchState {
   contextMode: ContextMode;
   reviewLayers: ReviewLayerSummary[];
   humanAnnotations: HumanAnnotationSummary[];
+  reviewRunning: boolean;
   reviewProgress: Record<string, ReviewProgressEvent>;
   pendingProposals: DraftProposalGroup[];
   inspectedProposalId: string | null;
@@ -305,6 +308,7 @@ export class WorkbenchStateController {
       contextMode: 'selection',
       reviewLayers: listReviewLayers(initialSnapshot, activePageId),
       humanAnnotations: this.listAnnotationsAndRemember(initialSnapshot, activePageId),
+      reviewRunning: false,
       reviewProgress: {},
       pendingProposals: listPendingProposals(initialSnapshot, activePageId),
       inspectedProposalId: null,
@@ -1111,6 +1115,8 @@ export class WorkbenchStateController {
   }
 
   toggleMultiReviewAgent(agentId: string): void {
+    const provider = this.state.providers.find((p) => p.id === agentId);
+    if (provider && !provider.available) return;
     const current = new Set(this.state.multiReviewAgentIds);
     if (current.has(agentId)) {
       if (current.size > 1) current.delete(agentId);
@@ -1137,7 +1143,8 @@ export class WorkbenchStateController {
       info.provider === 'cli'
         ? (info.vendor ?? info.id.replace(/^cli:/, ''))
         : undefined;
-    const explicitModel = this.state.selectedModel.trim() || undefined;
+    const explicitModel =
+      agentId === this.state.selectedAgentId ? (this.state.selectedModel.trim() || undefined) : undefined;
     const resolvedModel =
       explicitModel ??
       (info.provider !== 'qbot' && info.provider !== 'cli' ? info.models[0] : undefined);
@@ -1278,10 +1285,20 @@ export class WorkbenchStateController {
    * (e.g. mirrored from another frontend) and must not be re-broadcast, or two
    * connected Workbenches bounce it between each other forever.
    */
-  setSelectionFromCanvas(selectedIds: string[]): boolean {
+  setSelectionFromCanvas(selectedIds: string[], pageId?: string): boolean {
+    const pageSwitched =
+      typeof pageId === 'string' &&
+      pageId.length > 0 &&
+      pageId !== this.state.activePageId &&
+      Boolean(this.state.snapshot?.pages.some((p) => p.id === pageId));
+    if (pageSwitched && pageId) {
+      this.setActivePage(pageId);
+    }
     const deduped = Array.from(new Set(selectedIds));
     const current = this.state.selectedIds;
-    if (deduped.length === current.length && deduped.every((id) => current.includes(id))) {
+    const selectionUnchanged =
+      deduped.length === current.length && deduped.every((id) => current.includes(id));
+    if (!pageSwitched && selectionUnchanged) {
       return false;
     }
     this.setSelection(deduped, { notifyBridge: true, pushToCanvas: false });
@@ -1723,20 +1740,24 @@ export class WorkbenchStateController {
     });
 
     const annotationIds = options?.annotationIds?.filter((id) => id.length > 0) ?? [];
-    await this.wsClient.request(RPC_METHODS.CHAT_SEND, {
-      requestId,
-      prompt: trimmed,
-      target,
-      contextMode: this.state.contextMode,
-      mode: explicitMode ?? 'auto',
-      pageId: this.state.activePageId,
-      selectedIds: options?.selectedIds ?? this.state.selectedIds,
-      xml: this.state.xml,
-      ...(options?.annotationId ? { annotationId: options.annotationId } : {}),
-      ...(annotationIds.length > 0 ? { annotationIds } : {}),
-      ...(this.state.activeThreadId ? { threadId: this.state.activeThreadId } : {}),
-      ...(history.length > 0 ? { history } : {}),
-    });
+    await this.wsClient.request(
+      RPC_METHODS.CHAT_SEND,
+      {
+        requestId,
+        prompt: trimmed,
+        target,
+        contextMode: this.state.contextMode,
+        mode: explicitMode ?? 'auto',
+        pageId: this.state.activePageId,
+        selectedIds: options?.selectedIds ?? this.state.selectedIds,
+        xml: this.state.xml,
+        ...(options?.annotationId ? { annotationId: options.annotationId } : {}),
+        ...(annotationIds.length > 0 ? { annotationIds } : {}),
+        ...(this.state.activeThreadId ? { threadId: this.state.activeThreadId } : {}),
+        ...(history.length > 0 ? { history } : {}),
+      },
+      AI_RPC_TIMEOUT_MS,
+    );
 
     return { requestId, delivered: true };
   }
@@ -1986,8 +2007,24 @@ export class WorkbenchStateController {
 
   async runParallelReview(focusPrompt?: string): Promise<string> {
     const requestId = makeId('rev');
-    const targets = this.state.multiReviewAgentIds.map((id) => this.buildAgentTarget(id));
+    if (this.state.reviewRunning) return requestId;
 
+    if (!this.wsClient?.isConnected()) {
+      this.setBannerNotice('请先连接 Bridge 再发起并行评审');
+      return requestId;
+    }
+
+    const usingLiveProviders = this.state.providers !== DEFAULT_FALLBACK_PROVIDERS;
+    const providerMap = new Map(this.state.providers.map((p) => [p.id, p]));
+    const activeIds = usingLiveProviders
+      ? this.state.multiReviewAgentIds.filter((id) => providerMap.get(id)?.available === true)
+      : this.state.multiReviewAgentIds;
+    if (activeIds.length === 0) {
+      this.setBannerNotice('请至少勾选 1 个本机已安装/已配置的可用 Agent');
+      return requestId;
+    }
+
+    const targets = activeIds.map((id) => this.buildAgentTarget(id));
     const initialProgress: Record<string, ReviewProgressEvent> = {};
     for (const t of targets) {
       const label = t.label ?? t.vendor ?? t.provider;
@@ -1997,21 +2034,104 @@ export class WorkbenchStateController {
         status: 'queued',
       };
     }
-    this.patchState({ reviewProgress: initialProgress });
 
-    if (!this.wsClient?.isConnected()) {
-      this.setBannerNotice('请先连接 Bridge 再发起并行评审');
-      return requestId;
-    }
-
-    await this.wsClient.request(RPC_METHODS.REVIEW_RUN_MULTI, {
-      requestId,
-      targets,
-      contextMode: this.state.contextMode,
-      ...(focusPrompt?.trim() ? { focusPrompt: focusPrompt.trim() } : {}),
-      pageId: this.state.activePageId,
-      selectedIds: this.state.selectedIds,
+    const activePageName =
+      getActivePage(this.state.snapshot, this.state.activePageId)?.name ?? this.state.activePageId;
+    this.patchState({
+      reviewRunning: true,
+      reviewProgress: initialProgress,
+      bannerNotice: `正在对「${activePageName}」发起 ${targets.length} 个 Agent 并行评审…`,
     });
+
+    try {
+      if (this.canvasBridge?.requestXml) {
+        await this.syncLatestCanvasFromEmbed();
+      }
+
+      const res = await this.wsClient.request<{
+        requestId?: string;
+        results?: Array<{
+          agent: string;
+          status: 'done' | 'error';
+          layerId?: string;
+          noteCount?: number;
+          summary?: string;
+          error?: string;
+        }>;
+      }>(
+        RPC_METHODS.REVIEW_RUN_MULTI,
+        {
+          requestId,
+          targets,
+          contextMode: this.state.contextMode,
+          ...(focusPrompt?.trim() ? { focusPrompt: focusPrompt.trim() } : {}),
+          pageId: this.state.activePageId,
+          selectedIds: this.state.selectedIds,
+        },
+        AI_RPC_TIMEOUT_MS,
+      );
+
+      const items = Array.isArray(res?.results) ? res.results : [];
+      if (items.length > 0) {
+        const merged = { ...this.state.reviewProgress };
+        for (const item of items) {
+          merged[item.agent] = {
+            requestId,
+            agent: item.agent,
+            status: item.status,
+            ...(item.layerId ? { layerId: item.layerId } : {}),
+            ...(item.noteCount !== undefined ? { noteCount: item.noteCount } : {}),
+            ...(item.summary ? { summary: item.summary } : {}),
+            ...(item.error ? { error: item.error } : {}),
+          };
+        }
+        const okItems = items.filter((item) => item.status === 'done');
+        const errItems = items.filter((item) => item.status === 'error');
+        const summaryLines = items.map((item) =>
+          item.status === 'done'
+            ? `- **${item.agent}**：已完成（${item.noteCount ?? 0} 条评审）${item.summary ? ` — ${item.summary}` : ''}`
+            : `- **${item.agent}**：失败 — ${item.error ?? '未知错误'}`,
+        );
+        this.appendChatMessage({
+          id: makeId('msg'),
+          requestId,
+          role: errItems.length === items.length ? 'error' : 'assistant',
+          agent: '多 Agent 评审',
+          text: `针对「${activePageName}」(${this.state.activePageId}) 的评审结果（成功 ${okItems.length} / 失败 ${errItems.length}）：\n${summaryLines.join('\n')}`,
+          timestamp: Date.now(),
+        });
+        this.patchState({
+          reviewProgress: merged,
+          bannerNotice:
+            errItems.length > 0
+              ? `评审完成（${activePageName}）：${okItems.length} 成功，${errItems.length} 失败`
+              : `评审完成（${activePageName}）：${okItems.length} 个 Agent 已写入评审图层`,
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '并行评审执行失败';
+      const failed = { ...this.state.reviewProgress };
+      for (const [key, ev] of Object.entries(failed)) {
+        if (ev.status === 'queued' || ev.status === 'running') {
+          failed[key] = { ...ev, status: 'error', error: msg };
+        }
+      }
+      this.appendChatMessage({
+        id: makeId('msg'),
+        requestId,
+        role: 'error',
+        agent: '多 Agent 评审',
+        text: `并行评审失败：${msg}`,
+        timestamp: Date.now(),
+      });
+      this.patchState({
+        reviewProgress: failed,
+        bannerNotice: `并行评审失败：${msg}`,
+      });
+      throw err;
+    } finally {
+      this.patchState({ reviewRunning: false });
+    }
 
     return requestId;
   }
@@ -2056,13 +2176,17 @@ export class WorkbenchStateController {
       return requestId;
     }
 
-    await this.wsClient.request(RPC_METHODS.PAGES_COMPARE, {
-      requestId,
-      target,
-      pageIdA,
-      pageIdB,
-      ...(criteria?.trim() ? { criteria: criteria.trim() } : {}),
-    });
+    await this.wsClient.request(
+      RPC_METHODS.PAGES_COMPARE,
+      {
+        requestId,
+        target,
+        pageIdA,
+        pageIdB,
+        ...(criteria?.trim() ? { criteria: criteria.trim() } : {}),
+      },
+      AI_RPC_TIMEOUT_MS,
+    );
 
     return requestId;
   }
@@ -2082,13 +2206,17 @@ export class WorkbenchStateController {
       return requestId;
     }
 
-    await this.wsClient.request(RPC_METHODS.DRYRUN_START, {
-      requestId,
-      target,
-      ...(resolvedEntry ? { entryNodeId: resolvedEntry } : {}),
-      scenarioPrompt: trimmed,
-      pageId: this.state.activePageId,
-    });
+    await this.wsClient.request(
+      RPC_METHODS.DRYRUN_START,
+      {
+        requestId,
+        target,
+        ...(resolvedEntry ? { entryNodeId: resolvedEntry } : {}),
+        scenarioPrompt: trimmed,
+        pageId: this.state.activePageId,
+      },
+      AI_RPC_TIMEOUT_MS,
+    );
 
     return requestId;
   }
@@ -2580,25 +2708,25 @@ export class WorkbenchStateController {
         : (availableFirst?.id ?? providers[0]?.id ?? this.state.selectedAgentId);
 
     const existingMulti = this.state.multiReviewAgentIds.filter((id) =>
-      providers.some((p) => p.id === id),
+      providers.some((p) => p.id === id && p.available),
     );
+    const availableMulti = providers
+      .filter((p) => p.available)
+      .slice(0, 3)
+      .map((p) => p.id);
     const multiReviewAgentIds =
       existingMulti.length > 0
         ? existingMulti
-        : providers
-            .filter((p) => p.available)
-            .slice(0, 3)
-            .map((p) => p.id);
+        : availableMulti.length > 0
+          ? availableMulti
+          : providers.slice(0, Math.min(3, providers.length)).map((p) => p.id);
 
     const agentChanged = selectedAgentId !== this.state.selectedAgentId;
     this.patchState({
       providers,
       selectedAgentId,
       ...(agentChanged ? { selectedModel: '' } : {}),
-      multiReviewAgentIds:
-        multiReviewAgentIds.length > 0
-          ? multiReviewAgentIds
-          : providers.slice(0, Math.min(3, providers.length)).map((p) => p.id),
+      multiReviewAgentIds,
     });
   }
 

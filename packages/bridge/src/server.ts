@@ -1543,19 +1543,17 @@ export class BridgeServer {
             onProgress: (event: ReviewProgressEvent) => {
               this.broadcastNotification(RPC_METHODS.REVIEW_PROGRESS, event);
             },
+            onResult: (item) => {
+              if (item.status === 'done' && item.patch) {
+                this.applyAgentPatch(item.patch, { highlightCreated: false });
+              }
+            },
             runExternalTarget: (target, focus, contextText) =>
               this.runExternalTargetText(
                 target,
                 `## Live Diagram Context\n${contextText}\n\n## Review Focus\n${focus}`,
               ),
           });
-
-          // Apply each agent's review notes sequentially so revisions stay deterministic
-          for (const item of results) {
-            if (item.status === 'done' && item.patch) {
-              this.applyAgentPatch(item.patch, { highlightCreated: false });
-            }
-          }
 
           replyResult({
             requestId: params.requestId,

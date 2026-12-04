@@ -9,8 +9,10 @@ import {
   RPC_METHODS,
 } from '@qbotdraw/protocol';
 import { createDemoArchitectureXml } from '../src/shared/xml-helpers.js';
+import { EmbedBridgeController } from '../src/workbench/embed-bridge.js';
 import {
   buildSemanticInspectorView,
+  mountWorkbenchSidebar,
   renderOfflineCanvasSvg,
 } from '../src/workbench/sidebar.js';
 import { WorkbenchStateController } from '../src/workbench/state.js';
@@ -303,6 +305,88 @@ describe('offline HITL canvas rendering', () => {
     expect(host.innerHTML).toContain('<g fill="none"');
     expect(host.innerHTML).toContain('&quot; onload=&quot;alert(1)');
     expect(host.innerHTML).not.toContain('#f59e0b" onload="alert(1)');
+    controller.destroy();
+  });
+
+  it('renders disabled unavailable agents, active run button state, and done/error progress items in review panel', () => {
+    const controller = new WorkbenchStateController({ initialXml: createDemoArchitectureXml(), fetchFn: null });
+    const makeEl = () => ({
+      innerHTML: '',
+      textContent: '',
+      disabled: false,
+      title: '',
+      value: '',
+      classList: {
+        toggle: vi.fn(),
+        add: vi.fn(),
+        remove: vi.fn(),
+      },
+      addEventListener: vi.fn(),
+      querySelectorAll: () => [],
+    });
+    const runReviewBtn = makeEl();
+    const multiAgentGrid = makeEl();
+    const reviewProgressList = makeEl();
+    const fakeDoc = {
+      documentElement: { setAttribute: vi.fn() },
+      getElementById: (id: string) =>
+        id === 'btn-run-review'
+          ? runReviewBtn
+          : id === 'multi-agent-grid'
+            ? multiAgentGrid
+            : id === 'review-progress-list'
+              ? reviewProgressList
+              : null,
+      querySelectorAll: () => [],
+    } as unknown as Document;
+
+    const fakeEmbedBridge = {
+      isOfflineFallback: () => false,
+      getPhase: () => 'ready',
+      loadXml: vi.fn(),
+    } as unknown as EmbedBridgeController;
+
+    const cleanup = mountWorkbenchSidebar(fakeDoc, controller, fakeEmbedBridge);
+
+    controller.handleInboundNotification(RPC_METHODS.BRIDGE_STATUS, {
+      connectedClients: 1,
+      activeRevision: 0,
+      mcpConnected: true,
+      providers: [
+        { id: 'cli:kimi', provider: 'cli', vendor: 'kimi', label: 'Kimi Code (本机)', models: [], available: false, reason: '未检测到 kimi 命令' },
+        { id: 'cli:claude', provider: 'cli', vendor: 'claude', label: 'Claude Code (本机)', models: ['sonnet'], available: true },
+      ],
+    });
+
+    expect(multiAgentGrid.innerHTML).toContain('disabled');
+    expect(multiAgentGrid.innerHTML).toContain('未就绪');
+    // Available provider sorted before unavailable one
+    expect(multiAgentGrid.innerHTML.indexOf('Claude Code')).toBeLessThan(
+      multiAgentGrid.innerHTML.indexOf('Kimi Code'),
+    );
+
+    controller.handleInboundNotification(RPC_METHODS.REVIEW_PROGRESS, {
+      requestId: 'rev-ui-1',
+      agent: 'Claude Code (本机)',
+      status: 'done',
+      noteCount: 3,
+      summary: '建议增加审批门超时策略',
+    });
+    controller.handleInboundNotification(RPC_METHODS.REVIEW_PROGRESS, {
+      requestId: 'rev-ui-1',
+      agent: 'Grok CLI (本机)',
+      status: 'error',
+      error: 'CLI exited with code 1',
+    });
+
+    expect(reviewProgressList.innerHTML).toContain('已完成（3 条）');
+    expect(reviewProgressList.innerHTML).toContain('建议增加审批门超时策略');
+    expect(reviewProgressList.innerHTML).toContain('失败');
+    expect(reviewProgressList.innerHTML).toContain('CLI exited with code 1');
+    expect(runReviewBtn.disabled).toBe(false);
+    expect(runReviewBtn.textContent).toBe('开始评审');
+
+    cleanup();
     controller.destroy();
   });
 });
