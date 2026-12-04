@@ -1,6 +1,7 @@
 export * from './config.js';
 export * from './canvas-store.js';
 export * from './thread-store.js';
+export * from './context-store.js';
 export * from './mcp.js';
 export * from './mcp-stdio.js';
 export * from './server.js';

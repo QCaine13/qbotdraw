@@ -5,10 +5,13 @@ import {
   CanvasSnapshotSchema,
   cleanHumanAnnotationLabel,
   CompressedDiagramError,
+  createEmptyDesignContext,
   createEmptyMxFileXml,
+  DesignContextDocumentSchema,
   EmbedPluginMessageSchema,
   extractSelectionContext,
   findUnknownGraphPatchKeys,
+  formatDesignContextForLlm,
   formatSnapshotForLlm,
   formatUnknownGraphPatchKeys,
   GraphPatchSchema,
@@ -443,6 +446,8 @@ describe('WebSocket JSON-RPC schemas & helpers', () => {
     expect(byName.get('add_review_note')?.annotations.readOnlyHint).toBe(false);
     expect(byName.get('accept_proposal')?.annotations.readOnlyHint).toBe(false);
     expect(byName.get('reject_proposal')?.annotations.readOnlyHint).toBe(false);
+    expect(byName.get('get_design_context')?.annotations.readOnlyHint).toBe(true);
+    expect(byName.get('sync_design_context')?.annotations.readOnlyHint).toBe(false);
 
     const embedMsg = EmbedPluginMessageSchema.parse({
       type: 'qbotdraw:selection_changed',
@@ -750,5 +755,62 @@ describe('WebSocket JSON-RPC schemas & helpers', () => {
     expect(hints).toHaveLength(2);
     expect(hints[0]).toContain('use zOrder ("back" | "front")');
     expect(hints[1]).toContain('use zOrder ("back" | "front")');
+  });
+
+  it('formats Shared Design Context for LLMs with document brief, active page notes, and scoped entries', () => {
+    const empty = createEmptyDesignContext();
+    expect(formatDesignContextForLlm(empty, { pageId: 'page-1' })).toBe('');
+
+    const ctx = DesignContextDocumentSchema.parse({
+      schemaVersion: '1.0',
+      documentBrief: '跨境支付风控系统：要求端到端 P99 < 200ms',
+      pageNotes: {
+        'page-1': '本页聚焦核心同步链路',
+        'page-2': '本页仅作灰度对比',
+      },
+      entries: [
+        {
+          id: 'ctx-1',
+          scope: 'document',
+          kind: 'decision',
+          title: '审计异步化',
+          content: '审计日志统一走 Kafka 异步落库',
+          source: 'Gemini',
+          createdAt: 100,
+          updatedAt: 100,
+        },
+        {
+          id: 'ctx-2',
+          scope: 'page',
+          pageId: 'page-1',
+          kind: 'constraint',
+          content: '风控网关禁止直连主库',
+          source: 'user',
+          createdAt: 200,
+          updatedAt: 200,
+        },
+        {
+          id: 'ctx-3',
+          scope: 'page',
+          pageId: 'page-2',
+          kind: 'note',
+          content: '只在 page-2 出现的备注',
+          source: 'Claude',
+          createdAt: 300,
+          updatedAt: 300,
+        },
+      ],
+      updatedAt: 300,
+      updatedBy: 'Gemini',
+    });
+
+    const formatted = formatDesignContextForLlm(ctx, { pageId: 'page-1', pageName: '主链路' });
+    expect(formatted).toContain('## Shared Design Context');
+    expect(formatted).toContain('跨境支付风控系统');
+    expect(formatted).toContain('### Page Notes (主链路 (page-1))');
+    expect(formatted).toContain('本页聚焦核心同步链路');
+    expect(formatted).toContain('[decision · Gemini] 审计异步化: 审计日志统一走 Kafka 异步落库');
+    expect(formatted).toContain('[constraint · user · page=page-1] 风控网关禁止直连主库');
+    expect(formatted).not.toContain('只在 page-2 出现的备注');
   });
 });

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { DesignContextEntryKindSchema, DesignContextScopeSchema } from './context.js';
 import { HumanAnnotationStateSchema } from './ir.js';
 import { GraphPatchOpSchema, GraphPatchSchema } from './patch.js';
 
@@ -66,6 +67,7 @@ export const McpProposePatchInputSchema = z
   .object({
     patch: GraphPatchSchema,
     highlightCreated: z.boolean().default(true).optional(),
+    contextNote: z.string().max(4000).optional(),
   })
   .strict();
 export type McpProposePatchInput = z.infer<typeof McpProposePatchInputSchema>;
@@ -146,6 +148,36 @@ export const McpReplyHumanAnnotationInputSchema = z
   .strict();
 export type McpReplyHumanAnnotationInput = z.infer<typeof McpReplyHumanAnnotationInputSchema>;
 
+export const McpGetDesignContextInputSchema = z
+  .object({
+    pageId: z.string().optional(),
+    includeRecentChat: z.boolean().default(true).optional(),
+    includeReviewNotes: z.boolean().default(true).optional(),
+    maxEntries: z.number().int().min(1).max(50).default(20).optional(),
+  })
+  .strict();
+export type McpGetDesignContextInput = z.infer<typeof McpGetDesignContextInputSchema>;
+
+export const McpSyncDesignContextInputSchema = z
+  .object({
+    source: z.string().min(1).default('external-agent').optional(),
+    documentBrief: z.string().max(12000).optional(),
+    pageId: z.string().optional(),
+    pageNote: z.string().max(8000).optional(),
+    entry: z
+      .object({
+        kind: DesignContextEntryKindSchema.default('note').optional(),
+        scope: DesignContextScopeSchema.optional(),
+        title: z.string().max(200).optional(),
+        content: z.string().min(1).max(8000),
+      })
+      .strict()
+      .optional(),
+    replaceEntries: z.boolean().default(false).optional(),
+  })
+  .strict();
+export type McpSyncDesignContextInput = z.infer<typeof McpSyncDesignContextInputSchema>;
+
 /**
  * GraphPatch ops reserved for the human / the Bridge: `propose_patch` and
  * `apply_patch` reject them so an agent cannot forge or restyle a human
@@ -222,14 +254,14 @@ export const QBOTDRAW_MCP_TOOLS: readonly McpToolSpec[] = [
     name: 'propose_patch',
     title: 'Propose draft graph patch',
     description:
-      `Propose a non-destructive GraphPatch as draft elements (dashed nodes/edges, status=draft). Draft mode is forced and protects confirmed cells from deletion. Required: patch.patchId and patch.ops; always set patch.summary and patch.author. Optional patch.pageId targets a page for ops without their own pageId (default: active page). On add_node / update_node, zOrder ("back" | "front") controls sibling stacking order — use kind: "group" with zOrder: "back" for background partition/zone color blocks. Drafts are grouped by patchId (unless an op sets proposalId); the user or agent accepts/rejects them via accept_proposal / reject_proposal with proposalId = patchId. Allowed ops: ${MCP_AGENT_PATCH_OP_NAMES.join(', ')}. Answer human annotation cards with reply_human_annotation. Unknown keys are rejected. ${HITL_PATCH_GUIDANCE}`,
+      `Propose a non-destructive GraphPatch as draft elements (dashed nodes/edges, status=draft). Draft mode is forced and protects confirmed cells from deletion. Required: patch.patchId and patch.ops; always set patch.summary and patch.author. Optional patch.pageId targets a page for ops without their own pageId (default: active page). Optional top-level contextNote summarizes the design rationale, goals, or constraints from your user conversation and automatically syncs into QbotDraw Shared Design Context. On add_node / update_node, zOrder ("back" | "front") controls sibling stacking order — use kind: "group" with zOrder: "back" for background partition/zone color blocks. Drafts are grouped by patchId (unless an op sets proposalId); the user or agent accepts/rejects them via accept_proposal / reject_proposal with proposalId = patchId. Allowed ops: ${MCP_AGENT_PATCH_OP_NAMES.join(', ')}. Answer human annotation cards with reply_human_annotation. Unknown keys are rejected. ${HITL_PATCH_GUIDANCE}`,
     annotations: { readOnlyHint: false, destructiveHint: false },
   },
   {
     name: 'apply_patch',
     title: 'Apply direct graph patch',
     description:
-      `Apply a GraphPatch directly as confirmed elements. Mode defaults to direct here; draft mode adds dashed proposals and protects confirmed cells from deletion. Required: patch.patchId and patch.ops (each op has an op field: ${MCP_AGENT_PATCH_OP_NAMES.join(', ')}). Answer human annotation cards with reply_human_annotation. Direct deletion or updates of these cards emit a warning. Optional patch.pageId targets a page for ops without their own pageId (default: active page). On add_node / update_node, zOrder ("back" | "front") controls sibling stacking order — use kind: "group" with zOrder: "back" for background partition/zone color blocks. Unknown keys are rejected. ${HITL_PATCH_GUIDANCE}`,
+      `Apply a GraphPatch directly as confirmed elements. Mode defaults to direct here; draft mode adds dashed proposals and protects confirmed cells from deletion. Required: patch.patchId and patch.ops (each op has an op field: ${MCP_AGENT_PATCH_OP_NAMES.join(', ')}). Optional top-level contextNote summarizes the design rationale, goals, or constraints from your user conversation and automatically syncs into QbotDraw Shared Design Context. Answer human annotation cards with reply_human_annotation. Direct deletion or updates of these cards emit a warning. Optional patch.pageId targets a page for ops without their own pageId (default: active page). On add_node / update_node, zOrder ("back" | "front") controls sibling stacking order — use kind: "group" with zOrder: "back" for background partition/zone color blocks. Unknown keys are rejected. ${HITL_PATCH_GUIDANCE}`,
     annotations: { readOnlyHint: false, destructiveHint: true },
   },
   {
@@ -273,6 +305,20 @@ export const QBOTDRAW_MCP_TOOLS: readonly McpToolSpec[] = [
     description:
       'Highlight existing nodes and edges on the live canvas for a Dry-Run walkthrough step (replaces the previous highlight). Ids that do not exist on the page are reported in missingIds and skipped; stepIndex is 0-based and should be < totalSteps. Call with no nodeIds/edgeIds to clear the current highlight.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+  },
+  {
+    name: 'get_design_context',
+    title: 'Read shared design context',
+    description:
+      'Read Shared Design Context (documentBrief, pageNotes, synced entries) plus recent QbotDraw in-app chat highlights and review notes for the active or specified page so external agents stay aligned with in-app discussions and Multi-Agent Reviews.',
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  },
+  {
+    name: 'sync_design_context',
+    title: 'Sync shared design context',
+    description:
+      'Write or append business background, goals, constraints, and agreed decisions from your conversation with the user into QbotDraw Shared Design Context so in-app chat and Multi-Agent Review experts see the full context instead of guessing from the diagram alone.',
+    annotations: { readOnlyHint: false, destructiveHint: false },
   },
 ] as const;
 

@@ -1284,4 +1284,158 @@ describe('WorkbenchStateController & BridgeWsClient', () => {
     controller.destroy();
     wsClient.disconnect();
   });
+
+  it('hydrates designContext from welcome, reacts to context.updated, and supports REST CRUD', async () => {
+    const mockWs = new MockWebSocket();
+    const fetchCalls: Array<{ url: string; method: string; body?: string }> = [];
+    const fetchMock: typeof fetch = (async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method ?? 'GET';
+      const body = typeof init?.body === 'string' ? init.body : undefined;
+      fetchCalls.push({ url, method, body });
+
+      if (method === 'PUT' && url.endsWith('/api/context')) {
+        const parsed = JSON.parse(body ?? '{}') as { documentBrief?: string; pageNote?: string; pageId?: string };
+        return new Response(
+          JSON.stringify({
+            context: {
+              schemaVersion: '1.0',
+              documentBrief: parsed.documentBrief ?? '',
+              pageNotes: parsed.pageId && parsed.pageNote ? { [parsed.pageId]: parsed.pageNote } : {},
+              entries: [
+                {
+                  id: 'ctx-saved-1',
+                  scope: 'document',
+                  kind: 'decision',
+                  content: '已确认采用双活网关',
+                  source: 'user',
+                  createdAt: 1000,
+                  updatedAt: 1000,
+                },
+              ],
+              updatedAt: 1000,
+              updatedBy: 'user',
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (method === 'DELETE' && url.includes('/api/context/entries/')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            context: {
+              schemaVersion: '1.0',
+              documentBrief: '核心目标：低延迟',
+              pageNotes: {},
+              entries: [],
+              updatedAt: 2000,
+              updatedBy: 'user',
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (method === 'DELETE' && url.endsWith('/api/context')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            context: {
+              schemaVersion: '1.0',
+              documentBrief: '',
+              pageNotes: {},
+              entries: [],
+              updatedAt: 3000,
+              updatedBy: 'user',
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    const wsClient = new BridgeWsClient({
+      url: 'ws://127.0.0.1:17734/ws',
+      clientId: 'test-ctx',
+      frontendMode: 'embed-workbench',
+      autoReconnect: false,
+      createWebSocket: () => mockWs,
+    });
+    const controller = new WorkbenchStateController({ wsClient, fetchFn: fetchMock });
+    wsClient.connect();
+    mockWs.serverOpen();
+
+    const helloReq = mockWs.sent.find((m) => m.method === RPC_METHODS.HELLO)!;
+    mockWs.serverSend(
+      makeRpcResult(helloReq.id as number, {
+        protocolVersion: '1.0',
+        bridgeVersion: '0.1.0',
+        sessionId: 'sess-ctx',
+        providers: [],
+        designContext: {
+          schemaVersion: '1.0',
+          documentBrief: '初始背景：支付清结算系统',
+          pageNotes: { 'page-1': 'P99 < 120ms' },
+          entries: [],
+          updatedAt: 500,
+          updatedBy: 'Gemini',
+        },
+      }),
+    );
+    await flushMicrotasks();
+
+    expect(controller.getState().designContext.documentBrief).toBe('初始背景：支付清结算系统');
+    expect(controller.getState().designContext.pageNotes['page-1']).toBe('P99 < 120ms');
+
+    // Inbound context.updated from external agent sets banner notice
+    mockWs.serverSend(
+      makeRpcNotification(RPC_METHODS.DESIGN_CONTEXT_UPDATED, {
+        context: {
+          schemaVersion: '1.0',
+          documentBrief: '初始背景：支付清结算系统',
+          pageNotes: { 'page-1': 'P99 < 120ms' },
+          entries: [
+            {
+              id: 'ctx-g1',
+              scope: 'document',
+              kind: 'constraint',
+              title: '幂等要求',
+              content: '所有支付回调必须幂等',
+              source: 'Gemini',
+              createdAt: 600,
+              updatedAt: 600,
+            },
+          ],
+          updatedAt: 600,
+          updatedBy: 'Gemini',
+        },
+      }),
+    );
+    expect(controller.getState().designContext.entries).toHaveLength(1);
+    expect(controller.getState().bannerNotice).toContain('Gemini');
+
+    // Save, delete entry, clear
+    const saved = await controller.saveDesignContext({
+      documentBrief: '核心目标：低延迟',
+      pageId: 'page-1',
+      pageNote: '注意限流',
+    });
+    expect(saved.documentBrief).toBe('核心目标：低延迟');
+    expect(controller.getState().designContext.entries).toHaveLength(1);
+
+    const afterDelete = await controller.deleteDesignContextEntry('ctx-saved-1');
+    expect(afterDelete.entries).toHaveLength(0);
+
+    const afterClear = await controller.clearDesignContext();
+    expect(afterClear.documentBrief).toBe('');
+    expect(fetchCalls.map((c) => `${c.method}:${c.url.split('/api')[1]}`)).toEqual([
+      'PUT:/context',
+      'DELETE:/context/entries/ctx-saved-1',
+      'DELETE:/context',
+    ]);
+
+    controller.destroy();
+    wsClient.disconnect();
+  });
 });

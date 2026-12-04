@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { DesignContextDocumentSchema } from './context.js';
 import { CanvasSnapshotSchema, SelectionContextSchema } from './ir.js';
 import { GraphPatchSchema } from './patch.js';
 import { ChatActionModeSchema, QbotdrawSettingsSchema } from './settings.js';
@@ -186,6 +187,7 @@ export const WelcomeResultSchema = z.object({
   activeCanvas: WelcomeCanvasStateSchema.optional(),
   threads: z.array(ChatThreadSummarySchema).optional(),
   activeThread: ChatThreadSchema.optional(),
+  designContext: DesignContextDocumentSchema.optional(),
 });
 export type WelcomeResult = z.infer<typeof WelcomeResultSchema>;
 
@@ -444,6 +446,9 @@ export type BridgeStatusEvent = z.infer<typeof BridgeStatusEventSchema>;
 export const SettingsUpdatedEventSchema = z.object({ settings: QbotdrawSettingsSchema });
 export type SettingsUpdatedEvent = z.infer<typeof SettingsUpdatedEventSchema>;
 
+export const DesignContextUpdatedEventSchema = z.object({ context: DesignContextDocumentSchema });
+export type DesignContextUpdatedEvent = z.infer<typeof DesignContextUpdatedEventSchema>;
+
 export const QbotApprovalRequestEventSchema = z.object({
   toolCallId: z.string().min(1),
   conversationId: z.string().min(1),
@@ -499,6 +504,7 @@ export const RPC_METHODS = {
   REVIEW_PROGRESS: 'review.progress',
   BRIDGE_STATUS: 'bridge.status',
   SETTINGS_UPDATED: 'settings.updated',
+  DESIGN_CONTEXT_UPDATED: 'context.updated',
   QBOT_APPROVAL_REQUESTED: 'qbot.approval_requested',
 } as const;
 

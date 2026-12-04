@@ -8,5 +8,6 @@ export * from './rpc.js';
 export * from './mcp.js';
 export * from './json-schema.js';
 export * from './settings.js';
+export * from './context.js';
 export * from './hitl-icons.js';
 export * from './hitl-library.js';

@@ -211,6 +211,8 @@ export function buildUnifiedTurnPrompt(options: {
   agentLabel?: string;
   /** Active user settings (theme, custom presets, prompt appendix). */
   settings?: QbotdrawSettings;
+  /** Shared Design Context formatted Markdown section (from external/user discussions). */
+  designContextText?: string;
 }): UnifiedTurnPromptResult {
   const activePageId = options.pageId ?? options.snapshot.activePageId;
   const selectionContext =
@@ -236,6 +238,10 @@ export function buildUnifiedTurnPrompt(options: {
     sections.push(buildHitlLogicGuide(options.settings));
     const appendix = buildSettingsPromptAppendix(options.settings);
     if (appendix) sections.push(appendix);
+  }
+
+  if (options.designContextText?.trim()) {
+    sections.push(options.designContextText.trim());
   }
 
   sections.push(`## Active Page Context (${activePageId})\n${activeDiagramSummary}`);

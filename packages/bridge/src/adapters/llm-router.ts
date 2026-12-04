@@ -52,6 +52,8 @@ export interface LlmChatRequest {
   onDelta?: (delta: string) => void;
   /** Active user settings (theme, custom presets, prompt appendix). */
   settings?: QbotdrawSettings;
+  /** Shared Design Context formatted Markdown section (from external/user discussions). */
+  designContextText?: string;
 }
 
 export interface LlmChatResult {
@@ -81,6 +83,7 @@ export interface ComparePagesRequest {
   pageIdA: string;
   pageIdB: string;
   criteria?: string;
+  designContextText?: string;
   onDelta?: (delta: string) => void;
 }
 
@@ -178,6 +181,7 @@ const REVIEW_INSTRUCTIONS = `You are reviewing a Draw.io architecture diagram. R
     }
   ]
 }
+If a "Shared Design Context" or "Recent In-App Discussion" section is provided, align your review with its stated business goals, constraints, and agreed decisions — do not contradict explicitly decided premises without strong justification.
 Only reference node IDs that exist in the diagram context.`;
 
 const DRY_RUN_INSTRUCTIONS = `Simulate an execution walkthrough on the Draw.io diagram. Reply with a single JSON object:
@@ -750,7 +754,8 @@ export class LlmRouter {
       systemPrompt = joinPromptSections([systemPrompt, buildSettingsPromptAddendum(req.settings)]);
     }
 
-    const userPrompt = `## Live Diagram Context\n${contextText}\n\n## User Request\n${req.prompt}`;
+    const designSection = req.designContextText?.trim() ? `${req.designContextText.trim()}\n\n` : '';
+    const userPrompt = `${designSection}## Live Diagram Context\n${contextText}\n\n## User Request\n${req.prompt}`;
     const rawText = await this.completeText(profile, model, systemPrompt, userPrompt);
 
     if (rawText && req.onDelta) {
@@ -815,6 +820,10 @@ export class LlmRouter {
     selectedIds?: string[];
     /** Active user settings (theme, custom presets, prompt appendix). */
     settings?: QbotdrawSettings;
+    /** Shared Design Context formatted Markdown section. */
+    designContextText?: string;
+    /** Recent in-app discussion summary Markdown section. */
+    recentChatSummary?: string;
     onProgress?: (event: ReviewProgressEvent) => void;
     onResult?: (item: ParallelReviewItemResult) => void;
     runExternalTarget?: (
@@ -829,6 +838,13 @@ export class LlmRouter {
       options.pageId,
       options.selectedIds,
     );
+    const enrichedContext = [
+      options.designContextText?.trim(),
+      options.recentChatSummary?.trim(),
+      contextText,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
     const fallbackTargetId = selectionContext?.selectedNodeIds[0];
     const focus =
       options.focusPrompt ??
@@ -865,7 +881,7 @@ export class LlmRouter {
           if (target.provider === 'llm') {
             const profile = this.resolveProfile(target.vendor);
             const model = target.model ?? profile.defaultModel;
-            const userPrompt = `## Live Diagram Context\n${contextText}\n\n## Review Focus\n${focus}`;
+            const userPrompt = `## Live Diagram Context\n${enrichedContext}\n\n## Review Focus\n${focus}`;
             rawText = await this.completeText(
               profile,
               model,
@@ -876,7 +892,7 @@ export class LlmRouter {
             rawText = await options.runExternalTarget(
               target,
               `${focus}\n\n${buildReviewPrompt(options.settings)}`,
-              contextText,
+              enrichedContext,
             );
           } else {
             throw new Error(`No runner available for provider "${target.provider}"`);
@@ -944,7 +960,8 @@ export class LlmRouter {
 
     const systemPrompt =
       'You are comparing two architecture diagram options (Page A vs Page B). Produce a clear Markdown trade-off table covering latency, failure isolation, complexity, and a concrete recommendation.';
-    const userPrompt = `## Option A\n${summaryA}\n\n## Option B\n${summaryB}\n\n## Evaluation Criteria\n${req.criteria ?? 'Latency, reliability, operational complexity, and maintainability.'}`;
+    const designSection = req.designContextText?.trim() ? `${req.designContextText.trim()}\n\n` : '';
+    const userPrompt = `${designSection}## Option A\n${summaryA}\n\n## Option B\n${summaryB}\n\n## Evaluation Criteria\n${req.criteria ?? 'Latency, reliability, operational complexity, and maintainability.'}`;
 
     const text = await this.completeText(profile, model, systemPrompt, userPrompt);
     if (text && req.onDelta) req.onDelta(text);

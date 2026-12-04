@@ -102,6 +102,7 @@ describe('MCP Streamable HTTP & Stdio Server', () => {
       'list_pages',
       'get_review_notes',
       'export_canvas_image',
+      'get_design_context',
     ];
     const writeTools = [
       'propose_patch',
@@ -110,6 +111,7 @@ describe('MCP Streamable HTTP & Stdio Server', () => {
       'accept_proposal',
       'reject_proposal',
       'highlight_cells',
+      'sync_design_context',
     ];
     for (const name of readTools) {
       expect(tools.find((t) => t.name === name)?.annotations.readOnlyHint).toBe(true);

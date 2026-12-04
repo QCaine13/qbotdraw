@@ -80,6 +80,7 @@ Runs locally on `127.0.0.1:17734` (configurable via `QBOTDRAW_HOST` / `QBOTDRAW_
 1. **HTTP & WebSocket Server (`server.ts`)**
    - `GET /healthz`: Public health check (`{ ok: true, version, connectedClients, revision }`).
    - `GET /api/config` includes the active diagram theme, custom library entries, and the HITL library URL. `GET /api/settings` returns the current customization document. `PUT /api/settings` validates and merges a JSON object (bare or wrapped in `{ settings }`) and broadcasts `settings.updated` with `{ settings }` to authenticated WebSocket clients.
+   - `GET /api/context` returns the Shared Design Context (`DesignContextDocument`: document brief, per-page notes, synced entries). `PUT /api/context` updates or syncs Shared Design Context (from Workbench edits or agent payloads) and broadcasts `context.updated` with `{ context }` to authenticated WebSocket clients. `DELETE /api/context/entries/<id>` removes a single entry and `DELETE /api/context` clears the document's shared context. Persisted under `$QBOTDRAW_DATA_DIR/context` or `~/.qbotdraw/context`.
    - `GET /api/libraries/hitl.xml` serves the themed HITL shapes and custom node presets as a Draw.io `<mxlibrary>` with public CORS so the embedded editor can load it.
    - The Embed Workbench reads `/api/config` with `Authorization: Bearer <token>` before it loads the Draw.io iframe. It resolves `hitlLibraryUrl` and every enabled `customLibraries[].urlOrPath` to absolute URLs against the Bridge origin (`library-config.ts`). Only absolute http(s) URLs and Bridge-served paths (`/api/...`, `/drawio/...`) are kept. Local filesystem entries are dropped: no Bridge route serves them, and forwarding them would leak private paths to the Draw.io iframe. It passes them to `EmbedBridgeController.setCustomLibraryUrls`, so the Draw.io `configure` handshake already carries them. A relative `drawioEmbedUrl` (`/drawio/...`) is resolved against the Bridge as well. An explicit `?drawio=` overrides only the iframe URL. Saving settings, or receiving a `settings.updated` broadcast that changes the enabled libraries, rebuilds the list for the next `configure`. When the native plugin is active, the workbench also sends `qbotdraw:refresh_libraries`, and the plugin re-registers its HITL palette without duplicating it.
    - `GET /api/templates` lists built-in and user templates. `POST /api/templates` saves a validated `DiagramTemplate` (bare or wrapped in `{ template }`). `DELETE /api/templates/<encoded-id>` removes a user template. Built-in IDs are reserved. User templates are stored as JSON under `$QBOTDRAW_DATA_DIR/templates` or `<cwd>/.qbotdraw/templates`.
@@ -108,16 +109,18 @@ Runs locally on `127.0.0.1:17734` (configurable via `QBOTDRAW_HOST` / `QBOTDRAW_
        - `list_pages`
        - `get_review_notes`
        - `list_human_annotations` (the human's opinion cards on one page: `state: open` (default, = `draft` + `feedback`) | `all` | one state, `includeEmpty`; returns `HumanAnnotationInfo[]` plus whole-page `counts: { total, open }`)
+       - `get_design_context` (reads Shared Design Context: `documentBrief`, `pageNotes`, synced `entries`, formatted `markdown`, plus recent in-app chat highlights and review notes on the active or specified page)
        - `export_canvas_image` (returns the connected Draw.io frontend's real render via the `canvas.export` RPC — PNG by default, SVG with `format: 'svg'` — reported as `renderer: 'drawio'`; falls back to a simplified SVG preview rendered by the Bridge, reported as `renderer: 'bridge-preview'` plus `fallbackReason`, when no frontend is connected, it does not answer within `QBOTDRAW_EXPORT_TIMEOUT_MS` (default 5000), the frontend cannot confirm it rendered the requested page, or the live image exceeds the size cap; enforces `<= 2` images and `<= 1.4M` base64 chars for `qbot-node`; see *Live Canvas Export* below)
      - **Mutating (`annotations: { readOnlyHint: false }` → `qbot` `replay: never`)**:
-       - `propose_patch` (always forces `patch.mode = 'draft'`; drafts grouped by `patchId`, accepted/rejected with `proposalId = patchId`)
-       - `apply_patch` (`mode` defaults to `direct` here; explicit `mode: 'draft'` is honoured)
+       - `propose_patch` (always forces `patch.mode = 'draft'`; drafts grouped by `patchId`, accepted/rejected with `proposalId = patchId`; optional top-level `contextNote` automatically appends a decision entry into Shared Design Context)
+       - `apply_patch` (`mode` defaults to `direct` here; explicit `mode: 'draft'` is honoured; optional top-level `contextNote` automatically appends a decision entry into Shared Design Context)
        - Both patch tools publish the generated `GRAPH_PATCH_JSON_SCHEMA` and reject unknown patch keys (`findUnknownGraphPatchKeys`) before applying anything; all MCP tool inputs reject unknown top-level arguments.
        - Both patch tools reject any patch containing `add_human_annotation` or `set_human_annotation_state` (`MCP_AGENT_FORBIDDEN_PATCH_OPS`; nothing is applied) and leave those ops out of the published schema, so an agent cannot forge a human opinion card. `update_node` / `delete_node` / `update_edge` / `delete_edge` on a human card or its connector are applied but add one warning per id.
        - `add_review_note`
        - `accept_proposal`
        - `reject_proposal` (both decision tools report `settledAnnotations: [{ id, state }]` when they moved `proposed` human cards to `resolved` / `feedback`)
        - `reply_human_annotation` (`id`, `agent`, `reply`, `state: feedback | resolved | proposed` (default `feedback`), `proposalId` required with `proposed` and must name a pending draft on that page; applies one direct `set_human_annotation_state` op; warns when the card was `sending`)
+       - `sync_design_context` (writes or appends business background, requirements, constraints, and agreed decisions from an external agent such as Gemini App into Shared Design Context so in-app chat, page comparison, and Multi-Agent Review automatically see them)
        - `highlight_cells` (skips ids missing on the page and reports `missingIds`/`warnings`; an empty call clears the highlight)
    - **Human annotation state machine** (cards on `layer-human-notes`, wrapper attr `human_state`):
      ```
@@ -219,7 +222,7 @@ Two complementary build outputs sharing the same WebSocket RPC client (`ws-clien
 - **Credential Isolation**: API keys and `qbot` tokens exist only in Bridge process memory (loaded from env vars). They never cross the WebSocket boundary to the browser, never enter Draw.io XML or `<object>` attributes, never enter logs, and never leak into ACP subprocess environments.
 - **Transport Boundaries**:
   - Bridge HTTP/WS binds strictly to `127.0.0.1`.
-  - WebSocket checks `Origin` against loopback origins and optionally enforces `QBOTDRAW_BRIDGE_TOKEN`; HTTP API clients pass the same Bearer token through to `/api/settings`, `/api/templates`, and `/api/config`.
+  - WebSocket checks `Origin` against loopback origins and optionally enforces `QBOTDRAW_BRIDGE_TOKEN`; HTTP API clients pass the same Bearer token through to `/api/settings`, `/api/context`, `/api/templates`, and `/api/config`.
   - Workbench iframe messages accept only the page origin, stock Draw.io origins, and the Bridge origin; native-plugin host messages use their own explicit origin allowlist.
   - MCP Streamable HTTP checks `Origin` (DNS-rebinding mitigation) and optional `QBOTDRAW_MCP_BEARER_TOKEN` (`QBOTDRAW_MCP_TOKEN` alias).
   - Outbound `qbotd` calls require `https://` for any non-loopback host.

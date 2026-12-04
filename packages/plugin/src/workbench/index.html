@@ -147,6 +147,7 @@
           <div class="toolbar-row">
             <span id="doc-title" class="doc-title" title="当前 Draw.io 文档">未命名.drawio</span>
             <div class="host-actions">
+              <button type="button" class="btn btn-xs" id="btn-open-context" title="查看/编辑与 Gemini 等外部 Agent 共享的设计上下文">📋 上下文 <span id="context-badge" class="pill-count hidden">0</span></button>
               <button type="button" class="btn btn-xs" id="btn-open-settings" title="定制视觉、Prompt、语义属性与图标库">⚙ 定制</button>
               <button type="button" class="btn btn-xs" id="btn-open-templates" title="浏览和应用架构模板">📐 模板</button>
               <button type="button" class="btn btn-xs" id="btn-save-as" title="另存为新的 .drawio 文件">
@@ -259,6 +260,10 @@
             <div class="workflow-inline-row">
               <select id="review-rubric-select" class="select-compact" aria-label="评审标准"></select>
               <button type="button" class="btn btn-sm btn-primary" id="btn-run-review">开始评审</button>
+            </div>
+            <div id="review-context-status" class="review-context-status">
+              <span id="review-context-text" class="muted-text"></span>
+              <button type="button" class="btn-link" id="btn-review-open-context">查看/补充</button>
             </div>
             <div id="review-progress-list" class="stack-xs"></div>
             <div id="multi-agent-grid" class="agent-check-grid"></div>
@@ -444,6 +449,71 @@
         <div class="save-as-actions">
           <button type="button" class="btn btn-sm" id="btn-reset-settings-form">还原未保存修改</button>
           <button type="button" class="btn btn-sm btn-primary" id="btn-save-settings">保存定制</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 共享设计上下文弹窗 -->
+    <div id="context-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="context-modal-title">
+      <div class="modal-dialog modal-dialog-wide">
+        <div class="section-header">
+          <h2 id="context-modal-title">📋 共享设计上下文（Gemini ⇄ QbotDraw）</h2>
+          <button type="button" class="icon-btn" id="btn-close-context-modal" aria-label="关闭">✕</button>
+        </div>
+        <div class="context-meta-bar">
+          <span id="context-sync-meta" class="muted-text"></span>
+          <button type="button" class="btn btn-xs" id="btn-copy-gemini-sync-prompt" title="复制给 Gemini 的提示口令，让它一键把聊天背景同步到这里">
+            复制给 Gemini 的同步口令
+          </button>
+        </div>
+        <div class="settings-modal-body">
+          <label class="field-row">
+            <span class="field-label">整份文档共享背景（业务目标、核心约束、非目标、已拍板前提 — 对话与多 Agent 评审均自动读取）</span>
+            <textarea
+              id="context-doc-brief-input"
+              class="textarea"
+              rows="4"
+              placeholder="例如：这是面向跨境支付商户的风控审批系统；核心目标是 200ms 内完成规则拦截；已确定用 Kafka 解耦异步审计，暂不做多活…"
+            ></textarea>
+          </label>
+          <label class="field-row">
+            <span id="context-page-note-label" class="field-label">当前页补充说明</span>
+            <textarea
+              id="context-page-note-input"
+              class="textarea"
+              rows="3"
+              placeholder="针对当前页面的补充背景或方案假设（可选）…"
+            ></textarea>
+          </label>
+          <div class="context-entry-composer">
+            <span class="field-label">快捷追加一条背景 / 决策 / 约束</span>
+            <div class="context-entry-composer-row">
+              <select id="context-new-entry-kind" class="select-compact" aria-label="上下文类型">
+                <option value="background">业务背景</option>
+                <option value="decision">已定决策</option>
+                <option value="constraint">硬约束</option>
+                <option value="question">待决问题</option>
+                <option value="note">补充说明</option>
+              </select>
+              <input id="context-new-entry-title" class="input-text" type="text" placeholder="简短标题（可选）" />
+              <button type="button" class="btn btn-sm" id="btn-add-context-entry">追加条目</button>
+            </div>
+            <textarea
+              id="context-new-entry-content"
+              class="textarea"
+              rows="2"
+              placeholder="粘贴一段 Gemini 讨论结论或关键设计前提…"
+            ></textarea>
+          </div>
+          <div class="field-row">
+            <span class="field-label">已同步上下文记录</span>
+            <div id="context-entries-list" class="context-entries-list"></div>
+          </div>
+        </div>
+        <div id="context-feedback" class="save-as-feedback hidden"></div>
+        <div class="save-as-actions">
+          <button type="button" class="btn btn-sm btn-danger-ghost" id="btn-clear-context">清空</button>
+          <button type="button" class="btn btn-sm btn-primary" id="btn-save-context">保存上下文</button>
         </div>
       </div>
     </div>

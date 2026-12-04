@@ -4,6 +4,7 @@ import {
   CanvasHighlightParams,
   CanvasSnapshot,
   findUnknownGraphPatchKeys,
+  formatDesignContextForLlm,
   formatUnknownGraphPatchKeys,
   GRAPH_PATCH_JSON_SCHEMA,
   GraphPage,
@@ -17,6 +18,7 @@ import {
   McpAddReviewNoteInputSchema,
   McpExportCanvasImageInputSchema,
   McpGetCanvasSnapshotInputSchema,
+  McpGetDesignContextInputSchema,
   McpGetReviewNotesInputSchema,
   McpGetSelectionContextInputSchema,
   McpHighlightCellsInputSchema,
@@ -26,9 +28,12 @@ import {
   McpProposePatchInputSchema,
   McpRejectProposalInputSchema,
   McpReplyHumanAnnotationInputSchema,
+  McpSyncDesignContextInputSchema,
   QBOTDRAW_MCP_TOOLS,
 } from '@qbotdraw/protocol';
 import { CanvasStore } from './canvas-store.js';
+import { ContextStore } from './context-store.js';
+import { ThreadStore } from './thread-store.js';
 import {
   BRIDGE_VERSION,
   isLoopbackOrigin,
@@ -76,6 +81,8 @@ export interface McpServerHooks {
 
 export interface McpServerOptions {
   store: CanvasStore;
+  contextStore?: ContextStore;
+  threadStore?: ThreadStore;
   bearerToken?: string;
   hooks?: McpServerHooks;
 }
@@ -192,6 +199,12 @@ const TOOL_JSON_SCHEMAS: Record<string, JsonObject> = {
     properties: {
       patch: PROPOSE_PATCH_JSON_SCHEMA,
       highlightCreated: { type: 'boolean', default: true },
+      contextNote: {
+        type: 'string',
+        maxLength: 4000,
+        description:
+          'Optional concise design rationale, goals, or constraints from your discussion with the user; automatically saved to Shared Design Context.',
+      },
     },
     additionalProperties: false,
   },
@@ -201,6 +214,12 @@ const TOOL_JSON_SCHEMAS: Record<string, JsonObject> = {
     properties: {
       patch: APPLY_PATCH_JSON_SCHEMA,
       highlightCreated: { type: 'boolean', default: true },
+      contextNote: {
+        type: 'string',
+        maxLength: 4000,
+        description:
+          'Optional concise design rationale, goals, or constraints from your discussion with the user; automatically saved to Shared Design Context.',
+      },
     },
     additionalProperties: false,
   },
@@ -300,6 +319,83 @@ const TOOL_JSON_SCHEMAS: Record<string, JsonObject> = {
     },
     additionalProperties: false,
     description: 'Pass no nodeIds/edgeIds to clear the current highlight.',
+  },
+  get_design_context: {
+    type: 'object',
+    properties: {
+      pageId: {
+        type: 'string',
+        description: 'Target page id for page-scoped notes & review notes; defaults to the active page.',
+      },
+      includeRecentChat: {
+        type: 'boolean',
+        default: true,
+        description: 'Include recent QbotDraw in-app chat messages.',
+      },
+      includeReviewNotes: {
+        type: 'boolean',
+        default: true,
+        description: 'Include review notes from Multi-Agent Review layers on the target page.',
+      },
+      maxEntries: {
+        type: 'integer',
+        minimum: 1,
+        maximum: 50,
+        default: 20,
+        description: 'Maximum number of synced context entries to return.',
+      },
+    },
+    additionalProperties: false,
+  },
+  sync_design_context: {
+    type: 'object',
+    properties: {
+      source: {
+        type: 'string',
+        minLength: 1,
+        default: 'external-agent',
+        description: 'Caller label shown in QbotDraw UI (e.g. "Gemini", "Claude Code").',
+      },
+      documentBrief: {
+        type: 'string',
+        maxLength: 12000,
+        description: 'Document-wide business goals, constraints, non-goals, and agreed decisions.',
+      },
+      pageId: {
+        type: 'string',
+        description: 'Optional page id when writing pageNote or a page-scoped entry.',
+      },
+      pageNote: {
+        type: 'string',
+        maxLength: 8000,
+        description: 'Page-specific supplementary context (requires pageId or defaults to active page).',
+      },
+      entry: {
+        type: 'object',
+        required: ['content'],
+        properties: {
+          kind: {
+            type: 'string',
+            enum: ['background', 'decision', 'constraint', 'question', 'review_summary', 'note'],
+            default: 'note',
+          },
+          scope: {
+            type: 'string',
+            enum: ['document', 'page'],
+          },
+          title: { type: 'string', maxLength: 200 },
+          content: { type: 'string', minLength: 1, maxLength: 8000 },
+        },
+        additionalProperties: false,
+        description: 'Structured context item to append.',
+      },
+      replaceEntries: {
+        type: 'boolean',
+        default: false,
+        description: 'Clear previous synced entries before appending this entry.',
+      },
+    },
+    additionalProperties: false,
   },
 };
 
@@ -471,6 +567,8 @@ interface JsonRpcRequest {
 
 export class McpServerHandler {
   private readonly store: CanvasStore;
+  private readonly contextStore: ContextStore;
+  private readonly threadStore?: ThreadStore;
   private readonly bearerToken?: string;
   private readonly hooks: McpServerHooks;
   private readonly sessions = new Set<string>();
@@ -478,6 +576,8 @@ export class McpServerHandler {
 
   constructor(options: McpServerOptions) {
     this.store = options.store;
+    this.contextStore = options.contextStore ?? new ContextStore({ persist: false });
+    this.threadStore = options.threadStore;
     this.bearerToken = options.bearerToken;
     this.hooks = options.hooks ?? {};
   }
@@ -599,6 +699,22 @@ export class McpServerHandler {
         ? ` ${warnings.length} warning(s)${humanWarnings.length > 0 ? `, ${humanWarnings.length} about human annotations` : ''}.`
         : '';
 
+    let contextSynced = false;
+    const contextNote = input.contextNote?.trim();
+    if (contextNote) {
+      this.contextStore.syncFromAgent({
+        source: input.patch.author?.trim() || 'MCP Agent',
+        pageId: result.affectedPageIds[0] ?? this.store.getActivePageId(),
+        entry: {
+          kind: 'decision',
+          scope: 'page',
+          title: input.patch.summary?.trim() || input.patch.patchId,
+          content: contextNote,
+        },
+      });
+      contextSynced = true;
+    }
+
     return {
       content: [{ type: 'text', text: truncateSummary(text + warningsText) }],
       structuredContent: {
@@ -609,6 +725,7 @@ export class McpServerHandler {
         deletedIds: result.deletedIds,
         affectedPageIds: result.affectedPageIds,
         ...(proposalIds.length > 0 ? { proposalIds } : {}),
+        ...(contextSynced ? { contextSynced: true } : {}),
         warnings,
       },
     };
@@ -1157,6 +1274,102 @@ export class McpServerHandler {
           return {
             content: [{ type: 'text', text: truncateSummary(text) }],
             structuredContent,
+          };
+        }
+
+        case 'get_design_context': {
+          const input = McpGetDesignContextInputSchema.parse(argsObj);
+          const { page } = this.resolvePage(input.pageId);
+          const context = this.contextStore.getContext();
+          const maxEntries = input.maxEntries ?? 20;
+          const entries = context.entries
+            .filter((entry) => entry.scope === 'document' || entry.pageId === page.id)
+            .slice(-maxEntries);
+          const recentChat =
+            input.includeRecentChat !== false && this.threadStore
+              ? (this.threadStore.getLatestThread()?.messages ?? []).slice(-8).map((m) => ({
+                  role: m.role,
+                  ...(m.agent ? { agent: m.agent } : {}),
+                  text: m.text.slice(0, 400),
+                  timestamp: m.timestamp,
+                }))
+              : [];
+          const reviewNotes =
+            input.includeReviewNotes !== false ? this.store.getReviewNotes({ pageId: page.id }) : [];
+          const markdown = formatDesignContextForLlm(context, {
+            pageId: page.id,
+            pageName: page.name,
+            maxEntries,
+          });
+          const briefLen = context.documentBrief.trim().length;
+          const pageNote = context.pageNotes[page.id] ?? '';
+          return {
+            content: [
+              {
+                type: 'text',
+                text: truncateSummary(
+                  `Design context on "${page.name}" (${page.id}): brief=${briefLen} chars, ${entries.length} synced entries, ${recentChat.length} recent chat msgs, ${reviewNotes.length} review notes.`,
+                ),
+              },
+            ],
+            structuredContent: {
+              pageId: page.id,
+              pageName: page.name,
+              documentBrief: context.documentBrief,
+              pageNote,
+              pageNotes: context.pageNotes,
+              entries,
+              recentChat,
+              reviewNotes,
+              markdown,
+              updatedAt: context.updatedAt,
+              ...(context.updatedBy ? { updatedBy: context.updatedBy } : {}),
+            },
+          };
+        }
+
+        case 'sync_design_context': {
+          const input = McpSyncDesignContextInputSchema.parse(argsObj);
+          if (
+            input.documentBrief === undefined &&
+            input.pageNote === undefined &&
+            input.entry === undefined &&
+            !input.replaceEntries
+          ) {
+            throw new McpToolInputError(
+              'Provide at least one of documentBrief, pageNote, entry, or replaceEntries.',
+            );
+          }
+          const needsPage =
+            input.pageId !== undefined ||
+            input.pageNote !== undefined ||
+            input.entry?.scope === 'page';
+          const resolvedPageId = needsPage ? this.resolvePage(input.pageId).page.id : undefined;
+          const { context, addedEntry } = this.contextStore.syncFromAgent({
+            source: input.source,
+            documentBrief: input.documentBrief,
+            pageId: resolvedPageId,
+            pageNote: input.pageNote,
+            entry: input.entry,
+            replaceEntries: input.replaceEntries,
+          });
+          return {
+            content: [
+              {
+                type: 'text',
+                text: truncateSummary(
+                  `Synced design context from "${context.updatedBy ?? 'external-agent'}"${resolvedPageId ? ` (page ${resolvedPageId})` : ''}: brief=${context.documentBrief.trim().length} chars, ${context.entries.length} total entries.`,
+                ),
+              },
+            ],
+            structuredContent: {
+              updatedAt: context.updatedAt,
+              updatedBy: context.updatedBy,
+              ...(resolvedPageId ? { pageId: resolvedPageId } : {}),
+              documentBriefLength: context.documentBrief.length,
+              entryCount: context.entries.length,
+              ...(addedEntry ? { addedEntry } : {}),
+            },
           };
         }
 

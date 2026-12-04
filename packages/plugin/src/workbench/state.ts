@@ -23,8 +23,13 @@ import {
   ChatThreadSummary,
   ChatThreadSummarySchema,
   ContextMode,
+  createEmptyDesignContext,
   createEmptyMxFileXml,
   DEFAULT_QBOTDRAW_SETTINGS,
+  DesignContextDocument,
+  DesignContextDocumentSchema,
+  DesignContextEntryKind,
+  DesignContextUpdatedEventSchema,
   DetectedAction,
   DiagramTemplate,
   DiagramTemplateSchema,
@@ -112,6 +117,7 @@ export interface WorkbenchState {
   selectionContext: SelectionContext | null;
   providers: ProviderInfo[];
   settings: QbotdrawSettings;
+  designContext: DesignContextDocument;
   templates: DiagramTemplate[];
   selectedAgentId: string;
   selectedModel: string;
@@ -299,6 +305,7 @@ export class WorkbenchStateController {
       selectionContext: initialSnapshot ? extractSelectionContext(initialSnapshot, []) : null,
       providers: DEFAULT_FALLBACK_PROVIDERS,
       settings: QbotdrawSettingsSchema.parse(DEFAULT_QBOTDRAW_SETTINGS),
+      designContext: createEmptyDesignContext(),
       templates: [],
       selectedAgentId: 'cli:claude',
       selectedModel: '',
@@ -725,6 +732,140 @@ export class WorkbenchStateController {
 
   private refreshCanvasLibraries(settings: QbotdrawSettings): void {
     this.canvasBridge?.refreshLibraries?.(enabledLibraryPaths(settings.customLibraries));
+  }
+
+  async fetchDesignContext(): Promise<DesignContextDocument> {
+    if (!this.fetchFn) return this.state.designContext;
+    const res = await this.fetchFn(`${this.state.bridgeHttpUrl}/api/context`, {
+      headers: this.apiHeaders(),
+    });
+    if (!res.ok) throw await this.readApiError(res, '读取共享设计上下文失败');
+    const body = (await res.json()) as { context?: unknown } | unknown;
+    const raw =
+      typeof body === 'object' && body !== null && 'context' in body
+        ? (body as { context: unknown }).context
+        : body;
+    const designContext = DesignContextDocumentSchema.parse(raw);
+    this.patchState({ designContext });
+    return designContext;
+  }
+
+  async saveDesignContext(payload: {
+    documentBrief?: string;
+    pageNotes?: Record<string, string>;
+    pageId?: string;
+    pageNote?: string;
+    entry?: {
+      kind?: DesignContextEntryKind;
+      scope?: 'document' | 'page';
+      title?: string;
+      content: string;
+    };
+    source?: string;
+  }): Promise<DesignContextDocument> {
+    let saved = this.state.designContext;
+    if (this.fetchFn) {
+      const res = await this.fetchFn(`${this.state.bridgeHttpUrl}/api/context`, {
+        method: 'PUT',
+        headers: this.apiHeaders(true),
+        body: JSON.stringify({
+          ...payload,
+          ...(payload.source ? {} : { updatedBy: 'user' }),
+        }),
+      });
+      if (!res.ok) throw await this.readApiError(res, '保存共享设计上下文失败');
+      const body = (await res.json()) as { context?: unknown };
+      if (body.context !== undefined) {
+        saved = DesignContextDocumentSchema.parse(body.context);
+      }
+    } else {
+      const now = Date.now();
+      const nextPageNotes = { ...(saved.pageNotes ?? {}) };
+      if (payload.pageNotes) {
+        for (const [k, v] of Object.entries(payload.pageNotes)) {
+          if (v.trim()) nextPageNotes[k] = v;
+          else delete nextPageNotes[k];
+        }
+      }
+      if (payload.pageNote !== undefined && payload.pageId) {
+        if (payload.pageNote.trim()) nextPageNotes[payload.pageId] = payload.pageNote;
+        else delete nextPageNotes[payload.pageId];
+      }
+      const nextEntries = [...saved.entries];
+      if (payload.entry) {
+        const scope = payload.entry.scope ?? (payload.pageId ? 'page' : 'document');
+        nextEntries.push({
+          id: makeId('ctx'),
+          scope,
+          ...(scope === 'page' && payload.pageId ? { pageId: payload.pageId } : {}),
+          kind: payload.entry.kind ?? 'note',
+          ...(payload.entry.title?.trim() ? { title: payload.entry.title.trim() } : {}),
+          content: payload.entry.content.trim(),
+          source: payload.source?.trim() || 'user',
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+      saved = DesignContextDocumentSchema.parse({
+        ...saved,
+        documentBrief: payload.documentBrief ?? saved.documentBrief,
+        pageNotes: nextPageNotes,
+        entries: nextEntries.slice(-100),
+        updatedAt: now,
+        updatedBy: payload.source?.trim() || 'user',
+      });
+    }
+    this.patchState({ designContext: saved, bannerNotice: '共享设计上下文已保存' });
+    return saved;
+  }
+
+  async deleteDesignContextEntry(entryId: string): Promise<DesignContextDocument> {
+    if (this.fetchFn) {
+      const res = await this.fetchFn(
+        `${this.state.bridgeHttpUrl}/api/context/entries/${encodeURIComponent(entryId)}`,
+        {
+          method: 'DELETE',
+          headers: this.apiHeaders(),
+        },
+      );
+      if (!res.ok) throw await this.readApiError(res, '删除上下文条目失败');
+      const body = (await res.json()) as { context?: unknown };
+      if (body.context !== undefined) {
+        const designContext = DesignContextDocumentSchema.parse(body.context);
+        this.patchState({ designContext });
+        return designContext;
+      }
+    }
+    const next = DesignContextDocumentSchema.parse({
+      ...this.state.designContext,
+      entries: this.state.designContext.entries.filter((e) => e.id !== entryId),
+      updatedAt: Date.now(),
+    });
+    this.patchState({ designContext: next });
+    return next;
+  }
+
+  async clearDesignContext(): Promise<DesignContextDocument> {
+    if (this.fetchFn) {
+      const res = await this.fetchFn(`${this.state.bridgeHttpUrl}/api/context`, {
+        method: 'DELETE',
+        headers: this.apiHeaders(),
+      });
+      if (!res.ok) throw await this.readApiError(res, '清空共享设计上下文失败');
+      const body = (await res.json()) as { context?: unknown };
+      if (body.context !== undefined) {
+        const designContext = DesignContextDocumentSchema.parse(body.context);
+        this.patchState({ designContext, bannerNotice: '已清空共享设计上下文' });
+        return designContext;
+      }
+    }
+    const cleared = {
+      ...createEmptyDesignContext(),
+      updatedAt: Date.now(),
+      updatedBy: 'user',
+    };
+    this.patchState({ designContext: cleared, bannerNotice: '已清空共享设计上下文' });
+    return cleared;
   }
 
   async fetchTemplates(): Promise<DiagramTemplate[]> {
@@ -2314,6 +2455,9 @@ export class WorkbenchStateController {
         if (welcome.mcpEndpoint) {
           this.patchState({ mcpEndpoint: welcome.mcpEndpoint });
         }
+        if (welcome.designContext) {
+          this.patchState({ designContext: welcome.designContext });
+        }
         if (welcome.threads || welcome.activeThread) {
           const activeThread = welcome.activeThread;
           this.patchState({
@@ -2684,6 +2828,18 @@ export class WorkbenchStateController {
           JSON.stringify(enabledLibraryPaths(this.state.settings.customLibraries));
         this.patchState({ settings: parsed.data.settings });
         if (librariesChanged) this.refreshCanvasLibraries(parsed.data.settings);
+        break;
+      }
+
+      case RPC_METHODS.DESIGN_CONTEXT_UPDATED: {
+        const parsed = DesignContextUpdatedEventSchema.safeParse(params);
+        if (!parsed.success) return;
+        const updatedBy = parsed.data.context.updatedBy?.trim();
+        const isExternal = Boolean(updatedBy && updatedBy !== 'user' && updatedBy !== 'manual');
+        this.patchState({
+          designContext: parsed.data.context,
+          ...(isExternal ? { bannerNotice: `已同步来自 ${updatedBy} 的共享设计上下文` } : {}),
+        });
         break;
       }
 

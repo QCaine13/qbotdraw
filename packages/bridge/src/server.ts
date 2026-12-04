@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
+import { z } from 'zod';
 import {
   AgentTarget,
   BridgeStatusEvent,
@@ -21,6 +22,10 @@ import {
   ChatHistoryItem,
   ChatSendParamsSchema,
   ContextMode,
+  DesignContextEntryKindSchema,
+  DesignContextEntrySchema,
+  DesignContextScopeSchema,
+  DesignContextUpdatedEvent,
   DetectedAction,
   DryRunStartParamsSchema,
   GraphPatch,
@@ -71,6 +76,11 @@ import {
   RevisionConflictError,
   suggestSaveAsPath,
 } from './canvas-store.js';
+import {
+  ContextStore,
+  ContextStoreOptions,
+  resolveDefaultContextStorePath,
+} from './context-store.js';
 import { SettingsStore, SettingsStoreOptions } from './settings-store.js';
 import {
   BuiltInTemplateError,
@@ -100,6 +110,8 @@ export interface BridgeServerOptions {
   storeOptions?: CanvasStoreOptions;
   threadStore?: ThreadStore;
   threadStoreOptions?: ThreadStoreOptions;
+  contextStore?: ContextStore;
+  contextStoreOptions?: ContextStoreOptions;
   llmRouter?: LlmRouter;
   llmOptions?: LlmRouterOptions;
   localCliAdapter?: LocalCliAdapter;
@@ -242,6 +254,7 @@ export class BridgeServer {
   readonly config: BridgeConfig;
   readonly store: CanvasStore;
   readonly threadStore: ThreadStore;
+  readonly contextStore: ContextStore;
   readonly llmRouter: LlmRouter;
   readonly localCliAdapter: LocalCliAdapter;
   readonly qbotAdapter: QbotAdapter;
@@ -289,6 +302,17 @@ export class BridgeServer {
               }
             : { persist: false }),
       );
+    this.contextStore =
+      options.contextStore ??
+      new ContextStore(
+        options.contextStoreOptions ??
+          (useDiskThreads
+            ? {
+                filePath: resolveDefaultContextStorePath(this.config.filePath, env),
+                persist: true,
+              }
+            : { persist: false }),
+      );
     this.llmRouter = options.llmRouter ?? new LlmRouter({ env, ...options.llmOptions });
     this.localCliAdapter =
       options.localCliAdapter ?? new LocalCliAdapter({ env, ...options.localCliOptions });
@@ -309,6 +333,8 @@ export class BridgeServer {
 
     this.mcpHandler = new McpServerHandler({
       store: this.store,
+      contextStore: this.contextStore,
+      threadStore: this.threadStore,
       bearerToken: this.config.mcpBearerToken,
       hooks: {
         onHighlightCells: (params) => {
@@ -525,6 +551,7 @@ export class BridgeServer {
       });
     });
     this.settingsStore.on('updated', this.broadcastSettings);
+    this.contextStore.on('updated', this.broadcastDesignContext);
     this.probeLocalCliModelsInBackground();
     return this.getAddress();
   }
@@ -532,6 +559,7 @@ export class BridgeServer {
   async stop(): Promise<void> {
     this.stopped = true;
     this.settingsStore.off('updated', this.broadcastSettings);
+    this.contextStore.off('updated', this.broadcastDesignContext);
     this.store.stopWatching();
     this.mcpHandler.close();
     this.rejectPendingClientRequests(() => true, 'the Bridge is shutting down');
@@ -554,6 +582,30 @@ export class BridgeServer {
   private readonly broadcastSettings = (settings: QbotdrawSettings): void => {
     this.broadcastNotification(RPC_METHODS.SETTINGS_UPDATED, { settings } satisfies SettingsUpdatedEvent);
   };
+
+  private readonly broadcastDesignContext = (context: ReturnType<ContextStore['getContext']>): void => {
+    this.broadcastNotification(RPC_METHODS.DESIGN_CONTEXT_UPDATED, {
+      context,
+    } satisfies DesignContextUpdatedEvent);
+  };
+
+  private formatDesignContextForPage(pageId?: string): string {
+    const snapshot = this.store.getSnapshot();
+    const targetPageId = pageId ?? snapshot.activePageId;
+    const pageName = snapshot.pages.find((p) => p.id === targetPageId)?.name;
+    return this.contextStore.formatForLlm({ pageId: targetPageId, pageName });
+  }
+
+  private formatRecentThreadSummary(maxMessages = 6): string {
+    const latest = this.threadStore.getLatestThread();
+    if (!latest || latest.messages.length === 0) return '';
+    const recent = latest.messages.slice(-maxMessages);
+    const lines = recent.map((item) => {
+      const speaker = item.role === 'user' ? 'User' : item.agent ?? 'Assistant';
+      return `- ${speaker}: ${item.text.replace(/\s+/g, ' ').trim().slice(0, 400)}`;
+    });
+    return `## Recent In-App Discussion\n${lines.join('\n')}`;
+  }
 
   private readJsonBody(
     req: http.IncomingMessage,
@@ -740,6 +792,106 @@ export class BridgeServer {
       // every authenticated WebSocket client.
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ settings }));
+      return;
+    }
+
+    if (url.pathname === '/api/context' && method === 'GET') {
+      if (!this.isHttpAuthorized(req, url, res)) return;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ context: this.contextStore.getContext() }));
+      return;
+    }
+
+    if (url.pathname === '/api/context' && method === 'PUT') {
+      if (!this.isHttpAuthorized(req, url, res)) return;
+      const body = await this.readJsonBody(req, undefined, true);
+      try {
+        if (
+          Object.hasOwn(body, 'entry') ||
+          Object.hasOwn(body, 'pageNote') ||
+          Object.hasOwn(body, 'replaceEntries')
+        ) {
+          const parsed = z
+            .object({
+              source: z.string().min(1).optional(),
+              updatedBy: z.string().min(1).optional(),
+              documentBrief: z.string().max(12000).optional(),
+              pageId: z.string().optional(),
+              pageNote: z.string().max(8000).optional(),
+              entry: z
+                .object({
+                  kind: DesignContextEntryKindSchema.optional(),
+                  scope: DesignContextScopeSchema.optional(),
+                  title: z.string().max(200).optional(),
+                  content: z.string().min(1).max(8000),
+                })
+                .optional(),
+              replaceEntries: z.boolean().optional(),
+            })
+            .parse(body);
+          const targetPageId =
+            parsed.pageId ??
+            (parsed.pageNote !== undefined || parsed.entry?.scope === 'page'
+              ? this.store.getActivePageId()
+              : undefined);
+          const { context } = this.contextStore.syncFromAgent({
+            ...parsed,
+            source: parsed.source ?? parsed.updatedBy ?? 'user',
+            pageId: targetPageId,
+          });
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ context }));
+          return;
+        }
+
+        const parsed = z
+          .object({
+            documentBrief: z.string().max(12000).optional(),
+            pageNotes: z.record(z.string(), z.string().max(8000)).optional(),
+            entries: z.array(DesignContextEntrySchema).max(100).optional(),
+            updatedBy: z.string().optional(),
+          })
+          .parse(body);
+        const context = this.contextStore.updateContext(parsed);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ context }));
+        return;
+      } catch (err) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: `Invalid design context: ${sanitizeErrorMessage(err, this.getAllSecrets())}`,
+          }),
+        );
+        return;
+      }
+    }
+
+    if (url.pathname === '/api/context' && method === 'DELETE') {
+      if (!this.isHttpAuthorized(req, url, res)) return;
+      const context = this.contextStore.clearContext();
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, context }));
+      return;
+    }
+
+    if (url.pathname.startsWith('/api/context/entries/') && method === 'DELETE') {
+      if (!this.isHttpAuthorized(req, url, res)) return;
+      let entryId: string;
+      try {
+        entryId = decodeURIComponent(url.pathname.slice('/api/context/entries/'.length)).trim();
+      } catch {
+        throw new HttpRequestError(400, 'Invalid context entry id');
+      }
+      if (!entryId) throw new HttpRequestError(400, 'Missing context entry id');
+      const deleted = this.contextStore.deleteEntry(entryId);
+      if (!deleted) {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Context entry not found' }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, context: this.contextStore.getContext() }));
       return;
     }
 
@@ -1291,6 +1443,7 @@ export class BridgeServer {
             },
             threads: this.threadStore.listSummaries(),
             ...(latestThread ? { activeThread: latestThread } : {}),
+            designContext: this.contextStore.getContext(),
           };
           replyResult(welcome);
           this.broadcastStatus();
@@ -1531,15 +1684,22 @@ export class BridgeServer {
 
         case RPC_METHODS.REVIEW_RUN_MULTI: {
           const params = ReviewRunMultiParamsSchema.parse(msg.params);
+          const snapshot = this.store.getSnapshot();
+          const targetPageId = params.pageId ?? snapshot.activePageId;
+          const targetPageName = snapshot.pages.find((p) => p.id === targetPageId)?.name;
+          const designContextText = this.formatDesignContextForPage(targetPageId);
+          const recentChatSummary = this.formatRecentThreadSummary(6);
           const results = await this.llmRouter.runParallelReview({
             requestId: params.requestId,
             targets: params.targets,
-            snapshot: this.store.getSnapshot(),
+            snapshot,
             contextMode: params.contextMode,
             focusPrompt: params.focusPrompt,
             pageId: params.pageId,
             selectedIds: params.selectedIds,
             settings: this.settingsStore.getSettings(),
+            designContextText,
+            recentChatSummary,
             onProgress: (event: ReviewProgressEvent) => {
               this.broadcastNotification(RPC_METHODS.REVIEW_PROGRESS, event);
             },
@@ -1554,6 +1714,22 @@ export class BridgeServer {
                 `## Live Diagram Context\n${contextText}\n\n## Review Focus\n${focus}`,
               ),
           });
+
+          const doneItems = results.filter((r) => r.status === 'done');
+          if (doneItems.length > 0) {
+            const summaryText = doneItems
+              .map(
+                (r) =>
+                  `${r.agent} (${r.noteCount}条): ${(r.summary ?? '已完成评审').replace(/\s+/g, ' ').trim()}`,
+              )
+              .join(' | ');
+            this.contextStore.upsertReviewSummary({
+              pageId: targetPageId,
+              pageName: targetPageName,
+              summary: summaryText,
+              source: '多Agent评审',
+            });
+          }
 
           replyResult({
             requestId: params.requestId,
@@ -1629,6 +1805,7 @@ export class BridgeServer {
             } satisfies ChatDeltaEvent);
           };
 
+          const designContextText = this.formatDesignContextForPage();
           let text: string;
           if (params.target.provider === 'llm') {
             const res = await this.llmRouter.comparePages({
@@ -1637,15 +1814,17 @@ export class BridgeServer {
               pageIdA: params.pageIdA,
               pageIdB: params.pageIdB,
               criteria: params.criteria,
+              designContextText,
               onDelta,
             });
             text = res.text;
           } else {
             const summaryA = this.store.getSummaryForLlm({ pageId: params.pageIdA });
             const summaryB = this.store.getSummaryForLlm({ pageId: params.pageIdB });
+            const designSection = designContextText ? `${designContextText}\n\n` : '';
             text = await this.runExternalTargetText(
               params.target,
-              `Compare Option A and Option B.\n\n## Option A\n${summaryA}\n\n## Option B\n${summaryB}\n\n## Criteria\n${params.criteria ?? 'Latency, failure isolation, complexity'}`,
+              `Compare Option A and Option B.\n\n${designSection}## Option A\n${summaryA}\n\n## Option B\n${summaryB}\n\n## Criteria\n${params.criteria ?? 'Latency, failure isolation, complexity'}`,
               onDelta,
             );
           }
@@ -1936,6 +2115,8 @@ export class BridgeServer {
     };
 
     const settings = this.settingsStore.getSettings();
+    const targetPageId = params.pageId ?? this.store.getActivePageId();
+    const designContextText = this.formatDesignContextForPage(targetPageId);
     if (params.mode === 'auto') {
       const snapshot = this.store.getSnapshot();
       const { promptText, activePageId, selectionContext } = buildUnifiedTurnPrompt({
@@ -1947,6 +2128,7 @@ export class BridgeServer {
         history: params.history,
         agentLabel,
         settings,
+        designContextText,
       });
 
       let rawText: string;
@@ -2079,6 +2261,7 @@ export class BridgeServer {
         pageId: params.pageId,
         selectedIds: params.selectedIds,
         settings,
+        designContextText,
         onDelta,
       });
 
@@ -2148,9 +2331,12 @@ export class BridgeServer {
           });
     const fullPrompt = [
       buildSettingsPromptAddendum(settings),
+      designContextText,
       `## Live Diagram Context\n${contextText}`,
       `## User Request (${params.mode})\n${params.prompt}`,
-    ].join('\n\n');
+    ]
+      .filter(Boolean)
+      .join('\n\n');
 
     let text: string;
     let conversationId: string | undefined;

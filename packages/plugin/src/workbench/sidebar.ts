@@ -1,5 +1,6 @@
 import {
   CustomNodePreset,
+  DesignContextEntryKind,
   EDGE_KIND_CATALOG,
   getAgentReviewTheme,
   GraphNode,
@@ -440,6 +441,8 @@ export function mountWorkbenchSidebar(
   const exportPngBtn = byId<HTMLButtonElement>(doc, 'btn-export-png');
   const toggleOfflineBtn = byId<HTMLButtonElement>(doc, 'btn-toggle-offline');
   const bannerNotice = byId<HTMLElement>(doc, 'banner-notice');
+  const openContextBtn = byId<HTMLButtonElement>(doc, 'btn-open-context');
+  const contextBadge = byId<HTMLElement>(doc, 'context-badge');
   const openSettingsBtn = byId<HTMLButtonElement>(doc, 'btn-open-settings');
   const openTemplatesBtn = byId<HTMLButtonElement>(doc, 'btn-open-templates');
   const promptPresetChips = byId<HTMLElement>(doc, 'prompt-preset-chips');
@@ -498,6 +501,8 @@ export function mountWorkbenchSidebar(
   const sendChatBtn = byId<HTMLButtonElement>(doc, 'btn-send-chat');
   const reviewFocusInput = byId<HTMLTextAreaElement>(doc, 'review-focus-input');
   const runReviewBtn = byId<HTMLButtonElement>(doc, 'btn-run-review');
+  const reviewContextText = byId<HTMLElement>(doc, 'review-context-text');
+  const reviewOpenContextBtn = byId<HTMLButtonElement>(doc, 'btn-review-open-context');
   const reviewProgressList = byId<HTMLElement>(doc, 'review-progress-list');
 
   const clonePageName = byId<HTMLInputElement>(doc, 'clone-page-name');
@@ -585,6 +590,22 @@ export function mountWorkbenchSidebar(
   const templateCategoryInput = byId<HTMLInputElement>(doc, 'template-category-input');
   const templateDescriptionInput = byId<HTMLTextAreaElement>(doc, 'template-description-input');
   const saveCurrentTemplateBtn = byId<HTMLButtonElement>(doc, 'btn-save-current-template');
+
+  const contextModal = byId<HTMLElement>(doc, 'context-modal');
+  const closeContextModalBtn = byId<HTMLButtonElement>(doc, 'btn-close-context-modal');
+  const contextSyncMeta = byId<HTMLElement>(doc, 'context-sync-meta');
+  const copyGeminiSyncPromptBtn = byId<HTMLButtonElement>(doc, 'btn-copy-gemini-sync-prompt');
+  const contextDocBriefInput = byId<HTMLTextAreaElement>(doc, 'context-doc-brief-input');
+  const contextPageNoteLabel = byId<HTMLElement>(doc, 'context-page-note-label');
+  const contextPageNoteInput = byId<HTMLTextAreaElement>(doc, 'context-page-note-input');
+  const contextNewEntryKind = byId<HTMLSelectElement>(doc, 'context-new-entry-kind');
+  const contextNewEntryTitle = byId<HTMLInputElement>(doc, 'context-new-entry-title');
+  const contextNewEntryContent = byId<HTMLTextAreaElement>(doc, 'context-new-entry-content');
+  const addContextEntryBtn = byId<HTMLButtonElement>(doc, 'btn-add-context-entry');
+  const contextEntriesList = byId<HTMLElement>(doc, 'context-entries-list');
+  const contextFeedback = byId<HTMLElement>(doc, 'context-feedback');
+  const clearContextBtn = byId<HTMLButtonElement>(doc, 'btn-clear-context');
+  const saveContextBtn = byId<HTMLButtonElement>(doc, 'btn-save-context');
 
   let pickerOpen = false;
   let annotatePopoverOpen = false;
@@ -730,6 +751,170 @@ export function mountWorkbenchSidebar(
   templatesModal?.addEventListener('click', (event) => {
     if (event.target === templatesModal) templatesModal.classList.add('hidden');
   });
+  const fillContextModalMetaAndEntries = (state: Readonly<WorkbenchState>) => {
+    const ctx = state.designContext;
+    if (contextSyncMeta) {
+      if (ctx.updatedAt > 0) {
+        const who = ctx.updatedBy || 'user';
+        const when = new Date(ctx.updatedAt).toLocaleString('zh-CN', { hour12: false });
+        contextSyncMeta.textContent = `最近更新：${who} · ${when}`;
+      } else {
+        contextSyncMeta.textContent = '尚未同步任何上下文，可手动填写或让 Gemini 调用 sync_design_context。';
+      }
+    }
+    const activePage = getActivePage(state.snapshot, state.activePageId);
+    if (contextPageNoteLabel) {
+      const pageTitle = activePage ? `${activePage.name} (${activePage.id})` : state.activePageId;
+      contextPageNoteLabel.textContent = `当前页补充说明（${pageTitle}）`;
+    }
+    if (contextEntriesList) {
+      const kindLabel = (kind: string): string => {
+        switch (kind) {
+          case 'background': return '业务背景';
+          case 'decision': return '已定决策';
+          case 'constraint': return '硬约束';
+          case 'question': return '待决问题';
+          case 'review_summary': return '评审汇总';
+          default: return '补充说明';
+        }
+      };
+      if (ctx.entries.length === 0) {
+        contextEntriesList.innerHTML = '<div class="muted-text">暂无同步记录。</div>';
+      } else {
+        const reversed = [...ctx.entries].reverse();
+        contextEntriesList.innerHTML = reversed
+          .map((entry) => {
+            const pageTag = entry.scope === 'page' && entry.pageId
+              ? `<span class="context-source-badge">页 ${escapeHtml(entry.pageId)}</span>`
+              : '<span class="context-source-badge">整份文档</span>';
+            const titleHtml = entry.title ? `<strong>${escapeHtml(entry.title)}</strong>` : '';
+            return `<article class="context-entry-card">
+              <div class="context-entry-head">
+                <div class="context-entry-badges">
+                  <span class="context-kind-badge">${escapeHtml(kindLabel(entry.kind))}</span>
+                  <span class="context-source-badge">来自 ${escapeHtml(entry.source)}</span>
+                  ${pageTag}
+                  ${titleHtml}
+                </div>
+                <button type="button" class="icon-btn icon-btn-sm" data-delete-context-entry="${escapeHtml(entry.id)}" title="删除此条">✕</button>
+              </div>
+              <div class="context-entry-body">${escapeHtml(entry.content)}</div>
+            </article>`;
+          })
+          .join('');
+        contextEntriesList.querySelectorAll<HTMLButtonElement>('[data-delete-context-entry]').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            const id = btn.dataset.deleteContextEntry;
+            if (!id) return;
+            try {
+              const updated = await controller.deleteDesignContextEntry(id);
+              fillContextModalMetaAndEntries({ ...controller.getState(), designContext: updated });
+            } catch (error) {
+              showModalFeedback(contextFeedback, error instanceof Error ? error.message : '删除失败', true);
+            }
+          });
+        });
+      }
+    }
+  };
+
+  const fillContextModalForm = (state: Readonly<WorkbenchState>) => {
+    const ctx = state.designContext;
+    if (contextDocBriefInput) contextDocBriefInput.value = ctx.documentBrief;
+    if (contextPageNoteInput) contextPageNoteInput.value = ctx.pageNotes[state.activePageId] ?? '';
+    fillContextModalMetaAndEntries(state);
+    contextFeedback?.classList.add('hidden');
+  };
+
+  const openContextModal = async () => {
+    fillContextModalForm(controller.getState());
+    contextModal?.classList.remove('hidden');
+    try {
+      const fresh = await controller.fetchDesignContext();
+      fillContextModalForm({ ...controller.getState(), designContext: fresh });
+    } catch (error) {
+      showModalFeedback(contextFeedback, error instanceof Error ? error.message : '读取共享上下文失败', true);
+    }
+  };
+
+  openContextBtn?.addEventListener('click', () => {
+    void openContextModal();
+  });
+  reviewOpenContextBtn?.addEventListener('click', () => {
+    void openContextModal();
+  });
+  closeContextModalBtn?.addEventListener('click', () => contextModal?.classList.add('hidden'));
+  contextModal?.addEventListener('click', (event) => {
+    if (event.target === contextModal) contextModal.classList.add('hidden');
+  });
+
+  copyGeminiSyncPromptBtn?.addEventListener('click', async () => {
+    const prompt =
+      '请调用 qbotdraw 的 sync_design_context 工具，把我们刚才讨论的业务背景、核心目标、约束条件、非目标以及已确认的架构决策，同步写入 QbotDraw 的共享设计上下文（source 填 "Gemini"），方便 QbotDraw 里的多 Agent 评审和对话直接基于这些前提工作。';
+    const copied = await copyToClipboard(prompt);
+    if (copied) {
+      showModalFeedback(contextFeedback, '已复制同步口令，直接粘贴发送给 Gemini 即可。');
+      controller.setBannerNotice('已复制给 Gemini 的同步口令');
+    } else {
+      showModalFeedback(contextFeedback, '请手动复制失败，浏览器未授予剪贴板权限。', true);
+    }
+  });
+
+  addContextEntryBtn?.addEventListener('click', async () => {
+    const content = contextNewEntryContent?.value.trim() ?? '';
+    if (!content) {
+      showModalFeedback(contextFeedback, '请先输入要追加的上下文内容。', true);
+      return;
+    }
+    const state = controller.getState();
+    try {
+      const saved = await controller.saveDesignContext({
+        documentBrief: contextDocBriefInput?.value ?? state.designContext.documentBrief,
+        pageId: state.activePageId,
+        pageNote: contextPageNoteInput?.value ?? (state.designContext.pageNotes[state.activePageId] ?? ''),
+        entry: {
+          kind: (contextNewEntryKind?.value as DesignContextEntryKind) || 'note',
+          scope: 'document',
+          ...(contextNewEntryTitle?.value.trim() ? { title: contextNewEntryTitle.value.trim() } : {}),
+          content,
+        },
+        source: 'user',
+      });
+      if (contextNewEntryTitle) contextNewEntryTitle.value = '';
+      if (contextNewEntryContent) contextNewEntryContent.value = '';
+      fillContextModalMetaAndEntries({ ...controller.getState(), designContext: saved });
+      showModalFeedback(contextFeedback, '已追加并保存共享上下文。');
+    } catch (error) {
+      showModalFeedback(contextFeedback, error instanceof Error ? error.message : '追加失败', true);
+    }
+  });
+
+  saveContextBtn?.addEventListener('click', async () => {
+    const state = controller.getState();
+    try {
+      const saved = await controller.saveDesignContext({
+        documentBrief: contextDocBriefInput?.value ?? '',
+        pageId: state.activePageId,
+        pageNote: contextPageNoteInput?.value ?? '',
+        source: 'user',
+      });
+      fillContextModalMetaAndEntries({ ...controller.getState(), designContext: saved });
+      showModalFeedback(contextFeedback, '已保存共享上下文，多 Agent 评审与对话将立即生效。');
+    } catch (error) {
+      showModalFeedback(contextFeedback, error instanceof Error ? error.message : '保存失败', true);
+    }
+  });
+
+  clearContextBtn?.addEventListener('click', async () => {
+    try {
+      const cleared = await controller.clearDesignContext();
+      fillContextModalForm({ ...controller.getState(), designContext: cleared });
+      showModalFeedback(contextFeedback, '已清空共享设计上下文。');
+    } catch (error) {
+      showModalFeedback(contextFeedback, error instanceof Error ? error.message : '清空失败', true);
+    }
+  });
+
   saveCurrentTemplateBtn?.addEventListener('click', async () => {
     try {
       await controller.saveCurrentPageAsTemplate({
@@ -1992,6 +2177,26 @@ export function mountWorkbenchSidebar(
     if (runReviewBtn) {
       runReviewBtn.disabled = state.reviewRunning;
       runReviewBtn.textContent = state.reviewRunning ? '评审中…' : '开始评审';
+    }
+
+    const ctx = state.designContext;
+    const pageNoteCount = Object.values(ctx.pageNotes).filter((v) => v.trim().length > 0).length;
+    const contextItemCount =
+      (ctx.documentBrief.trim().length > 0 ? 1 : 0) + pageNoteCount + ctx.entries.length;
+    if (contextBadge) {
+      contextBadge.textContent = String(contextItemCount);
+      contextBadge.classList.toggle('hidden', contextItemCount === 0);
+    }
+    if (reviewContextText) {
+      if (contextItemCount > 0) {
+        const who = ctx.updatedBy && ctx.updatedBy !== 'user' ? `最近来自 ${ctx.updatedBy} · ` : '';
+        reviewContextText.textContent = `📋 已载入共享上下文（${who}${contextItemCount} 项），评审专家将自动读取`;
+      } else {
+        reviewContextText.textContent = '📋 暂无共享上下文 — 点击补充或让 Gemini 调用 sync_design_context';
+      }
+    }
+    if (contextModal && !contextModal.classList.contains('hidden')) {
+      fillContextModalMetaAndEntries(state);
     }
 
     if (reviewProgressList) {
