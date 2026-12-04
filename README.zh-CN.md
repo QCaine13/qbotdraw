@@ -8,7 +8,7 @@
 
 **把 [Draw.io](https://www.drawio.com/) 变成人类与多 Agent 共享的「双向语义架构白板」。**
 
-直接在画布上与 **Antigravity (AGY)**、**Claude**（Claude Code & API）、**ChatGPT**、**GLM**、**DeepSeek**、**Kimi**、**ACP Agent** 以及你自己的 **qbot** 一起沟通需求、拆分流程、并行评审与推演验证。
+直接在画布上与 **Gemini**（Gemini App MCP & CLI）、**Antigravity (AGY)**、**Claude**（Claude Code & API）、**ChatGPT**、**GLM**、**DeepSeek**、**Kimi**、**ACP Agent** 以及你自己的 **qbot** 一起沟通需求、拆分流程、并行评审与推演验证。
 
 **[English](README.md)** | **简体中文**
 
@@ -18,7 +18,7 @@
   <img src="https://img.shields.io/badge/Node.js-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js >= 20" />
   <img src="https://img.shields.io/badge/MCP-2025--03--26-0f172a?style=flat-square" alt="MCP 2025-03-26" />
   <img src="https://img.shields.io/badge/Draw.io-v32.7%2B-f08705?style=flat-square" alt="Draw.io v32.7+" />
-  <img src="https://img.shields.io/badge/Tests-288%20passing-16a34a?style=flat-square" alt="288 tests passing" />
+  <img src="https://img.shields.io/badge/Tests-301%20passing-16a34a?style=flat-square" alt="301 tests passing" />
 </p>
 
 </div>
@@ -35,6 +35,7 @@
 | :--- | :--- | :--- |
 | **画布同步** | 提示词 → 整图覆盖或静态图片 | **WebSocket 实时双向同步 + 本地 `.drawio` 文件监听落盘** |
 | **上下文聚焦** | 每次发送整页 XML，Token 浪费且抓不住重点 | **选区上下文**：自动提取选中节点 + 一跳邻居 + `<object>` 元数据 |
+| **跨端上下文打通** | 外部聊天讨论的背景和内置评审模型互不相通 | **共享设计上下文**：Gemini App 等外部 MCP 会话与内置对话/多 Agent 评审双向同步目标、约束、决策与评审汇总（`sync_design_context` / `get_design_context`） |
 | **改图安全性** | 让 LLM 直接生成原生 XML，坐标和连线易写坏 | **确定性 `GraphPatch` DSL** 增量修改，保留已有坐标、拐点与未改动图层 |
 | **变更评审** | 直接改写原图 | **虚线草稿提案**：显示改图目的、支持 **「在图上查看」** 聚焦框选、一键采纳 / 驳回 |
 | **多 Agent 协作** | 每次只能问一个模型 | **并行评审**自动写入隔离颜色图层（`Review: Claude`、`Review: Codex` 等），互不干扰 |
@@ -44,6 +45,11 @@
 
 ## 核心特性
 
+- **双向共享设计上下文（Gemini ⇄ QbotDraw）**
+  - 外部 MCP 会话（如 **Gemini App**、编程 Agent）与 QbotDraw 内置聊天/多 Agent 评审共享同一份持久化 **`ContextStore`**（`GET/PUT/DELETE /api/context`、`context.updated` WebSocket 实时推送），沉淀整份文档共享背景、按页补充说明以及带来源与时间戳的背景/约束/决策/评审汇总条目。
+  - 外部 Agent 可通过 **`sync_design_context`**（或在 `propose_patch` / `apply_patch` 传可选 `contextNote`，画图时顺手同步、零额外审批）写入背景与已定决策，并通过 **`get_design_context`** 反向读取 QbotDraw 近期讨论与多 Agent 评审批注。
+  - 内置对话、多 Agent 评审（同时携带近期内置讨论摘要）与方案对比都会自动注入共享上下文；多 Agent 评审完成后还会自动把评审汇总回写进共享上下文供 Gemini 读取。
+  - 工作台顶部新增 **「📋 上下文」** 弹窗（支持查看来源与更新时间、条目增删、编辑文档/页面说明及一键复制给 Gemini 的同步口令），并在多 Agent 评审面板实时展示上下文载入状态。
 - **选区即上下文，且让用户明确知道 Agent 看到了什么**
   - 自动提取主选区、一跳相邻节点、关联连线，以及 Draw.io `<object>` 中的 `code_ref`、`status`、`spec`、`owner` 属性。
   - 侧栏顶部实时展示 **`已同步给 Agent：<节点列表>`**，并在嵌入模式下明确提示选区同步方式，彻底消除“图上亮着蓝框但 Agent 没读到”的误会。
@@ -54,9 +60,9 @@
     - **「在图上查看」**：一键同步选中提案节点/连线并在嵌入画布上投射临时琥珀色聚焦框（绝不污染持久化 XML）
     - **采纳 / 驳回** + **50 步撤销 / 重做**
 - **HITL 设计系统与 Draw.io 原生图元库**
-  - **12 种专用 HITL 节点**（`human_actor`、`ai_agent`、`agent_team`、`mcp_tool`、`approval_gate`、`human_input`、`handoff`、`guardrail`、`feedback_loop`、`trigger`、`memory_store`、`artifact_card`），以及 **10 种传统节点**（`service`、`database`、`queue`、`actor`、`decision`、`note`、`group`、`process`、`container`、`generic`）。
+  - **12 种专用 HITL 节点**（具备区分度造型轮廓：`human_actor`、`ai_agent`、`agent_team`、`mcp_tool`、`approval_gate`、`human_input`、`handoff`、`guardrail`、`feedback_loop`、`trigger`、`memory_store`、`artifact_card`）、**4 种分区泳道与自治边界**（`human_lane`、`agent_lane`、`tool_lane`、`autonomy_zone`），以及 **10 种传统节点**（`service`、`database`、`queue`、`actor`、`decision`、`note`、`group`、`process`、`container`、`generic`）。
   - **8 种语义连线**（`sync_call`、`async_event`、`human_command`、`ai_stream`、`approval_pass`、`approval_reject`、`fallback_escalation`、`context_read`）与 **3 套主题**（默认 `product-flow`、`blueprint`、`high-contrast`）。
-  - 自托管插件注册原生 **`qbotdraw-hitl`** 图元面板；Embed 模式加载带主题的 **`/api/libraries/hitl.xml`** 自定义 `<mxlibrary>`。升级版 HITL 悬浮工具栏支持点击或拖拽插入；4 套内置模板提供无重叠布局、稳定连线 ID，以及 `actor_role` / `hitl_policy` / `trigger_type` / `fallback_action` / `sla` 元数据。
+  - 自托管插件注册 **3 组原生 Draw.io 侧栏面板**（`qbotdraw-hitl`、`qbotdraw-hitl-edges`、`qbotdraw-hitl-zones`）；Embed 模式加载带主题的 **`/api/libraries/hitl.xml`** 自定义 `<mxlibrary>`。升级版 HITL 悬浮工具栏支持点击或拖拽插入；4 套内置模板提供无重叠布局、稳定连线 ID，以及 `actor_role` / `hitl_policy` / `trigger_type` / `fallback_action` / `sla` 元数据。
 - **定制中心与语义检查器**
   - 工作区 `.qbotdraw.json`（无文件时回退到用户目录）由 **`GET/PUT /api/settings`** 读取和更新；**`/api/templates`** 管理内置及用户模板。设置与模板弹窗可维护主题、自定义节点/连线、Prompt 预设、评审 Rubric、自定义检查器字段及 Draw.io 图元库。
   - 语义检查器完整往返 HITL 节点元数据、语义 `edgeKind` 与连线 `waypoints`，不丢弃其他 XML。
@@ -64,7 +70,7 @@
   - `reject_proposal` 保留正式元素及关联的正式连线；`draft` 模式禁止删除正式节点/连线；过期 `baseRevision` 补丁在任何修改前即被拒绝。
   - HTTP 与 WebSocket 客户端透传 Bearer 鉴权；工作台和插件的 `postMessage` 处理器均执行明确的 Origin 白名单。
 - **多 Agent 隔离批注图层（Parallel Review）**
-  - 并行发给 **Claude**、**ChatGPT**、**DeepSeek**、**Kimi**、**GLM**、**qbot** 或 **ACP**，各自写入独立的 `layer-review-<agent>` 彩色批注层，支持一键显示/隐藏或清空。
+  - 并行发给 **Claude**、**Antigravity**、**Kimi**、**Grok**、**Codex**、**OpenCode**、**阿里云百炼**、**ChatGPT**、**DeepSeek**、**GLM**、**qbot** 或 **ACP**；切页标签自动跟随同步到对应页面、自动过滤本机未就绪 CLI、优先对齐**共享设计上下文与近期内置讨论**，每位专家完成即增量落盘到独立的 `layer-review-<agent>` 彩色批注层并实时反馈进度与摘要，结束后自动回写评审汇总。
 - **多页方案对比 & 流程推演（Roundtable & Dry-Run）**
   - 克隆页面对比 `方案 A` 与 `方案 B`；或在画布上按步骤高亮推演故障路径与正常流程。
 - **多标签页安全同步**
@@ -79,7 +85,7 @@ flowchart LR
   subgraph Frontend["packages/plugin（浏览器 / Draw.io 前端）"]
     EW["本地 Embed 工作台\n(embed.diagrams.net / proto=json / lang=zh)"]
     PL["自托管 Draw.loadPlugin\n(selectionModel、视图高亮、embedLoaded)"]
-    UI["AI 协同侧边栏\n(选区同步、草稿提案、评审图层、流程推演)"]
+    UI["AI 协同侧边栏\n(选区、共享上下文、草稿提案、评审图层、推演)"]
     EW <--> UI
     PL <-- "非字符串 postMessage" --> UI
   end
@@ -87,19 +93,23 @@ flowchart LR
   subgraph Bridge["packages/bridge（127.0.0.1:17734 本地服务）"]
     WS["WebSocket JSON-RPC 2.0 Hub\nws://127.0.0.1:17734/ws"]
     STATE["CanvasStore\nXML + 快照 + 撤销栈 + .drawio 监听"]
+    CTX["ContextStore\n共享设计上下文与评审汇总"]
     MCP["MCP Server\nStreamable HTTP /mcp + stdio"]
     LLM["多模型路由\nChatGPT · Claude · GLM · DeepSeek · Kimi"]
     QBOT["qbotd HTTP 适配器\n/v1/conversations · /live · /approvals"]
     ACP["ACP 客户端适配器\nstdio JSON-RPC"]
     WS <--> STATE
+    WS <--> CTX
     MCP <--> STATE
+    MCP <--> CTX
     LLM <--> STATE
+    LLM <--> CTX
     QBOT <--> STATE
     ACP <--> STATE
   end
 
   subgraph Agents["外部 Agent 与模型服务"]
-    AGY["Antigravity / Claude Code / Codex"]
+    AGY["Gemini App / Antigravity / Claude Code / Codex"]
     QNODE["qbot-node ([[mcp]]) & qbotd"]
     APIS["各家 LLM Provider API"]
     ACPA["本地 ACP 子进程"]
@@ -184,7 +194,7 @@ node packages/bridge/dist/cli.js --file ./my-architecture.drawio
 </details>
 
 <details>
-<summary><strong>仅支持 stdio 的 MCP 宿主</strong></summary>
+<summary><strong>Gemini App 及仅支持 stdio 的 MCP 宿主</strong></summary>
 
 ```json
 {
@@ -197,7 +207,7 @@ node packages/bridge/dist/cli.js --file ./my-architecture.drawio
 }
 ```
 
-支持通过 `QBOTDRAW_BRIDGE_URL`（默认 `http://127.0.0.1:17734/mcp`）转发到运行中的 Bridge，也支持 `--file <path.drawio>` 独立模式。
+在 **Gemini App**（*Connectors → Custom → Local MCP*）中，将 Command 填为 `node /path/to/qbotdraw/packages/bridge/dist/mcp-stdio.js`（或使用 Streamable HTTP `http://127.0.0.1:17734/mcp`）。支持通过 `QBOTDRAW_BRIDGE_URL`（默认 `http://127.0.0.1:17734/mcp`）转发到运行中的 Bridge，也支持 `--file <path.drawio>` 独立模式。让 Gemini 在讨论或改图时调用 `sync_design_context`（或 `propose_patch` 传 `contextNote`），即可把背景与决策同步到 QbotDraw 供多 Agent 评审使用。
 
 </details>
 
@@ -219,7 +229,7 @@ timeout_secs = 60
 
 ---
 
-## MCP 工具清单（共 13 个）
+## MCP 工具清单（共 15 个）
 
 画布上的人类意见卡片状态：`draft → sending → feedback | proposed | resolved`（`proposed` 在草稿被接受后变为 `resolved`，被驳回后回到 `feedback`）；`propose_patch` / `apply_patch` 不允许创建或改写人类意见卡片。
 
@@ -230,13 +240,15 @@ timeout_secs = 60
 | `list_pages` | `true` | 列出所有 `<diagram>` 页面及其节点/连线/图层统计 |
 | `get_review_notes` | `true` | 读取已有评审批注（可按页面或 Agent 过滤） |
 | `list_human_annotations` | `true` | 列出页面上人类钉在画布上的意见卡片（默认只列待处理的 `draft` + `feedback`，也可 `all` 或指定单一状态），并给出整页计数 |
+| `get_design_context` | `true` | 读取共享设计上下文（整份文档背景、页面补充、同步条目与 Markdown）及 QbotDraw 近期对话要点和评审批注 |
 | `export_canvas_image` | `true` | 返回已连接 Draw.io 前端的真实渲染图（PNG 或 SVG，`renderer: drawio`）；无前端应答时回退为 Bridge 渲染的简化 SVG 预览（`renderer: bridge-preview`） |
-| `propose_patch` | `false` | 强制以虚线草稿模式（`draft`）应用 `GraphPatch`（建议填写 `patch.summary` 说明改图目的） |
-| `apply_patch` | `false` | 以确认态应用 `GraphPatch`（`mode` 默认 `direct`；如结构修改或新增对比页面） |
+| `propose_patch` | `false` | 强制以虚线草稿模式（`draft`）应用 `GraphPatch`（支持 `patch.summary` 说明目的及可选 `contextNote` 自动同步共享上下文） |
+| `apply_patch` | `false` | 以确认态应用 `GraphPatch`（`mode` 默认 `direct`；支持可选 `contextNote` 自动同步共享上下文） |
 | `add_review_note` | `false` | 向独立批注图层 `layer-review-<agent>` 写入带严重级别的评审意见 |
 | `accept_proposal` | `false` | 将指定 `proposalId` 或单元 ID 的草稿提案转正为 `status="confirmed"` |
 | `reject_proposal` | `false` | 安全删除草稿提案元素，绝不影响已确认的正式元素 |
 | `reply_human_annotation` | `false` | 回复一张人类意见卡片并设置状态：`feedback`（默认）、`resolved`，或 `proposed` + `proposalId`（草稿被接受后自动 resolved，被驳回后回到 feedback） |
+| `sync_design_context` | `false` | 将外部对话（如 Gemini App）中的业务背景、需求目标、约束与已定决策写入或追加到共享设计上下文 |
 | `highlight_cells` | `false` | 在已连接的前端画布上高亮已存在的节点和连线（报告缺失 id；空调用清除高亮） |
 
 ---
@@ -247,7 +259,7 @@ timeout_secs = 60
 | :--- | :--- | :--- |
 | **Bridge 服务** | `QBOTDRAW_HOST`, `QBOTDRAW_PORT` | `127.0.0.1`, `17734` |
 | **Bridge 鉴权** | `QBOTDRAW_BRIDGE_TOKEN`, `QBOTDRAW_MCP_BEARER_TOKEN` | 可选 Bearer 校验（兼容 `QBOTDRAW_MCP_TOKEN`）；`QBOTDRAW_BRIDGE_URL` 设置 stdio 代理目标 |
-| **数据与定制** | `QBOTDRAW_DATA_DIR`, `QBOTDRAW_FILE`, `QBOTDRAW_PLUGIN_DIST_DIR` | 模板/会话存储目录、可选 `.drawio` 同步路径、前端构建目录覆盖；设置使用工作区 `.qbotdraw.json` 或 `~/.qbotdraw/settings.json` |
+| **数据与定制** | `QBOTDRAW_DATA_DIR`, `QBOTDRAW_FILE`, `QBOTDRAW_PLUGIN_DIST_DIR` | 模板/会话/`context/` 存储目录、可选 `.drawio` 同步路径、前端构建目录覆盖；设置使用工作区 `.qbotdraw.json` 或 `~/.qbotdraw/settings.json` |
 | **画布与插件** | `QBOTDRAW_DRAWIO_WEB_DIR`, `QBOTDRAW_DRAWIO_CLI`, `QBOTDRAW_DRAWIO_TARGET` | 自托管 Draw.io 静态目录、可选桌面 CLI、安装脚本目标目录 |
 | **实时导出** | `QBOTDRAW_EXPORT_TIMEOUT_MS` | `5000` — `export_canvas_image` 等待 Draw.io 前端应答的时长，超时后回退为 Bridge 预览 |
 | **本地编程 CLI** | `QBOTDRAW_<CLI>_BIN` | 覆盖 `CLAUDE`、`AGY`、`BAILIAN`、`CODEX`、`KIMI`、`GEMINI`、`OPENCODE`、`GROK`、`PI` 的可执行文件；`QBOTDRAW_AGY_MODELS` / `QBOTDRAW_BAILIAN_MODELS` 配置可选模型白名单 |
@@ -275,13 +287,13 @@ timeout_secs = 60
 | 包名 | 路径 | 职责 |
 | :--- | :--- | :--- |
 | **`@qbotdraw/protocol`** | [`packages/protocol`](packages/protocol) | 同构语义图 IR、Zod 校验模型、确定性 `GraphPatch` DSL、纯 TS `mxGraph` XML 编解码器、选区提取器、MCP 与 WS RPC 协议 |
-| **`@qbotdraw/bridge`** | [`packages/bridge`](packages/bridge) | 本地 HTTP/WS 服务、`CanvasStore`（含 50 步撤销栈与 `.drawio` 文件同步）、Streamable HTTP/stdio MCP Server、多模型路由、`qbotd` 与 ACP 适配器 |
+| **`@qbotdraw/bridge`** | [`packages/bridge`](packages/bridge) | 本地 HTTP/WS 服务、`CanvasStore` + `ContextStore`（含 50 步撤销栈与 `.drawio` 文件同步）、Streamable HTTP/stdio MCP Server、多模型路由、`qbotd` 与 ACP 适配器 |
 | **`@qbotdraw/plugin`** | [`packages/plugin`](packages/plugin) | 中文/英文自适应 Embed 工作台（深浅主题 + 离线 SVG 兜底）与自托管 Draw.io `Draw.loadPlugin` 插件包 |
 
 ```bash
 pnpm -r build       # 按依赖拓扑构建 protocol -> bridge / plugin
 pnpm -r typecheck   # 全仓严格 TypeScript 类型检查
-pnpm -r test        # 288 个测试：protocol 106 + bridge 111 + plugin 71（vitest）
+pnpm -r test        # 301 个测试：protocol 108 + bridge 117 + plugin 76（vitest）
 ```
 
 ### 更多文档

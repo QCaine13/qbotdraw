@@ -8,7 +8,7 @@
 
 **Turn [Draw.io](https://www.drawio.com/) into a bidirectional semantic whiteboard for multi-agent software design.**
 
-Co-design architectures and workflows with **Antigravity (AGY)**, **Claude** (Claude Code & API), **ChatGPT**, **GLM**, **DeepSeek**, **Kimi**, **ACP Agents**, and **qbot** — directly on your live canvas.
+Co-design architectures and workflows with **Gemini** (Gemini App MCP & CLI), **Antigravity (AGY)**, **Claude** (Claude Code & API), **ChatGPT**, **GLM**, **DeepSeek**, **Kimi**, **ACP Agents**, and **qbot** — directly on your live canvas.
 
 **English** | **[简体中文](README.zh-CN.md)**
 
@@ -18,7 +18,7 @@ Co-design architectures and workflows with **Antigravity (AGY)**, **Claude** (Cl
   <img src="https://img.shields.io/badge/Node.js-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js >= 20" />
   <img src="https://img.shields.io/badge/MCP-2025--03--26-0f172a?style=flat-square" alt="MCP 2025-03-26" />
   <img src="https://img.shields.io/badge/Draw.io-v32.7%2B-f08705?style=flat-square" alt="Draw.io v32.7+" />
-  <img src="https://img.shields.io/badge/Tests-288%20passing-16a34a?style=flat-square" alt="288 tests passing" />
+  <img src="https://img.shields.io/badge/Tests-301%20passing-16a34a?style=flat-square" alt="301 tests passing" />
 </p>
 
 </div>
@@ -35,6 +35,7 @@ Real system design is **conversational and spatial**. You want to point at a nod
 | :--- | :--- | :--- |
 | **Canvas Sync** | Prompt → regenerate full diagram or static image | **Live bidirectional WebSocket + `.drawio` file sync** |
 | **Context Scoping** | Sends entire XML/file every turn | **Selection-as-Context**: selected cells + 1-hop neighbors + `<object>` metadata |
+| **Cross-Channel Context** | External AI chats and diagram reviewers are isolated | **Shared Design Context**: external MCP chats (e.g. Gemini App) & in-app chat/review share goals, constraints, decisions, and review summaries (`sync_design_context` / `get_design_context`) |
 | **Edit Safety** | LLM writes raw XML, often breaking coordinates/routing | **Deterministic `GraphPatch` DSL** preserves untouched coords, waypoints, and layers |
 | **Reviewing Changes** | Overwrites shapes immediately | **Dashed Draft Proposals** with purpose summary, **"Inspect on Canvas"** spotlight, Accept/Reject, and Undo |
 | **Multi-Agent Critique** | One model at a time | **Parallel Review** onto isolated color-coded Draw.io layers (`Review: Claude`, `Review: Codex`, …) |
@@ -44,6 +45,11 @@ Real system design is **conversational and spatial**. You want to point at a nod
 
 ## Core Features
 
+- **Bidirectional Shared Design Context (Gemini ⇄ QbotDraw)**
+  - External MCP chats (such as **Gemini App** or coding agents) and QbotDraw's built-in chat/review share one persistent **`ContextStore`** (`GET/PUT/DELETE /api/context`, `context.updated` WebSocket broadcast) storing a document-wide brief, per-page notes, and timestamped background/constraint/decision/review-summary entries.
+  - External agents write via **`sync_design_context`** (or inline **`contextNote`** on `propose_patch` / `apply_patch` with zero extra approval friction) and read back in-app discussions & review findings via **`get_design_context`**.
+  - Built-in chat, Multi-Agent Review (along with recent in-app discussion highlights), and page comparison automatically inject Shared Design Context; completed Multi-Agent Reviews automatically write a concise `review_summary` back into `ContextStore`.
+  - The Workbench header adds a **📋 Context (`上下文`)** modal (showing source & timestamp, live entry list, document/page notes, and a one-click Gemini sync prompt copy button) alongside a live context badge in the Multi-Agent Review panel.
 - **Selection-as-Context & Agent Sync Clarity**
   - Extracts primary selected nodes/edges, 1-hop neighbors, connecting edges, and Draw.io `<object>` attributes (`code_ref`, `status`, `spec`, `owner`).
   - The sidebar explicitly displays **`已同步给 Agent：<nodes>`** (synced to Agent) so there is never guesswork between Draw.io iframe selection and what MCP agents actually see.
@@ -53,10 +59,10 @@ Real system design is **conversational and spatial**. You want to point at a nod
     - **Change purpose headline** + affected nodes/edges summary
     - **Inspect on Canvas (`在图上查看`)**: selects the proposal items and projects a non-destructive amber spotlight frame without dirtying saved XML
     - **One-click Accept / Reject** & **50-step Undo/Redo**
-- **HITL Design System & Native Draw.io Palette**
-  - **12 dedicated HITL kinds** (`human_actor`, `ai_agent`, `agent_team`, `mcp_tool`, `approval_gate`, `human_input`, `handoff`, `guardrail`, `feedback_loop`, `trigger`, `memory_store`, `artifact_card`) plus **10 legacy kinds** (`service`, `database`, `queue`, `actor`, `decision`, `note`, `group`, `process`, `container`, `generic`).
+- **HITL Design System & Native Draw.io Palettes**
+  - **12 dedicated HITL node kinds** with distinct role silhouettes (`human_actor`, `ai_agent`, `agent_team`, `mcp_tool`, `approval_gate`, `human_input`, `handoff`, `guardrail`, `feedback_loop`, `trigger`, `memory_store`, `artifact_card`), **4 swimlane / autonomy boundary zone kinds** (`human_lane`, `agent_lane`, `tool_lane`, `autonomy_zone`), plus **10 legacy kinds** (`service`, `database`, `queue`, `actor`, `decision`, `note`, `group`, `process`, `container`, `generic`).
   - **8 semantic edge kinds** (`sync_call`, `async_event`, `human_command`, `ai_stream`, `approval_pass`, `approval_reject`, `fallback_escalation`, `context_read`) and **3 diagram themes** (`product-flow` default, `blueprint`, `high-contrast`).
-  - The self-hosted plugin registers the native **`qbotdraw-hitl`** palette; Embed mode loads the themed **`/api/libraries/hitl.xml`** custom `<mxlibrary>`. The upgraded floating HITL dock inserts or drags semantic nodes, while four built-in templates provide non-overlapping layouts, stable edge IDs, and `actor_role` / `hitl_policy` / `trigger_type` / `fallback_action` / `sla` metadata.
+  - The self-hosted plugin registers **3 native Draw.io sidebar palettes** (`qbotdraw-hitl`, `qbotdraw-hitl-edges`, `qbotdraw-hitl-zones`); Embed mode loads the themed **`/api/libraries/hitl.xml`** custom `<mxlibrary>`. The upgraded floating HITL dock inserts or drags semantic nodes, while four built-in templates provide non-overlapping layouts, stable edge IDs, and `actor_role` / `hitl_policy` / `trigger_type` / `fallback_action` / `sla` metadata.
 - **Customization Center & Semantic Inspector**
   - Workspace `.qbotdraw.json` settings (with home-directory fallback) drive **`GET/PUT /api/settings`**; **`/api/templates`** lists and persists built-in/user templates. Settings & Templates modals manage themes, custom node/edge presets, Prompt presets, Review Rubrics, custom inspector fields, and Draw.io libraries.
   - The Semantic Inspector round-trips HITL node metadata, semantic `edgeKind`, and edge `waypoints` without discarding unrelated XML.
@@ -64,7 +70,7 @@ Real system design is **conversational and spatial**. You want to point at a nod
   - `reject_proposal` preserves confirmed cells and confirmed incident edges; `draft` mode refuses confirmed-node/edge deletion; stale `baseRevision` patches fail before mutation.
   - Bearer authentication passes through HTTP and WebSocket clients, and Workbench/plugin `postMessage` handlers enforce explicit origin allowlists.
 - **Parallel Multi-Agent Review Layers**
-  - Fan out a design review concurrently across **Claude**, **ChatGPT**, **DeepSeek**, **Kimi**, **GLM**, **qbot**, and **ACP**; each reviewer writes callout notes onto its own toggleable `layer-review-<agent>` overlay layer.
+  - Fan out a design review concurrently across **Claude**, **Antigravity**, **Kimi**, **Grok**, **Codex**, **OpenCode**, **Bailian**, **ChatGPT**, **DeepSeek**, **GLM**, **qbot**, and **ACP**; automatically tracks the active Draw.io tab across page switches, filters out unavailable local CLIs, aligns critiques against **Shared Design Context + recent in-app discussion**, applies each reviewer's callout notes incrementally onto its toggleable `layer-review-<agent>` overlay with per-agent progress/summary cards, and writes a review summary back for external MCP agents.
 - **Multi-Page Variant Comparison & Dry-Run Walkthrough**
   - Clone pages to compare `Option A` vs `Option B` side-by-side (`Roundtable`), or walk through failure/happy-path scenarios step-by-step with canvas node/edge highlighting (`Dry-Run`).
 - **Safe Multi-Tab Hydration**
@@ -79,7 +85,7 @@ flowchart LR
   subgraph Frontend["packages/plugin (Browser / Draw.io)"]
     EW["Local Embed Workbench\n(embed.diagrams.net / proto=json)"]
     PL["Self-Hosted Draw.loadPlugin\n(selectionModel, overlays, embedLoaded)"]
-    UI["AI Collaboration Sidebar\n(Selection, Proposals, Review Layers, Dry-Run)"]
+    UI["AI Collaboration Sidebar\n(Selection, Context, Proposals, Review Layers, Dry-Run)"]
     EW <--> UI
     PL <-- "non-string postMessage" --> UI
   end
@@ -87,19 +93,23 @@ flowchart LR
   subgraph Bridge["packages/bridge (127.0.0.1:17734)"]
     WS["WebSocket JSON-RPC 2.0 Hub\nws://127.0.0.1:17734/ws"]
     STATE["CanvasStore\nXML + Snapshot + Undo Ring + .drawio Watch"]
+    CTX["ContextStore\nShared Design Context & Review Summaries"]
     MCP["MCP Server\nStreamable HTTP /mcp + stdio"]
     LLM["Multi-LLM Router\nChatGPT · Claude · GLM · DeepSeek · Kimi"]
     QBOT["qbotd HTTP Adapter\n/v1/conversations · /live · /approvals"]
     ACP["ACP Client Adapter\nstdio JSON-RPC"]
     WS <--> STATE
+    WS <--> CTX
     MCP <--> STATE
+    MCP <--> CTX
     LLM <--> STATE
+    LLM <--> CTX
     QBOT <--> STATE
     ACP <--> STATE
   end
 
   subgraph Agents["External Agents & APIs"]
-    AGY["Antigravity / Claude Code / Codex"]
+    AGY["Gemini App / Antigravity / Claude Code / Codex"]
     QNODE["qbot-node ([[mcp]]) & qbotd"]
     APIS["LLM Provider APIs"]
     ACPA["Local ACP Subprocess"]
@@ -185,7 +195,7 @@ Add to your MCP client config (or click **MCP 配置** in the Workbench header t
 </details>
 
 <details>
-<summary><strong>CLI Hosts Preferring stdio MCP</strong></summary>
+<summary><strong>Gemini App & CLI Hosts Preferring stdio MCP</strong></summary>
 
 ```json
 {
@@ -198,7 +208,7 @@ Add to your MCP client config (or click **MCP 配置** in the Workbench header t
 }
 ```
 
-Supports proxying to a running Bridge (`QBOTDRAW_BRIDGE_URL`, default `http://127.0.0.1:17734/mcp`) or standalone `--file <path.drawio>` mode.
+In **Gemini App** (*Connectors → Custom → Local MCP*), set Command to `node /path/to/qbotdraw/packages/bridge/dist/mcp-stdio.js` (or connect via Streamable HTTP `http://127.0.0.1:17734/mcp` where supported). Supports proxying to a running Bridge (`QBOTDRAW_BRIDGE_URL`, default `http://127.0.0.1:17734/mcp`) or standalone `--file <path.drawio>` mode. Have Gemini call `sync_design_context` (or pass `contextNote` on `propose_patch`) so QbotDraw's built-in chat and Multi-Agent Review see your full discussion context.
 
 </details>
 
@@ -222,7 +232,7 @@ Enable `mcp.qbotdraw.*` on the desired bots in `qbot`. Read-only tools carry `an
 
 ## MCP Tools Reference
 
-13 tools. Human opinion cards pinned on the canvas move `draft → sending → feedback | proposed | resolved` (`proposed → resolved` on accept, `→ feedback` on reject); `propose_patch` / `apply_patch` refuse to create or restyle them.
+15 tools. Human opinion cards pinned on the canvas move `draft → sending → feedback | proposed | resolved` (`proposed → resolved` on accept, `→ feedback` on reject); `propose_patch` / `apply_patch` refuse to create or restyle them.
 
 | Tool | `readOnlyHint` | Purpose |
 | :--- | :---: | :--- |
@@ -231,13 +241,15 @@ Enable `mcp.qbotdraw.*` on the desired bots in `qbot`. Read-only tools carry `an
 | `list_pages` | `true` | List all `<diagram>` pages with node/edge/layer counts |
 | `get_review_notes` | `true` | Read existing review notes, optionally filtered by page or agent |
 | `list_human_annotations` | `true` | List the human's opinion cards on a page (default: open = `draft` + `feedback`; or `all` / one state) with whole-page counts |
+| `get_design_context` | `true` | Read Shared Design Context (`documentBrief`, `pageNotes`, synced entries, formatted Markdown) plus recent QbotDraw chat highlights & review notes |
 | `export_canvas_image` | `true` | Return the connected Draw.io frontend's real render of a page (PNG or SVG, `renderer: drawio`); falls back to a simplified Bridge-rendered SVG preview (`renderer: bridge-preview`) when no frontend answers |
-| `propose_patch` | `false` | Apply a non-destructive `GraphPatch` forced into `draft` mode (with `patch.summary` purpose) |
-| `apply_patch` | `false` | Apply a `GraphPatch` as confirmed elements (`mode` defaults to `direct`; e.g. structural edits or `add_page`) |
+| `propose_patch` | `false` | Apply a non-destructive `GraphPatch` forced into `draft` mode (with `patch.summary` purpose and optional `contextNote` auto-synced to Shared Design Context) |
+| `apply_patch` | `false` | Apply a `GraphPatch` as confirmed elements (`mode` defaults to `direct`; supports optional `contextNote` auto-synced to Shared Design Context) |
 | `add_review_note` | `false` | Attach a severity-tagged review note & connector on `layer-review-<agent>` |
 | `accept_proposal` | `false` | Promote draft nodes/edges (by `proposalId` or `ids`) to `status="confirmed"` |
 | `reject_proposal` | `false` | Remove draft proposal cells safely without touching confirmed elements |
 | `reply_human_annotation` | `false` | Answer a human opinion card and set its state: `feedback` (default), `resolved`, or `proposed` + `proposalId` (resolves on accept, back to feedback on reject) |
+| `sync_design_context` | `false` | Write or append business background, requirements, constraints, and agreed decisions from external conversations (e.g. Gemini App) into Shared Design Context |
 | `highlight_cells` | `false` | Highlight existing nodes/edges on live connected canvas frontends (missing ids reported; empty call clears) |
 
 ---
@@ -248,7 +260,7 @@ Enable `mcp.qbotdraw.*` on the desired bots in `qbot`. Read-only tools carry `an
 | :--- | :--- | :--- |
 | **Bridge Server** | `QBOTDRAW_HOST`, `QBOTDRAW_PORT` | `127.0.0.1`, `17734` |
 | **Bridge Auth** | `QBOTDRAW_BRIDGE_TOKEN`, `QBOTDRAW_MCP_BEARER_TOKEN` | Optional bearer tokens (`QBOTDRAW_MCP_TOKEN` alias supported); `QBOTDRAW_BRIDGE_URL` sets the stdio proxy target |
-| **Data & Customization** | `QBOTDRAW_DATA_DIR`, `QBOTDRAW_FILE`, `QBOTDRAW_PLUGIN_DIST_DIR` | Template/thread storage, optional `.drawio` sync path, optional built frontend override; settings use workspace `.qbotdraw.json` or `~/.qbotdraw/settings.json` |
+| **Data & Customization** | `QBOTDRAW_DATA_DIR`, `QBOTDRAW_FILE`, `QBOTDRAW_PLUGIN_DIST_DIR` | Template/thread/`context/` storage, optional `.drawio` sync path, optional built frontend override; settings use workspace `.qbotdraw.json` or `~/.qbotdraw/settings.json` |
 | **Canvas Host** | `QBOTDRAW_DRAWIO_WEB_DIR`, `QBOTDRAW_DRAWIO_CLI`, `QBOTDRAW_DRAWIO_TARGET` | Self-hosted Draw.io dir, optional desktop CLI, and setup-script destination |
 | **Live Export** | `QBOTDRAW_EXPORT_TIMEOUT_MS` | `5000` — how long `export_canvas_image` waits for a Draw.io frontend before falling back to the Bridge preview |
 | **Local Coding CLIs** | `QBOTDRAW_<CLI>_BIN` | Explicit binary overrides for `CLAUDE`, `AGY`, `BAILIAN`, `CODEX`, `KIMI`, `GEMINI`, `OPENCODE`, `GROK`, and `PI`; `QBOTDRAW_AGY_MODELS` / `QBOTDRAW_BAILIAN_MODELS` set optional model allowlists |
@@ -276,13 +288,13 @@ Enable `mcp.qbotdraw.*` on the desired bots in `qbot`. Read-only tools carry `an
 | Package | Path | Responsibility |
 | :--- | :--- | :--- |
 | **`@qbotdraw/protocol`** | [`packages/protocol`](packages/protocol) | Isomorphic Semantic Graph IR, Zod schemas, deterministic `GraphPatch` DSL, pure-TS `mxGraph` XML codec, Selection-as-Context extractor, MCP specs & WS RPC |
-| **`@qbotdraw/bridge`** | [`packages/bridge`](packages/bridge) | Local HTTP/WS hub, `CanvasStore` + 50-step Undo/Redo + `.drawio` file sync, Streamable HTTP & stdio MCP Server, Multi-LLM Router, `qbotd` & ACP adapters |
+| **`@qbotdraw/bridge`** | [`packages/bridge`](packages/bridge) | Local HTTP/WS hub, `CanvasStore` + `ContextStore` + 50-step Undo/Redo + `.drawio` file sync, Streamable HTTP & stdio MCP Server, Multi-LLM Router, `qbotd` & ACP adapters |
 | **`@qbotdraw/plugin`** | [`packages/plugin`](packages/plugin) | Local Embed Workbench UI (`zh-CN` / dark & light themes / offline SVG fallback) + Self-Hosted Draw.io `Draw.loadPlugin` bundle |
 
 ```bash
 pnpm -r build       # Build protocol -> bridge & plugin
 pnpm -r typecheck   # Strict TypeScript check across all packages
-pnpm -r test        # 288 tests: 106 protocol + 111 bridge + 71 plugin (vitest)
+pnpm -r test        # 301 tests: 108 protocol + 117 bridge + 76 plugin (vitest)
 ```
 
 ### Documentation
